@@ -1,0 +1,145 @@
+use super::*;
+use crate::shortcuts::ShortcutPanel;
+
+impl Viewer {
+    pub(super) fn shortcut_overlay(
+        &self,
+        panel: &ShortcutPanel,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let p = self.colors;
+        let zoom = self.state.zoom;
+        let viewport = w.viewport_size();
+        let header = row()
+            .relative()
+            .flex_shrink_0()
+            .justify_between()
+            .pl_4()
+            .pr_2()
+            .py_2()
+            .child(
+                label("Shortcuts", p.text)
+                    .text_size(dp(16.))
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(button(
+                "restore-shortcuts",
+                "Restore defaults",
+                false,
+                p,
+                cx,
+                |v, _, cx| v.apply_shortcuts(Default::default(), cx),
+            ))
+            .child(scroll_separator(&panel.edge, panel.scroll.clone(), p).bottom_0());
+        let commands = column()
+            .id("shortcut-list")
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&panel.scroll)
+            .p_2()
+            .gap_1()
+            .children(
+                Shortcut::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, cmd)| self.shortcut_row(i, cmd, panel, cx)),
+            );
+        let popup = popup_surface("shortcut-panel", p)
+            .debug_selector(|| "Shortcut panel".into())
+            .track_focus(&panel.focus)
+            .tab_group()
+            .font_family(self.state.interface_font.family())
+            .text_size(dp(12.))
+            .text_color(rgb(p.text))
+            .w(zoom.px(544.).min(viewport.width - zoom.px(16.)))
+            .max_h(viewport.height - zoom.px(72.))
+            .child(header)
+            .child(commands);
+        popup_backdrop("shortcut-backdrop")
+            .pt(dp(64.))
+            .bg(black().opacity(0.24))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _, w, cx| {
+                    v.close_shortcuts(w, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(popup)
+    }
+    fn shortcut_row(
+        &self,
+        i: usize,
+        cmd: Shortcut,
+        panel: &ShortcutPanel,
+        cx: &Context<Self>,
+    ) -> Div {
+        let p = self.colors;
+        let keys = self.state.shortcuts.hint(cmd);
+        let bound = !keys.is_empty();
+        let recording = panel.capture == Some(cmd);
+        let caps = if recording {
+            label("Press keys…", p.accent)
+        } else if bound {
+            label(keys, p.text)
+                .debug_selector(move || format!("Shortcut keys {}", cmd.label()))
+                .line_height(dp(20.))
+                .px(dp(8.))
+                .rounded_full()
+                .bg(rgb(p.layer))
+        } else {
+            label("Unassigned", p.dim)
+        };
+        let clear = row()
+            .id(("clear-binding", i))
+            .debug_selector(move || format!("Clear {}", cmd.label()))
+            .size(dp(32.))
+            .flex_shrink_0()
+            .rounded_full()
+            .justify_center()
+            .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Clear shortcut").build(w, cx))
+            .child(Symbol::Eraser.icon(p.dim))
+            .when(!bound, |s| s.opacity(0.38))
+            .when(bound, |s| {
+                s.focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .focus(move |s| s.bg(rgb(p.tint)))
+                    .hover(move |s| s.bg(rgb(p.layer)))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        cx.stop_propagation();
+                        v.clear_shortcut(cmd, cx)
+                    }))
+            });
+        column()
+            .flex_shrink_0()
+            .child(
+                row()
+                    .id(("shortcut-row", i))
+                    .w_full()
+                    .rounded(dp(8.))
+                    .debug_selector(move || format!("Bind {}", cmd.label()))
+                    .track_focus(&panel.rows[i])
+                    .cursor_pointer()
+                    .focus(move |s| s.bg(rgb(p.tint)))
+                    .hover(move |s| s.bg(rgb(p.tint)))
+                    .when(recording, |s| s.bg(rgb(p.tint)))
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        if let Some(panel) = &v.shortcut_panel {
+                            w.focus(&panel.rows[i]);
+                        }
+                        v.capture_shortcut(cmd, cx);
+                    }))
+                    .child(div().flex_1().min_w_0().child(cmd.label()))
+                    .child(caps)
+                    .child(clear),
+            )
+            .when(recording && !panel.error.is_empty(), |s| {
+                s.child(label(panel.error.clone(), p.minus).px_2())
+            })
+    }
+}

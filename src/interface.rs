@@ -1,0 +1,2679 @@
+use crate::navigation::{PickerKind, RefSide};
+use crate::selection::{SelectionDrag, SelectionUnit};
+use crate::shortcuts::Command as Shortcut;
+use crate::zoom::dp;
+pub(crate) mod context_ui;
+use context_ui::DiffLocation;
+mod files_ui;
+mod find_ui;
+mod hover_docs;
+mod hover_ui;
+mod navigation_ui;
+mod notes_ui;
+mod shortcuts_ui;
+mod startup;
+use crate::{
+    cards::{CARD_GAP, CARD_RADIUS, HEADER_HEIGHT},
+    fonts::InterfaceFont,
+    git::Kind,
+    icons::Symbol,
+    review_state::{self, ReviewState},
+    store::{self, Note, PRESETS, Pos, Side},
+    theme::{ColorChoice, ColorSetting, Palette, THEMES},
+    viewer::*,
+};
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Theme,
+    input::{Input, InputState},
+};
+use std::ops::Range;
+
+fn row() -> Div {
+    div().flex().items_center()
+}
+#[derive(Clone, Copy)]
+enum ViewSelector {
+    Workspace,
+    DiffLayout,
+}
+
+const TAB_HEIGHT: f32 = 30.;
+const VIEW_SELECTOR_INSET: f32 = 3.;
+const SEARCH_ROW_HEIGHT: f32 = 48.;
+const ICON_BUTTON_SIZE: f32 = 32.;
+const DIFF_BAND_PADDING: f32 = 4.;
+const DIFF_BAND_HEIGHT: f32 = ICON_BUTTON_SIZE + 2. * DIFF_BAND_PADDING;
+
+fn search_row() -> Div {
+    row()
+        .h(dp(SEARCH_ROW_HEIGHT))
+        .pb(dp(8.))
+        .gap(dp(8.))
+        .flex_shrink_0()
+}
+fn column() -> Div {
+    div().flex().flex_col()
+}
+fn popup_surface(id: &'static str, p: Palette) -> Stateful<Div> {
+    column()
+        .id(id)
+        .overflow_hidden()
+        .bg(rgb(p.panel))
+        .rounded(dp(20.))
+        .shadow_lg()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+fn popup_backdrop(id: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .justify_center()
+        .items_start()
+}
+
+fn settings_options() -> Div {
+    column().w_full().min_w_0().gap(dp(2.))
+}
+fn label(text: impl Into<SharedString>, color: u32) -> Div {
+    div()
+        .text_size(dp(12.))
+        .text_color(rgb(color))
+        .child(text.into())
+}
+fn heading(text: impl Into<SharedString>) -> Div {
+    div()
+        .line_height(dp(28.))
+        .text_size(dp(22.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+fn review_state_message(state: ReviewState, dark: bool) -> Div {
+    let title = state.title();
+    column()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .justify_center()
+        .px(dp(12.))
+        // The SVG inset and the label's line box also contribute to the visible gap.
+        .gap(dp(4.))
+        .child(
+            img(state.asset_path(dark))
+                .debug_selector(move || {
+                    match state {
+                        ReviewState::NoNotes => "Notes state illustration",
+                        ReviewState::NoFiles => "File state illustration",
+                        _ => "Review state illustration",
+                    }
+                    .into()
+                })
+                .w(dp(130.))
+                .max_w_full()
+                .h(dp(96.))
+                .flex_shrink_0(),
+        )
+        .child(
+            label(title, review_state::outline(dark))
+                .debug_selector(|| title.into())
+                .text_size(dp(14.))
+                .line_height(dp(18.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_center(),
+        )
+}
+fn input(field: &Entity<InputState>, p: Palette, w: &Window, cx: &App) -> Input {
+    let focused = field.read(cx).focus_handle(cx).is_focused(w);
+    Input::new(field)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(if focused { p.accent } else { p.layer }))
+        .bg(rgb(p.layer))
+        .px(dp(16.))
+        .py(dp(7.))
+        .min_h(dp(36.))
+        .max_h(dp(36.))
+        .text_size(dp(13.))
+        .font_family(Theme::global(cx).font_family.clone())
+        .line_height(dp(18.))
+}
+
+fn button_shape(id: impl Into<ElementId>) -> Stateful<Div> {
+    row()
+        .id(id)
+        .focusable()
+        .tab_stop(true)
+        .justify_center()
+        .flex_shrink_0()
+        .rounded_full()
+        .border_1()
+        .border_color(transparent_black())
+        .cursor_pointer()
+}
+
+fn control(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
+    button_shape(id)
+        .when(selected, |s| s.bg(rgb(p.tint)))
+        .hover(move |s| s.bg(Hsla::from(rgb(p.text)).opacity(if p.dark { 0.14 } else { 0.09 })))
+        .active(move |s| s.bg(Hsla::from(rgb(p.accent)).opacity(0.24)))
+        .focus(move |s| s.border_color(rgb(p.accent)))
+}
+
+pub(crate) fn button(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    selected: bool,
+    p: Palette,
+    cx: &Context<Viewer>,
+    click: impl Fn(&mut Viewer, &mut Window, &mut Context<Viewer>) + 'static,
+) -> Stateful<Div> {
+    let text = text.into();
+    control(id, selected, p)
+        .h(dp(32.))
+        .px_3()
+        .debug_selector(|| text.to_string())
+        .child(
+            label(text, if selected { p.accent } else { p.text })
+                .font_family(Theme::global(cx).font_family.clone())
+                .font_weight(FontWeight::MEDIUM),
+        )
+        .on_click(cx.listener(move |v, _, w, cx| {
+            cx.stop_propagation();
+            click(v, w, cx);
+            cx.notify();
+        }))
+}
+fn counter(name: &str, (files, adds, dels): (usize, usize, usize), p: Palette) -> Div {
+    row()
+        .gap_2()
+        .child(label(format!("{name}  {files} files"), p.dim))
+        .child(label(format!("+{adds}"), p.plus))
+        .child(label(format!("−{dels}"), p.minus))
+}
+fn choice_row(
+    id: impl Into<ElementId>,
+    name: &'static str,
+    selected: bool,
+    preview: impl IntoElement,
+    position: (usize, usize),
+    motion: &crate::motion::ChoiceMotion,
+    p: Palette,
+) -> Stateful<Div> {
+    let progress = motion.progress(name, selected);
+    let radius = |outer| {
+        let base = if outer { 20. } else { 5. };
+        dp(base + (22. - base) * progress)
+    };
+    control(id, selected, p)
+        .debug_selector(|| name.to_owned())
+        .w_full()
+        .h(dp(44.))
+        .rounded_t(radius(position.0 == 0))
+        .rounded_b(radius(position.0 + 1 == position.1))
+        .px_3()
+        .gap_2()
+        .bg(rgb(if selected { p.tint } else { p.panel }))
+        .child(
+            label(name, if selected { p.accent } else { p.text }).font_weight(FontWeight::MEDIUM),
+        )
+        .child(div().flex_1())
+        .child(preview)
+        .child(
+            row()
+                .size(dp(16.))
+                .flex_shrink_0()
+                .when(selected, |r| r.child(Symbol::Check.icon(p.accent))),
+        )
+}
+
+fn scroll_separator(
+    edge: &crate::motion::ScrollEdge,
+    scroll: ScrollHandle,
+    p: Palette,
+) -> impl IntoElement + Styled {
+    let edge = edge.clone();
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, w, _| {
+            let scrolled = f32::from(scroll.offset().y) < 0.;
+            let opacity = edge.opacity(scrolled, std::time::Instant::now());
+            if (scrolled && opacity < 1.) || (!scrolled && opacity > 0.) {
+                w.request_animation_frame();
+            }
+            if opacity > 0. {
+                w.paint_quad(fill(
+                    bounds,
+                    Hsla::from(rgb(p.border)).opacity(0.75 * opacity),
+                ));
+            }
+        },
+    )
+    .absolute()
+    .left_0()
+    .w_full()
+    .h(dp(1.))
+}
+fn visibility_switch(enabled: bool, p: Palette) -> Div {
+    switch_at(if enabled { 1. } else { 0. }, p)
+}
+fn switch_at(progress: f32, p: Palette) -> Div {
+    let blend = |off, on| rgb(crate::theme::mix(off, on, (progress * 100.).round() as u32));
+    row()
+        .w(dp(26.))
+        .h(dp(15.))
+        .px(dp(3.))
+        .rounded_full()
+        .bg(blend(p.border, p.accent))
+        .child(
+            div()
+                .ml(dp(11. * progress))
+                .size(dp(9.))
+                .rounded_full()
+                .bg(blend(p.bg, p.on_accent)),
+        )
+}
+fn file_badge(status: char, p: Palette, size: u8) -> Option<Svg> {
+    match status {
+        'A' => Some(Symbol::Added.icon_at(p.plus, size)),
+        'D' => Some(Symbol::Deleted.icon_at(p.minus, size)),
+        'R' => Some(Symbol::Renamed.icon_at(p.accent, size)),
+        _ => None,
+    }
+}
+
+fn spinner(color: u32, size: u8) -> impl IntoElement {
+    Symbol::Loading.icon_at(color, size).with_animation(
+        "loading",
+        Animation::new(std::time::Duration::from_millis(800)).repeat(),
+        |svg, turn| svg.with_transformation(Transformation::rotate(percentage(turn))),
+    )
+}
+
+fn icon_button(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    glyph: Symbol,
+    selected: bool,
+    p: Palette,
+    cx: &Context<Viewer>,
+    action: impl Fn(&mut Viewer, &mut Window, &mut Context<Viewer>) + 'static,
+) -> Stateful<Div> {
+    let name = name.into();
+    let tip = name.clone();
+    control(id, selected, p)
+        .size(dp(ICON_BUTTON_SIZE))
+        .relative()
+        .debug_selector(|| name.to_string())
+        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+        .child(match glyph {
+            Symbol::Loading => spinner(p.text, 16).into_any_element(),
+            _ => glyph
+                .icon(if selected { p.accent } else { p.text })
+                .into_any_element(),
+        })
+        .on_click(cx.listener(move |v, _, w, cx| {
+            cx.stop_propagation();
+            action(v, w, cx);
+            cx.notify()
+        }))
+}
+
+fn paths_tooltip(f: &crate::git::File) -> String {
+    if f.status == 'R' {
+        format!(
+            "Renamed or moved\nFrom {}\nTo {}",
+            f.before.display(),
+            f.path.display()
+        )
+    } else {
+        f.path.display().to_string()
+    }
+}
+impl Viewer {
+    fn branch_control(&self, side: RefSide, w: &Window, cx: &Context<Self>) -> Div {
+        let p = self.colors;
+        let caption = side.caption();
+        let (branch, pin) = self.revision_labels(side);
+        let selected_branch = if branch.is_empty() {
+            "Select branch"
+        } else {
+            branch
+        };
+        let segments = [PickerKind::Branch(side), PickerKind::Commit(side)];
+        let first = segments[0].segment().unwrap();
+        let bounds = [
+            self.branch_bounds[first].clone(),
+            self.branch_bounds[first + 1].clone(),
+        ];
+        row()
+            .gap(dp(2.))
+            .min_w_0()
+            .on_children_prepainted(move |children, w, _| {
+                for (stored, new) in bounds.iter().zip(children) {
+                    if stored.replace(new) != new {
+                        w.request_animation_frame();
+                    }
+                }
+            })
+            .children(segments.map(|kind| {
+                let leading = matches!(kind, PickerKind::Branch(_));
+                let index = kind.segment().unwrap();
+                let loading = self.is_loading(LoadTrigger::Picker(kind));
+                let radius = dp(5. + 12. * self.segment_motion[index].value());
+                let title = if leading {
+                    selected_branch
+                } else {
+                    pin.map_or("Latest", |s| &s[..7])
+                };
+                let name = if leading {
+                    caption.to_owned()
+                } else {
+                    format!("{caption} commit")
+                };
+                let tip = if leading {
+                    format!("{caption} branch · {selected_branch}")
+                } else {
+                    format!("{caption} commit · {}", pin.unwrap_or("Latest"))
+                };
+                row()
+                    .id(("revision-segment", index))
+                    .relative()
+                    .debug_selector(move || name.clone())
+                    .track_focus(&self.segment_focus[index])
+                    .tab_stop(true)
+                    .h(dp(34.))
+                    .min_w_0()
+                    .gap_1()
+                    .when(leading, |s| s.max_w(dp(175.)).px_3())
+                    .when(!leading, |s| s.flex_shrink_0().px_2())
+                    .border_1()
+                    .border_color(transparent_black())
+                    .focus(move |s| s.border_color(rgb(p.accent)))
+                    .rounded_l(if leading { dp(17.) } else { radius })
+                    .rounded_r(if leading { radius } else { dp(17.) })
+                    .bg(rgb(p.layer))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(p.tint)))
+                    .child(
+                        self.fitted_label(title, px(12.), w)
+                            .when(leading && loading, |label| {
+                                // Fit the text beside the overlay within its original measured width.
+                                label.child(div().w(dp(16.)).flex_shrink_0())
+                            }),
+                    )
+                    .when(loading, |s| {
+                        s.child(
+                            div()
+                                .size(dp(12.))
+                                .flex_shrink_0()
+                                .when(leading, |icon| icon.absolute().right_3())
+                                .debug_selector(|| format!("loading-segment-{index}"))
+                                .child(spinner(p.dim, 12)),
+                        )
+                    })
+                    .when(!leading && !loading, |s| {
+                        s.child(
+                            div()
+                                .size(dp(12.))
+                                .flex_shrink_0()
+                                .child(Symbol::Next.icon(p.dim)),
+                        )
+                    })
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                    })
+                    .on_click(cx.listener(move |v, _, w, cx| v.pick_revision(kind, w, cx)))
+            }))
+    }
+    fn notes_button(&self, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.colors;
+        let count = self
+            .state
+            .notes
+            .iter()
+            .filter(|n| n.belongs(&self.review) && !n.resolved)
+            .count();
+        let selected = self.page == Page::Notes;
+        let tip = self.state.shortcuts.caption(Shortcut::Notes, "Notes");
+        let count_text = count.to_string();
+        let badge_width = dp(18. + 7. * (count_text.len() - 1) as f32);
+        let disc_width = dp(32.);
+        let overlap = dp(8.);
+        let icon = row()
+            .id("notes-disc")
+            .mt(dp(4.))
+            .size(disc_width)
+            .justify_center()
+            .flex_shrink_0()
+            .rounded_full()
+            .debug_selector(|| "Notes icon surface".into())
+            .when(selected, |s| s.bg(rgb(p.tint)))
+            .group_hover("notes-button", move |s| {
+                s.bg(Hsla::from(rgb(p.text)).opacity(if p.dark { 0.14 } else { 0.09 }))
+            })
+            .group_active("notes-button", move |s| {
+                s.bg(Hsla::from(rgb(p.accent)).opacity(0.24))
+            })
+            .border_1()
+            .border_color(if self.notes_button_focus.is_focused(w) {
+                rgb(p.accent).into()
+            } else {
+                transparent_black()
+            })
+            .child(Symbol::Notes.icon(if selected { p.accent } else { p.text }));
+        row()
+            .id("notes-tab")
+            .debug_selector(|| "Notes".into())
+            .group("notes-button")
+            .items_start()
+            .track_focus(&self.notes_button_focus)
+            .w(if count > 0 {
+                disc_width + badge_width - overlap
+            } else {
+                disc_width
+            })
+            .h(dp(40.))
+            .flex_shrink_0()
+            .cursor_pointer()
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .child(icon)
+            // GPUI paints a parent's border after its children. Paint the badge as
+            // a later sibling of the ring, inside the same pointer and keyboard target.
+            .when(count > 0, |s| {
+                s.child(
+                    label(count_text, p.on_accent)
+                        .debug_selector(|| "Open notes badge".into())
+                        .flex_shrink_0()
+                        .ml(-overlap)
+                        .w(badge_width)
+                        .px(dp(3.))
+                        .text_center()
+                        .text_size(dp(10.))
+                        .line_height(dp(12.))
+                        .rounded_full()
+                        .border(dp(2.))
+                        .border_color(rgb(p.panel))
+                        .bg(rgb(p.accent)),
+                )
+            })
+            .on_click(cx.listener(|v, _, w, cx| {
+                cx.stop_propagation();
+                v.toggle_panel(Page::Notes, w, cx);
+            }))
+    }
+    fn topbar(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let p = self.colors;
+        let compact = w.viewport_size().width < self.state.zoom.px(1160.);
+        let stacked = w.viewport_size().width < self.state.zoom.px(690.);
+        let branch_pickers = || {
+            row()
+                .min_w_0()
+                .gap_2()
+                .child(self.branch_control(RefSide::Source, w, cx))
+                .child(Symbol::Moved.icon(p.dim))
+                .child(self.branch_control(RefSide::Target, w, cx))
+        };
+        let settings_tip = self.state.shortcuts.caption(Shortcut::Settings, "Settings");
+        let totals = row()
+            .gap_4()
+            .child(counter("All", store::totals(self.review.files.iter()), p))
+            .child(counter(
+                "After filters",
+                store::display_totals(
+                    self.shown.iter().map(|&i| &self.review.files[i]),
+                    self.state.show_whitespace,
+                ),
+                p,
+            ));
+        let mut header = row()
+            .h(dp(52.))
+            .when(!w.is_fullscreen(), |s| s.pl(px(66.)))
+            .gap_2()
+            .child(icon_button(
+                "toggle-sidebar",
+                self.state.shortcuts.caption(
+                    Shortcut::Sidebar,
+                    if self.sidebar_slide.is_open() {
+                        "Hide file sidebar"
+                    } else {
+                        "Show file sidebar"
+                    },
+                ),
+                if self.sidebar_slide.is_open() {
+                    Symbol::HideSidebar
+                } else {
+                    Symbol::ShowSidebar
+                },
+                false,
+                p,
+                cx,
+                |v, w, cx| v.toggle_sidebar(w, cx),
+            ))
+            .when(!stacked, |s| s.child(branch_pickers()))
+            .child(icon_button(
+                "reload",
+                "Refresh",
+                if self.is_loading(LoadTrigger::Refresh) {
+                    Symbol::Loading
+                } else {
+                    Symbol::Refresh
+                },
+                false,
+                p,
+                cx,
+                |v, _, cx| v.refresh(cx),
+            ))
+            .child(
+                div()
+                    .id("window-drag")
+                    .flex_1()
+                    .h_full()
+                    .min_w(dp(12.))
+                    .debug_selector(|| "Titlebar drag spacer".into())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, event: &MouseDownEvent, w, cx| {
+                            if event.click_count == 2 {
+                                w.titlebar_double_click();
+                            } else if event.click_count == 1 {
+                                v.titlebar.drag_spacer();
+                            }
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        let mut second = None;
+        if compact {
+            second = Some(totals.pb_2());
+        } else {
+            header = header.child(totals.mr_3());
+        }
+        column()
+            .px(dp(12.))
+            .bg(rgb(p.panel))
+            .flex_shrink_0()
+            .child(
+                header
+                    .when(!self.files.enabled, |h| h.child(self.notes_button(w, cx)))
+                    .child(
+                        icon_button(
+                            "settings-tab",
+                            settings_tip,
+                            Symbol::Settings,
+                            self.page == Page::Settings,
+                            p,
+                            cx,
+                            |v, w, cx| v.toggle_panel(Page::Settings, w, cx),
+                        )
+                        .debug_selector(|| "Settings".into()),
+                    ),
+            )
+            .when(stacked, |s| s.child(branch_pickers().pb_1()))
+            .children(second)
+    }
+    fn sidebar(
+        &self,
+        width: Pixels,
+        skeleton: Option<Hsla>,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let p = self.colors;
+        let progress = self.filters_slide.value();
+        let cap = w.viewport_size().height * 0.44;
+        let height = self.filter_content_height.unwrap_or(cap).min(cap);
+        column()
+            .w(width)
+            .h_full()
+            .min_h_0()
+            .flex_shrink_0()
+            .pl_3()
+            .bg(rgb(p.panel))
+            .child(
+                row()
+                    .id("files-heading")
+                    .debug_selector(|| "Files changed heading".into())
+                    .relative()
+                    .h(dp(HEADER_HEIGHT))
+                    .flex_shrink_0()
+                    .gap_2()
+                    .child(
+                        label(
+                            if self.files.enabled {
+                                "Files"
+                            } else {
+                                "Files changed"
+                            },
+                            p.text,
+                        )
+                        .text_size(dp(16.))
+                        .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(div().flex_1())
+                    .when(!self.files.enabled && skeleton.is_none(), |r| {
+                        r.child(label(
+                            self.displayed_tree().matching_count.to_string(),
+                            p.dim,
+                        ))
+                    })
+                    .when(!self.files.enabled, |h| {
+                        h.child(icon_button(
+                            "filter-switch",
+                            "Filters",
+                            Symbol::Filters,
+                            self.filters_open,
+                            p,
+                            cx,
+                            |v, _, _| {
+                                v.filters_open = !v.filters_open;
+                                v.filters_slide.set(v.filters_open);
+                            },
+                        ))
+                    }),
+            )
+            .when(!self.files.enabled && progress > 0., |s| {
+                s.child(
+                    div()
+                        .relative()
+                        .h(height * progress)
+                        .mb(dp(8. * progress))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .rounded(dp(16.))
+                        .bg(rgb(p.layer))
+                        .opacity(progress)
+                        .child(
+                            div()
+                                .id("filter-scroll")
+                                .track_scroll(&self.filter_scroll)
+                                .debug_selector(|| "Filter options".into())
+                                .h(height)
+                                .overflow_y_scroll()
+                                .child(
+                                    div()
+                                        .on_children_prepainted(cx.processor(
+                                            |v, bounds: Vec<Bounds<Pixels>>, _, cx| {
+                                                if let Some(content) = bounds.first()
+                                                    && v.filter_content_height
+                                                        != Some(content.size.height)
+                                                {
+                                                    v.filter_content_height =
+                                                        Some(content.size.height);
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .child(self.filters(w, cx)),
+                                ),
+                        )
+                        .child(
+                            scroll_separator(&self.filter_edge, self.filter_scroll.clone(), p)
+                                .top_0(),
+                        ),
+                )
+            })
+            .child(match skeleton {
+                Some(ink) => startup::tree(ink),
+                None => column()
+                    .group("file-tree")
+                    .relative()
+                    .min_h_0()
+                    .flex_1()
+                    .child(self.file_tree(cx))
+                    .child(
+                        scroll_separator(
+                            if self.files.enabled {
+                                &self.files.tree_edge
+                            } else {
+                                &self.tree_edge
+                            },
+                            self.tree_scroll().base_handle().clone(),
+                            p,
+                        )
+                        .top_0(),
+                    ),
+            })
+    }
+    fn filters(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let p = self.colors;
+        let pattern_field = |title: &'static str, field: &Entity<InputState>| {
+            column()
+                .gap(dp(8.))
+                .child(label(title, p.dim))
+                .child(input(field, p, w, cx).bg(rgb(p.panel)))
+        };
+        let patterns = column()
+            .gap(dp(12.))
+            .child(pattern_field("Files to include", &self.ui.include))
+            .child(pattern_field("Files to exclude", &self.ui.exclude));
+        let mut visibility = column()
+            .gap(dp(8.))
+            .child(label("Visibility", p.text).font_weight(FontWeight::SEMIBOLD));
+        let reviewed = (None, ("Reviewed files", "Show files marked as reviewed"));
+        let patterns_by_type = PRESETS
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, entry)| (Some(i), entry));
+        for (preset, (name, patterns)) in std::iter::once(reviewed).chain(patterns_by_type) {
+            let enabled = preset.map_or(self.state.show_reviewed, |i| !self.state.presets[i]);
+            let toggle = row()
+                .id(name)
+                .debug_selector(move || name.into())
+                .focusable()
+                .tab_stop(true)
+                .border_1()
+                .border_color(transparent_black())
+                .focus(move |s| s.border_color(rgb(p.accent)))
+                .gap_2()
+                .h(dp(24.))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    if let Some(i) = preset {
+                        v.state.presets[i] = !v.state.presets[i];
+                    } else {
+                        v.state.show_reviewed = !v.state.show_reviewed;
+                    }
+                    v.refilter(cx);
+                    v.save()
+                }))
+                .child(visibility_switch(enabled, p))
+                .child(label(name, p.text))
+                .tooltip({
+                    move |w, cx| gpui_component::tooltip::Tooltip::new(patterns).build(w, cx)
+                });
+            visibility = visibility.child(toggle);
+        }
+        column()
+            .px_3()
+            .pt_3()
+            .pb(dp(8.))
+            .gap(dp(12.))
+            .child(patterns)
+            .child(visibility)
+    }
+    fn review_metadata(&self, w: &Window) -> Div {
+        let p = self.colors;
+        row()
+            .justify_end()
+            .min_w_0()
+            .overflow_hidden()
+            .gap_2()
+            .when_some(self.blame.as_ref().map(|b| &b.details), |bar, blame| {
+                let tip = format!("{}\n{}\n{}", blame.date, blame.subject, blame.sha);
+                bar.child(
+                    label(
+                        format!("{} ({})", blame.author, blame.relative_date()),
+                        p.dim,
+                    )
+                    .id("line-blame")
+                    .debug_selector(|| "Line blame".into())
+                    .when(self.files.enabled, |s| s.text_right())
+                    .min_w_0()
+                    .truncate()
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                    }),
+                )
+            })
+            .when_some(self.review.source_worktree.as_deref(), |bar, path| {
+                let name = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy();
+                let tip = format!("Worktree · {}", path.display());
+                bar.child(
+                    row()
+                        .id("worktree-name")
+                        .debug_selector(|| "Source worktree".into())
+                        .when(self.files.enabled, |s| s.flex_shrink_0().max_w_full())
+                        .min_w_0()
+                        .gap_2()
+                        .child(Symbol::Worktree.icon(p.dim))
+                        .child(self.fitted_label(&name, px(12.), w))
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                        }),
+                )
+            })
+    }
+    fn view_selector(&self, kind: ViewSelector, cx: &Context<Self>) -> Div {
+        let p = self.colors;
+        let group = row().gap_1().bg(rgb(p.panel));
+        let (id, options, second_selected, group) = match kind {
+            ViewSelector::Workspace => (
+                "review-mode",
+                [("Diff", Symbol::Diff), ("File", Symbol::File)],
+                self.files.enabled,
+                group
+                    .debug_selector(|| "Workspace view switcher".into())
+                    .h(dp(TAB_HEIGHT))
+                    .p(dp(VIEW_SELECTOR_INSET - 1.))
+                    .border(dp(1.))
+                    .border_color(rgb(p.border))
+                    .flex_shrink_0()
+                    .rounded_full(),
+            ),
+            ViewSelector::DiffLayout => (
+                "diff-layout",
+                [("Inline", Symbol::Inline), ("Side by side", Symbol::Split)],
+                self.state.split,
+                group.w_full().p_1().rounded_t(dp(20.)).rounded_b(dp(5.)),
+            ),
+        };
+        group.children(
+            options
+                .into_iter()
+                .enumerate()
+                .map(|(index, (name, icon))| {
+                    let second = index == 1;
+                    let segment = button(
+                        (id, index),
+                        name,
+                        second_selected == second,
+                        p,
+                        cx,
+                        move |v, w, cx| match kind {
+                            ViewSelector::Workspace => v.switch_view(second, w, cx),
+                            ViewSelector::DiffLayout => v.switch_layout(second, cx),
+                        },
+                    )
+                    .gap_1()
+                    .flex_row_reverse()
+                    .child(match kind {
+                        ViewSelector::Workspace => icon
+                            .icon_at(p.dim, 12)
+                            .debug_selector(move || format!("{name} mode icon")),
+                        ViewSelector::DiffLayout => icon.icon(p.dim),
+                    });
+                    match kind {
+                        ViewSelector::Workspace => segment
+                            .h(dp(TAB_HEIGHT - 2. * VIEW_SELECTOR_INSET))
+                            .debug_selector(move || format!("{name} view")),
+                        ViewSelector::DiffLayout => segment.flex_1(),
+                    }
+                }),
+        )
+    }
+
+    fn toolbar(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let p = self.colors;
+        let displayed = crate::navigation::displayed_files(&self.shown, self.note_file);
+        let folded = !displayed.is_empty() && displayed.iter().all(|i| self.collapsed.contains(i));
+        search_row()
+            .px(dp(PANE_GAP))
+            .w_full()
+            .justify_end()
+            .child(self.view_selector(ViewSelector::Workspace, cx))
+            .when(self.files.enabled, |bar| bar.child(self.tab_strip(w, cx)))
+            .when(!self.files.enabled, |bar| {
+                bar.child(div().flex_1()).child(self.review_metadata(w))
+            })
+            .child(
+                icon_button(
+                    "find-trigger",
+                    self.state.shortcuts.caption(Shortcut::Find, "Find"),
+                    Symbol::Find,
+                    self.find_open,
+                    p,
+                    cx,
+                    |v, w, cx| {
+                        if v.find_open {
+                            v.ui.find.update(cx, |s, cx| s.focus(w, cx));
+                        } else {
+                            v.invoke_find(w, cx)
+                        }
+                    },
+                )
+                .size(dp(TAB_HEIGHT))
+                .debug_selector(|| "Open Find".into()),
+            )
+            .when(!self.files.enabled, |bar| {
+                bar.child(
+                    icon_button(
+                        "fold",
+                        if folded { "Expand all" } else { "Collapse all" },
+                        if folded {
+                            Symbol::Expand
+                        } else {
+                            Symbol::Collapse
+                        },
+                        false,
+                        p,
+                        cx,
+                        move |v, _, _| {
+                            if folded {
+                                for i in
+                                    crate::navigation::displayed_files(&v.shown, v.note_file).iter()
+                                {
+                                    v.collapsed.remove(i);
+                                }
+                            } else {
+                                v.collapsed.extend(
+                                    crate::navigation::displayed_files(&v.shown, v.note_file)
+                                        .iter()
+                                        .copied(),
+                                );
+                            }
+                            v.rebuild()
+                        },
+                    )
+                    .size(dp(TAB_HEIGHT)),
+                )
+            })
+    }
+    fn review_page(&self, skeleton: Option<Hsla>, w: &Window, cx: &Context<Self>) -> Div {
+        let rail = self.sidebar_size(w.viewport_size().width);
+        let progress = self.panel_slide.value();
+        let panel = progress > 0.;
+        let dock = panel && self.dock_panel(w);
+        let surface = self.colors.layer;
+        let divider = div()
+            .id("sidebar-resize")
+            .debug_selector(|| "Resize sidebar".into())
+            .w(dp(RESIZE_HANDLE))
+            .h_full()
+            .flex_shrink_0()
+            .group("sidebar-divider")
+            .flex()
+            .justify_center()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .child(
+                div()
+                    .id("resize-indicator")
+                    .debug_selector(|| "Resize indicator".into())
+                    .w(dp(2.))
+                    .h_full()
+                    .rounded_full()
+                    .when(self.resize_start.is_some(), |line| line.bg(rgb(surface)))
+                    .group_hover("sidebar-divider", move |line| line.bg(rgb(surface))),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                    if !v.sidebar_slide.moving() && v.sidebar_slide.is_open() {
+                        v.resize_start = Some((e.position.x, rail));
+                        cx.notify();
+                    }
+                    cx.stop_propagation()
+                }),
+            );
+        let document = if self.files.enabled {
+            self.file_document(w, cx)
+        } else {
+            column()
+                .id("document-pane")
+                .debug_selector(|| "Diff pane".into())
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .when(skeleton.is_none(), |s| s.rounded(dp(CARD_RADIUS)))
+                .when_some(skeleton, |s, ink| {
+                    let layout = startup::DiffLayout {
+                        split: self.state.split,
+                        unzoomed_viewport_height: f32::from(w.viewport_size().height)
+                            / self.state.zoom.factor(),
+                    };
+                    s.rounded_t(dp(CARD_RADIUS))
+                        .child(startup::diff(self.colors, ink, layout))
+                })
+                .when(
+                    skeleton.is_none() && self.rows.is_empty() && self.inline_draft.is_none(),
+                    |s| {
+                        let state =
+                            if self.review.root.as_os_str().is_empty() && !self.error.is_empty() {
+                                ReviewState::LoadError
+                            } else if self.review.files.is_empty() {
+                                ReviewState::NoChanges
+                            } else {
+                                ReviewState::Filtered
+                            };
+                        s.child(review_state_message(state, self.colors.dark))
+                    },
+                )
+                .when(!self.rows.is_empty() || self.inline_draft.is_some(), |s| {
+                    s.child(
+                        column()
+                            .relative()
+                            .overflow_hidden()
+                            .min_h_0()
+                            .flex_1()
+                            .child(
+                                list(
+                                    self.scroll.clone(),
+                                    cx.processor(move |v, ix, w, cx| {
+                                        v.diff_row(ix, w, cx)
+                                            .when(
+                                                !matches!(
+                                                    v.rows[ix],
+                                                    Row::Draft(_) | Row::Note(..)
+                                                ),
+                                                |r| {
+                                                    let file = v.rows[ix].file();
+                                                    r.on_any_mouse_down(
+                                                        DiffLocation::header(
+                                                            file,
+                                                            v.review.files[file].status,
+                                                        )
+                                                        .secondary_click(cx),
+                                                    )
+                                                },
+                                            )
+                                            .id(("diff-row", ix))
+                                            .debug_selector(|| format!("row-{ix}"))
+                                            .into_any_element()
+                                    }),
+                                )
+                                .flex_1()
+                                .min_h_0()
+                                .w_full(),
+                            )
+                            .child(self.diff_overlays(cx)),
+                    )
+                })
+        };
+        let overlay_tree = w.viewport_size().width < self.state.zoom.px(660.);
+        let z = self.state.zoom;
+        let slide = self.sidebar_slide.value();
+        let document_left = if overlay_tree {
+            z.px(PANE_GAP)
+        } else {
+            (rail + z.px(RESIZE_HANDLE)) * slide + z.px(PANE_GAP) * (1. - slide)
+        };
+        let panel_space = z.px(SUPPORT_WIDTH + PANE_GAP);
+        let room_beside_panel = w.viewport_size().width
+            - document_left
+            - z.px(PANE_GAP + 2. * FLOATING_INSET)
+            - panel_space;
+        // Keep both Find and overlay panel actions reachable at narrow widths.
+        let find_visible =
+            self.find_open || self.find_slide.moving() || (self.find_open && self.choices.moving());
+        let find_above_panel = find_visible && !dock && room_beside_panel < z.px(244.);
+        let panel_top = if find_above_panel {
+            z.px(HEADER_HEIGHT)
+                + (z.px(2. * FLOATING_INSET) + self.find_height.get()) * self.find_slide.value()
+        } else {
+            px(0.)
+        };
+        let mut sidebar = (self.sidebar_slide.value() > 0.).then(|| {
+            row()
+                .when(overlay_tree, |s| {
+                    s.absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .occlude()
+                        .bg(rgb(self.colors.panel))
+                        .shadow_md()
+                })
+                .h_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .justify_end()
+                .w((rail + self.state.zoom.px(RESIZE_HANDLE)) * self.sidebar_slide.value())
+                .track_focus(&self.sidebar_focus)
+                .child(self.sidebar(rail, skeleton, w, cx))
+                .child(divider)
+        });
+        div()
+            .relative()
+            .flex()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_hidden()
+            .pr(dp(PANE_GAP))
+            .children(sidebar.take_if(|_| !overlay_tree))
+            .child(
+                column()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex_1()
+                    .pl(dp(PANE_GAP
+                        * if overlay_tree {
+                            1.
+                        } else {
+                            1. - self.sidebar_slide.value()
+                        }))
+                    .when(skeleton.is_none(), |s| s.pb(dp(PANE_GAP)))
+                    .child(document),
+            )
+            .when(dock, |s| {
+                s.child(
+                    div()
+                        .w(dp((SUPPORT_WIDTH + PANE_GAP) * progress))
+                        .flex_shrink_0(),
+                )
+            })
+            .children(sidebar)
+            .when(panel, |s| {
+                s.child(self.right_panel(dock, progress, panel_top, w, cx))
+            })
+            .when(find_visible, |s| {
+                let right = if find_above_panel {
+                    px(0.)
+                } else {
+                    panel_space * progress
+                };
+                let left = document_left + z.px(FLOATING_INSET);
+                let right = right + z.px(PANE_GAP + FLOATING_INSET);
+                let compact = w.viewport_size().width - left - right < z.px(460.);
+                let progress = self.find_slide.value();
+                // Clip just the moving edge, so Find slides out from below the header.
+                s.child(
+                    div()
+                        .absolute()
+                        .left(left)
+                        .right(right)
+                        .top(dp(HEADER_HEIGHT + FLOATING_INSET))
+                        .flex()
+                        .justify_end()
+                        .items_start()
+                        .when(progress < 1., |r| r.overflow_hidden())
+                        .child(
+                            column()
+                                .w(dp(500.))
+                                .max_w_full()
+                                .min_w_0()
+                                .mt(-(self.find_height.get() + z.px(FLOATING_INSET))
+                                    * (1. - progress))
+                                .on_children_prepainted(cx.processor(
+                                    |v, bounds: Vec<Bounds<Pixels>>, w, cx| {
+                                        if let Some(b) = bounds.first()
+                                            && v.find_height.replace(b.size.height) != b.size.height
+                                        {
+                                            w.request_animation_frame();
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .child(self.floating_find(compact, w, cx)),
+                        ),
+                )
+            })
+    }
+    fn right_panel(
+        &self,
+        dock: bool,
+        progress: f32,
+        top: Pixels,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.colors;
+        let settings = self.panel_content == Page::Settings;
+        column()
+            .id("supporting-pane")
+            .debug_selector(|| {
+                if dock {
+                    "Docked panel".into()
+                } else {
+                    "Overlay panel".into()
+                }
+            })
+            .absolute()
+            .top(top)
+            .bottom(dp(PANE_GAP))
+            .right(dp(PANE_GAP - (1. - progress) * (SUPPORT_WIDTH + PANE_GAP)))
+            .w(dp(SUPPORT_WIDTH))
+            .occlude()
+            .overflow_hidden()
+            .rounded(dp(20.))
+            .bg(rgb(p.layer))
+            .when(!dock, |s| s.shadow_lg())
+            .track_focus(&self.panel_focus)
+            .child(
+                row()
+                    .px_4()
+                    .pt_4()
+                    .pb_2()
+                    .justify_between()
+                    .child(heading(if settings { "Settings" } else { "Review notes" }))
+                    .child(icon_button(
+                        "close-panel",
+                        "Close",
+                        Symbol::Close,
+                        false,
+                        p,
+                        cx,
+                        |v, w, cx| v.close_panel(w, cx),
+                    )),
+            )
+            .child(
+                column()
+                    .relative()
+                    .min_h_0()
+                    .flex_1()
+                    .child(if settings {
+                        self.settings(w, cx)
+                    } else {
+                        self.notes(cx)
+                    })
+                    .child(if settings {
+                        scroll_separator(&self.settings_edge, self.settings_scroll.clone(), p)
+                            .top_0()
+                    } else {
+                        scroll_separator(&self.notes_edge, self.notes_scroll.clone(), p).top_0()
+                    }),
+            )
+    }
+    fn header_paths(&self, file: &crate::git::File, w: &Window) -> Div {
+        let path = |path: &std::path::Path| {
+            let style = TextStyle {
+                color: rgb(self.colors.dim).into(),
+                ..w.text_style()
+            };
+            self.styled_fitted_label(&path.to_string_lossy(), px(11.), style, w)
+                .max_w_full()
+                .h(dp(15.))
+        };
+        if file.status == 'R' {
+            row()
+                .min_w_0()
+                .max_h(dp(30.))
+                .overflow_hidden()
+                .flex_wrap()
+                .gap_x(dp(4.))
+                .child(path(&file.before))
+                .child(
+                    row()
+                        .min_w_0()
+                        .max_w_full()
+                        .gap(dp(4.))
+                        .child(Symbol::Moved.icon(self.colors.dim))
+                        .child(path(&file.path)),
+                )
+        } else {
+            path(
+                file.path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("")),
+            )
+        }
+    }
+
+    pub(crate) fn file_header(
+        &self,
+        fi: usize,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let f = &self.review.files[fi];
+        let p = self.colors;
+        let base = div().flex().w_full().min_w_0();
+        let closed = self.collapsed.contains(&fi);
+        let hint = paths_tooltip(f);
+        let style = TextStyle {
+            color: rgb(p.text).into(),
+            font_weight: FontWeight::SEMIBOLD,
+            ..w.text_style()
+        };
+        let title = self
+            .styled_fitted_label(f.name(), px(14.), style, w)
+            .id(("file-name", fi))
+            .debug_selector(|| format!("file-name-{fi}"));
+        let identity = row()
+            .min_w_0()
+            .flex_1()
+            .gap_2()
+            .child(crate::file_icons::icon(f, p.dark, 16.))
+            .child(title.max_w(relative(0.54)))
+            .when_some(file_badge(f.status, p, 16), |r, b| {
+                r.child(
+                    b.id(("file-status", fi))
+                        .debug_selector(|| format!("file-status-{fi}")),
+                )
+            })
+            .child(div().min_w_0().flex_1().child(self.header_paths(f, w)));
+        base.h(dp(HEADER_HEIGHT))
+            .overflow_hidden()
+            .id(("card-title", fi))
+            .capture_any_mouse_down(DiffLocation::header(fi, f.status).secondary_click(cx))
+            .debug_selector(|| format!("card-title-{fi}"))
+            .bg(rgb(p.layer))
+            .rounded_t(dp(CARD_RADIUS))
+            .when(closed, |s| s.rounded_b(dp(CARD_RADIUS)))
+            .child(
+                row()
+                    .id(("header", fi))
+                    .w_full()
+                    .min_w_0()
+                    .pl_3()
+                    .pr_1()
+                    .py(dp(DIFF_BAND_PADDING))
+                    .gap_2()
+                    .child(
+                        row()
+                            .id(("toggle-file", fi))
+                            .gap_2()
+                            .min_w_0()
+                            .flex_1()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.toggle_file(fi);
+                                cx.notify()
+                            }))
+                            .tooltip(move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
+                            })
+                            .child(
+                                if closed {
+                                    Symbol::Disclosure
+                                } else {
+                                    Symbol::Next
+                                }
+                                .icon(p.dim),
+                            )
+                            .child(identity),
+                    )
+                    .child(self.review_checkbox(fi, cx))
+                    .child(
+                        self.editor_button(("open", fi), cx, move |v, cx| v.open_file(fi, cx))
+                            .debug_selector(move || format!("open-file-{fi}")),
+                    ),
+            )
+    }
+    fn editor_button(
+        &self,
+        id: impl Into<ElementId>,
+        cx: &Context<Self>,
+        open: impl Fn(&mut Viewer, &mut Context<Viewer>) + 'static,
+    ) -> Stateful<Div> {
+        icon_button(
+            id,
+            format!("Open in {}", self.state.editor),
+            Symbol::Open,
+            false,
+            self.colors,
+            cx,
+            move |v, _, cx| open(v, cx),
+        )
+    }
+
+    fn review_checkbox(&self, file: usize, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.colors;
+        let checked = self.reviewed.contains(&file);
+        let tip = if checked {
+            "Mark as unreviewed"
+        } else {
+            "Mark as reviewed"
+        };
+        control(("review-file", file), false, p)
+            .size(dp(32.))
+            .debug_selector(move || format!("review-file-{file}"))
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
+            .child(
+                row()
+                    .size(dp(16.))
+                    .justify_center()
+                    .rounded(dp(4.))
+                    .border_1()
+                    .border_color(rgb(if checked { p.accent } else { p.dim }))
+                    .when(checked, |s| {
+                        s.bg(rgb(p.accent))
+                            .child(Symbol::Check.icon_at(p.on_accent, 12))
+                    }),
+            )
+            .on_click(cx.listener(move |v, _, _, cx| {
+                cx.stop_propagation();
+                v.toggle_reviewed(file, cx);
+            }))
+    }
+
+    pub(crate) fn diff_row(&self, ix: usize, w: &Window, cx: &Context<Self>) -> Div {
+        let p = self.colors;
+        let r = self.rows[ix];
+        let fi = r.file();
+        let f = &self.review.files[fi];
+        let base = div().flex().w_full().min_w_0();
+        match r {
+            Row::Header(_) => div()
+                .w_full()
+                .when(self.collapsed.contains(&fi), |r| r.pb(dp(CARD_GAP)))
+                .child(self.file_header(fi, w, cx)),
+            Row::Gap(_, id) => {
+                use crate::git::RevealFrom;
+                let gap = &self
+                    .projection(fi)
+                    .map_or(f.gaps.as_slice(), |diff| &diff.gaps)[id];
+                let remaining = gap.hidden.len();
+                let action = |from: RevealFrom| {
+                    let (direction, symbol) = match from {
+                        RevealFrom::Above => ("below", Symbol::FoldDown),
+                        RevealFrom::Below => ("above", Symbol::FoldUp),
+                    };
+                    let n = remaining.min(20);
+                    let tip = format!(
+                        "Reveal {n} {} {direction}",
+                        if n == 1 { "line" } else { "lines" }
+                    );
+                    icon_button(
+                        (direction, ix),
+                        tip,
+                        symbol,
+                        false,
+                        p,
+                        cx,
+                        move |v, _, cx| v.expand_gap(fi, id, from, cx),
+                    )
+                };
+                row()
+                    .w_full()
+                    .gap_1()
+                    .px_3()
+                    .py(dp(DIFF_BAND_PADDING))
+                    .bg(rgb(p.gap_surface()))
+                    .when(remaining <= 20, |r| r.child(action(gap.direction)))
+                    .when(remaining > 20 && gap.has_previous, |r| {
+                        r.child(action(RevealFrom::Above))
+                    })
+                    .when(remaining > 20 && gap.has_next, |r| {
+                        r.child(action(RevealFrom::Below))
+                    })
+                    .child(label(
+                        format!(
+                            "{remaining} hidden {}",
+                            if remaining == 1 { "line" } else { "lines" }
+                        ),
+                        p.dim,
+                    ))
+            }
+            Row::Info(_) => base.bg(rgb(p.bg)).px_3().py_2().child(label(
+                if f.binary {
+                    "Binary file"
+                } else if f.status == 'R' {
+                    "File renamed"
+                } else if f.whole() && !f.lines.is_empty() {
+                    "Only whitespace changes"
+                } else if f.whole() {
+                    "Empty file"
+                } else {
+                    "File metadata changed"
+                },
+                p.dim,
+            )),
+            Row::Note(_, i) => {
+                self.annotation_block(fi, self.state.notes[i].side, self.inline_note(i, cx))
+            }
+            Row::Draft(_) => base
+                .h(self.draft_height + self.state.zoom.px(2. * FLOATING_INSET))
+                .bg(rgb(p.bg)),
+            Row::End(_) => div().w_full().pb(dp(CARD_GAP)).child(
+                div()
+                    .w_full()
+                    .h(dp(CARD_RADIUS))
+                    .bg(rgb(p.bg))
+                    .rounded_b(dp(CARD_RADIUS)),
+            ),
+            Row::Code(_, a, b) => {
+                if let Some(i) = a.or(b)
+                    && f.lines[i].kind == Kind::Hunk
+                {
+                    return base.bg(rgb(p.layer)).px_3().py_1().child(
+                        label(f.lines[i].text.clone(), p.dim)
+                            .font_family(self.state.code_font.clone()),
+                    );
+                }
+                if self.state.split && !f.whole() {
+                    base.child(
+                        self.cell(fi, (a, b), Side::Base, true, cx)
+                            .id(("base-cell", ix))
+                            .debug_selector(|| format!("left-{ix}")),
+                    )
+                    .child(
+                        self.cell(fi, (a, b), Side::Source, true, cx)
+                            .id(("source-cell", ix))
+                            .debug_selector(|| format!("right-{ix}")),
+                    )
+                } else {
+                    let cells = if self.projection(fi).is_some() {
+                        (a, b)
+                    } else {
+                        let i = a.unwrap();
+                        (f.lines[i].old.map(|_| i), f.lines[i].new.map(|_| i))
+                    };
+                    let side = if cells.1.is_some() {
+                        Side::Source
+                    } else {
+                        Side::Base
+                    };
+                    base.child(self.cell(fi, cells, side, false, cx))
+                }
+            }
+        }
+    }
+    fn cell(
+        &self,
+        fi: usize,
+        cells: crate::whitespace::Cells,
+        side: Side,
+        split: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let p = self.colors;
+        let f = self.code_file(fi);
+        let base = div()
+            .flex()
+            .w(relative(if split { 0.5 } else { 1. }))
+            .flex_shrink_0()
+            .min_w_0()
+            .overflow_hidden()
+            .min_h(dp(22.))
+            .py(dp(2.))
+            .pr(dp(6.))
+            .when(split && side == Side::Source, |s| {
+                s.border_l_1().border_color(rgb(p.layer))
+            });
+        let li = match side {
+            Side::Base => cells.0,
+            Side::Source => cells.1,
+        };
+        let Some(li) = li else {
+            return base
+                .on_any_mouse_down(
+                    DiffLocation {
+                        file: fi,
+                        side,
+                        line: 1,
+                    }
+                    .secondary_click(cx),
+                )
+                .bg(rgb(p.bg));
+        };
+        let line = &f.lines[li];
+        let kind = (!self.files.enabled)
+            .then(|| self.projection(fi))
+            .flatten()
+            .map_or(line.kind, |diff| {
+                if diff.material(side, li) {
+                    match side {
+                        Side::Base => Kind::Delete,
+                        Side::Source => Kind::Add,
+                    }
+                } else {
+                    Kind::Context
+                }
+            });
+        let number = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
+        let gutter = |n: Option<usize>, gutter_side: Side| {
+            label(number(n), p.code_dim)
+                .when_some(n, |g, line| {
+                    g.on_any_mouse_down(
+                        DiffLocation {
+                            file: fi,
+                            side: gutter_side,
+                            line,
+                        }
+                        .secondary_click(cx),
+                    )
+                })
+                .w(dp(34.))
+                .flex_shrink_0()
+                .text_right()
+                .pr_1()
+                .text_size(dp(10.))
+                .line_height(dp(18.))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |v, e: &MouseUpEvent, _, cx| {
+                        if e.click_count == 1
+                            && let Some(n) = side.number(&v.code_file(fi).lines[li])
+                        {
+                            v.blame_line(fi, side, n, cx);
+                        }
+                    }),
+                )
+        };
+        // Unified context lines represent both sides; split cells represent just one.
+        let represented_side = if split || line.old.is_none() || line.new.is_none() {
+            Some(side)
+        } else {
+            None
+        };
+        let mut marks = if self.files.enabled {
+            Vec::new()
+        } else {
+            self.note_index.ranges(fi, li, represented_side)
+        };
+        if !self.files.enabled
+            && let Some((file, first, last)) = self.inline_draft
+            && file == fi
+            && let Some((None, n)) = &self.draft
+            && represented_side.is_none_or(|side| side == n.side)
+            && let Some(range) = crate::annotations::note_bytes(n, first..=last, li, line)
+        {
+            marks.push(range);
+        }
+        let note = !marks.is_empty();
+        let selection = (self.selected_diff == Some(fi))
+            .then_some(0..line.text.len())
+            .or_else(|| {
+                self.selection.and_then(|(a, b)| {
+                    if a.file != fi || represented_side.is_some_and(|cell| cell != a.side) {
+                        return None;
+                    }
+                    let (a, b) = if (a.line, a.byte) <= (b.line, b.byte) {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
+                    (a.line <= li && li <= b.line).then_some({
+                        (if li == a.line { a.byte } else { 0 })..(if li == b.line {
+                            b.byte
+                        } else {
+                            line.text.len()
+                        })
+                    })
+                })
+            });
+        let matches: Vec<_> = self
+            .hits
+            .on_line(fi, li)
+            .filter_map(|(i, h)| Some((h.bytes(li, line, represented_side)?, i == self.hit)))
+            .collect();
+        let text = StyledText::new(line.text.clone())
+            .with_highlights(styles(line, side, p, selection, &matches, &marks));
+        let layout = text.layout().clone();
+        let drag = layout.clone();
+        let bg = if f.whole() {
+            p.bg
+        } else {
+            match kind {
+                Kind::Add => p.add_bg,
+                Kind::Delete => p.del_bg,
+                _ => p.bg,
+            }
+        };
+        base.on_any_mouse_down(
+            DiffLocation {
+                file: fi,
+                side,
+                line: side.number(line).unwrap(),
+            }
+            .secondary_click(cx),
+        )
+        .bg(rgb(bg))
+        .cursor(CursorStyle::IBeam)
+        .text_color(rgb(p.code_text))
+        .font_family(self.state.code_font.clone())
+        .text_size(dp(12.))
+        .line_height(dp(18.))
+        .when(!self.files.enabled && !split && !f.whole(), |r| {
+            r.child(gutter(cells.0.and_then(|i| f.lines[i].old), Side::Base))
+                .child(gutter(cells.1.and_then(|i| f.lines[i].new), Side::Source))
+        })
+        .when(self.files.enabled || split || f.whole(), |r| {
+            r.child(gutter(side.number(line), side))
+        })
+        .when(!self.files.enabled && self.state.show_line_signs, |r| {
+            let (mark, color) = match kind {
+                Kind::Add => ("+", p.plus),
+                Kind::Delete => ("−", p.minus),
+                _ => ("", p.dim),
+            };
+            r.child(
+                label(mark, color)
+                    .id(("line-sign", li))
+                    .debug_selector(move || format!("sign-{fi}-{li}-{}", side.label()))
+                    .w(dp(12.))
+                    .flex_shrink_0()
+                    .line_height(dp(18.)),
+            )
+        })
+        .child(
+            div()
+                .w(dp(14.))
+                .flex_shrink_0()
+                .when(note, |s| s.child(Symbol::Annotation.icon(p.accent))),
+        )
+        .child(
+            div()
+                .on_children_prepainted({
+                    let endpoint = self.selection_point.clone();
+                    let selected = self.selection.map(|(_, b)| b).filter(|b| {
+                        b.file == fi && b.line == li && represented_side.is_none_or(|s| s == b.side)
+                    });
+                    let geometry = self.center_match.clone();
+                    let active = self
+                        .hits
+                        .get(self.hit)
+                        .filter(|h| {
+                            h.file == fi
+                                && (h.first == li || h.last == li)
+                                && (h.side == side
+                                    || represented_side.is_none()
+                                    || h.shared && side == Side::Source)
+                        })
+                        .cloned();
+                    let layout = layout.clone();
+                    move |_, _, _| {
+                        if let Some(b) = selected {
+                            endpoint.set(layout.position_for_index(b.byte));
+                        }
+                        if let (Some(g), Some(h)) = (&geometry, &active) {
+                            if h.first == li {
+                                g.start.set(layout.position_for_index(h.start));
+                            }
+                            if h.last == li {
+                                g.bottom.set(
+                                    layout
+                                        .position_for_index(h.end)
+                                        .map(|p| p.y + layout.line_height()),
+                                );
+                            }
+                        }
+                    }
+                })
+                .id(SharedString::from(format!(
+                    "code-{fi}-{li}-{}",
+                    side.label()
+                )))
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .debug_selector(|| format!("code-{fi}-{li}-{}", side.label()))
+                .on_click(cx.listener(move |v, event: &ClickEvent, _, cx| {
+                    if event.standard_click()
+                        && event.click_count() == 1
+                        && v.selection.is_some_and(|(a, b)| a == b)
+                        && let Some(n) = side.number(&v.code_file(fi).lines[li])
+                    {
+                        v.blame_line(fi, side, n, cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, e: &MouseDownEvent, w, cx| {
+                        if e.modifiers.control {
+                            return;
+                        }
+                        v.dismiss_hover(cx);
+                        let unit = if e.click_count == 2 {
+                            SelectionUnit::Word
+                        } else {
+                            SelectionUnit::Character
+                        };
+                        let hit = unit.hit(&layout, e.position, &v.code_file(fi).lines[li].text);
+                        let start = Pos {
+                            file: fi,
+                            side,
+                            line: li,
+                            byte: hit.start,
+                        };
+                        let gesture = SelectionDrag {
+                            unit,
+                            start,
+                            end_byte: hit.end,
+                        };
+                        v.selected_diff = None;
+                        v.selection_drag = Some(gesture);
+                        v.selection = Some((
+                            start,
+                            Pos {
+                                byte: hit.end,
+                                ..start
+                            },
+                        ));
+                        w.focus(&v.focus);
+                        cx.notify()
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |v, e: &MouseMoveEvent, _, cx| {
+                    if e.pressed_button.is_none() {
+                        v.hover_code(
+                            Pos {
+                                file: fi,
+                                side,
+                                line: li,
+                                byte: 0,
+                            },
+                            &drag,
+                            e.position,
+                            cx,
+                        );
+                    }
+                    if let Some(gesture) = v.selection_drag
+                        && gesture.start.file == fi
+                        && v.resize_start.is_none()
+                        && e.pressed_button == Some(MouseButton::Left)
+                    {
+                        // A unified context row may anchor a selection in either revision.
+                        let current_side = v.selection.map_or(gesture.start.side, |(a, _)| a.side);
+                        let selected_side = represented_side.unwrap_or(current_side);
+                        if current_side != selected_side
+                            && (split
+                                || selected_side
+                                    .number(&v.code_file(fi).lines[gesture.start.line])
+                                    .is_none())
+                        {
+                            return;
+                        }
+                        let hit =
+                            gesture
+                                .unit
+                                .hit(&drag, e.position, &v.code_file(fi).lines[li].text);
+                        let pos = Pos {
+                            file: fi,
+                            side: selected_side,
+                            line: li,
+                            byte: hit.start,
+                        };
+                        let selection = gesture.selection_to(pos, hit.end);
+                        if v.selection != Some(selection) {
+                            v.selection = Some(selection);
+                            cx.notify();
+                        }
+                    }
+                }))
+                .child(text),
+        )
+    }
+    // The root paints after Settings, so the trigger and scroll clip are from this frame.
+    fn swatch_popup(&self, setting: ColorSetting, cx: &Context<Self>) -> impl IntoElement {
+        let anchor = self.color_pickers[setting as usize].bounds.clone();
+        let view = cx.entity();
+        let mut grid = self.swatches(setting, cx).into_any_element();
+        canvas(
+            move |viewport, w, cx| {
+                let Some(trigger) = anchor.get() else {
+                    w.defer(cx, move |_, cx| {
+                        view.update(cx, |v, cx| {
+                            if v.open_swatches == Some(setting) {
+                                v.open_swatches = None;
+                                cx.notify();
+                            }
+                        })
+                    });
+                    return None;
+                };
+                let size = grid.layout_as_root(
+                    size(AvailableSpace::MaxContent, AvailableSpace::MinContent),
+                    w,
+                    cx,
+                );
+                let gap = w.rem_size() * 0.25;
+                let margin = w.rem_size() * 0.5;
+                let below = trigger.bottom() + gap;
+                let above = trigger.top() - gap - size.height;
+                let max_y = viewport.bottom() - margin - size.height;
+                let y = if below <= max_y { below } else { above }
+                    .min(max_y)
+                    .max(viewport.top() + margin);
+                let x = trigger
+                    .left()
+                    .min(viewport.right() - margin - size.width)
+                    .max(viewport.left() + margin);
+                grid.prepaint_at(point(x, y), w, cx);
+                Some(grid)
+            },
+            |_, grid, w, cx| {
+                if let Some(mut grid) = grid {
+                    grid.paint(w, cx);
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+    fn swatches(&self, setting: ColorSetting, cx: &Context<Self>) -> Stateful<Div> {
+        use gpui_component::ColorName::*;
+        let p = self.colors;
+        let scales = [950, 900, 800, 700, 600, 500, 400, 300, 200, 100, 50];
+        column()
+            .id("shade-grid")
+            .debug_selector(|| "Shade grid".into())
+            .w(dp(312.))
+            .occlude()
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(move |v, event: &MouseDownEvent, _, cx| {
+                if !v.color_pickers[setting as usize]
+                    .bounds
+                    .get()
+                    .is_some_and(|row| row.contains(&event.position))
+                {
+                    v.open_swatches = None;
+                    cx.notify();
+                }
+            }))
+            .gap_1()
+            .p_2()
+            .rounded(dp(16.))
+            .bg(rgb(p.panel))
+            .children(
+                [Gray, Red, Orange, Yellow, Green, Cyan, Blue, Purple, Pink].map(|family| {
+                    row().w_full().gap_1().children(scales.map(|scale| {
+                        let color = family.scale(scale);
+                        let choice = ColorChoice::from_color(color);
+                        let name = format!("{family} {scale}");
+                        let selected = self.state.interface_colors[setting] == choice;
+                        button_shape(SharedString::from(format!("swatch-{name}")))
+                            .debug_selector(|| name.clone())
+                            .h(dp(22.))
+                            .min_w_0()
+                            .flex_1()
+                            .rounded(dp(5.))
+                            .bg(color)
+                            .border_1()
+                            .border_color(transparent_black())
+                            .hover(move |s| s.border_color(rgb(p.text)))
+                            .focus(move |s| s.border_color(rgb(p.accent)))
+                            .when(selected, |r| {
+                                r.child(Symbol::Check.icon(if color.l > 0.5 {
+                                    0
+                                } else {
+                                    0xffffff
+                                }))
+                            })
+                            .tooltip(move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(name.clone()).build(w, cx)
+                            })
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_swatches = None;
+                                v.select_color(setting, choice, w, cx);
+                                w.focus(&v.color_pickers[setting as usize].focus);
+                            }))
+                    }))
+                }),
+            )
+    }
+    fn color_options(&self, setting: ColorSetting, cx: &Context<Self>) -> Div {
+        let p = self.colors;
+        let picker = &self.color_pickers[setting as usize];
+        let current = self.state.interface_colors[setting];
+        let preview = |choice: ColorChoice| match (setting, choice) {
+            (ColorSetting::Background, ColorChoice::Theme) => p.bg,
+            _ => choice.seed(&self.state.theme, p.dark),
+        };
+        let choices = [ColorChoice::Theme, ColorChoice::Custom(preview(current))];
+        settings_options().children(choices.into_iter().enumerate().map(|(i, choice)| {
+            let name = choice.label();
+            let selected = current.label() == name;
+            let swatch = div()
+                .size(dp(16.))
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(preview(choice)));
+            let option = choice_row(
+                (setting.title(), i),
+                name,
+                selected,
+                swatch,
+                (i, choices.len()),
+                &picker.motion,
+                p,
+            )
+            .debug_selector(|| format!("{} {name}", setting.title()))
+            .when(matches!(choice, ColorChoice::Custom(_)), |r| {
+                r.track_focus(&picker.focus)
+            })
+            .on_click(cx.listener(move |v, _, w, cx| {
+                if matches!(choice, ColorChoice::Custom(_)) {
+                    v.open_swatches = (v.open_swatches != Some(setting)).then_some(setting);
+                    cx.notify();
+                } else {
+                    v.open_swatches = None;
+                    v.select_color(setting, choice, w, cx);
+                }
+            }));
+            if matches!(choice, ColorChoice::Custom(_)) {
+                let anchor = picker.bounds.clone();
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .child(option)
+                    .on_children_prepainted(move |bounds, w, _| {
+                        let clip = w.content_mask().bounds;
+                        anchor.set(
+                            bounds
+                                .first()
+                                .map(|b| b.intersect(&clip))
+                                .filter(|b| b.size.width > px(0.) && b.size.height > px(0.)),
+                        );
+                    })
+                    .into_any_element()
+            } else {
+                option.into_any_element()
+            }
+        }))
+    }
+    fn settings(&self, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.colors;
+        let group = |title, content: Div| {
+            column()
+                .w_full()
+                .flex_shrink_0()
+                .gap_2()
+                .child(label(title, p.dim).font_weight(FontWeight::SEMIBOLD))
+                .child(content)
+        };
+        let preview_family = self
+            .hovered_font
+            .or_else(|| {
+                self.font_focus
+                    .iter()
+                    .position(|handle| handle.is_focused(w))
+                    .map(|i| self.code_fonts[i])
+            })
+            .unwrap_or(self.state.code_font.as_str());
+        let sample = column()
+            .id("font-preview")
+            .debug_selector(|| "Font preview".into())
+            .w_full()
+            .flex_shrink_0()
+            .px_3()
+            .py_2()
+            .justify_center()
+            .overflow_hidden()
+            .rounded(dp(16.))
+            .bg(rgb(p.bg))
+            .font_family(preview_family.to_owned())
+            .text_color(rgb(p.code_text))
+            .text_size(dp(12.))
+            .line_height(dp(18.))
+            .children(crate::syntax::FONT_SAMPLE.iter().map(|line| {
+                div().min_h(dp(18.)).whitespace_normal().child(
+                    StyledText::new(line.text.clone()).with_highlights(styles(
+                        line,
+                        Side::Source,
+                        p,
+                        None,
+                        &[],
+                        &[],
+                    )),
+                )
+            }));
+        let font_rows = self.code_fonts.iter().enumerate().map(|(i, &family)| {
+            choice_row(
+                family,
+                family,
+                self.state.code_font == family,
+                div(),
+                (i, self.code_fonts.len()),
+                &self.choices,
+                p,
+            )
+            .track_focus(&self.font_focus[i])
+            .on_hover(cx.listener(move |v, over, _, cx| {
+                if *over {
+                    v.hovered_font = Some(family);
+                } else if v.hovered_font == Some(family) {
+                    v.hovered_font = None;
+                }
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |v, _, _, cx| v.select_font(family, cx)))
+        });
+        let theme_rows = THEMES.iter().enumerate().map(|(i, &name)| {
+            let c = Palette::new(name, p.dark);
+            let swatch = row()
+                .gap_1()
+                .px_2()
+                .h(dp(24.))
+                .rounded_full()
+                .bg(rgb(c.bg))
+                .font_family(self.state.code_font.clone())
+                .child(label("fn", c.token(3)))
+                .child(label("()", c.token(5)));
+            choice_row(
+                ("theme", i),
+                name,
+                self.state.theme == name,
+                swatch,
+                (i, THEMES.len()),
+                &self.choices,
+                p,
+            )
+            .on_click(cx.listener(move |v, _, w, cx| {
+                v.choices.select(&v.state.theme, name);
+                v.state.theme = name.into();
+                v.set_theme(w, cx);
+                v.save();
+            }))
+        });
+        let editors = [
+            ("Cursor", "editors/cursor.svg"),
+            ("VS Code", "editors/vscode.svg"),
+            ("Antigravity", "editors/antigravity.svg"),
+        ];
+        let editor_rows = editors.into_iter().enumerate().map(|(i, (name, asset))| {
+            let logo = svg()
+                .path(asset)
+                .size(dp(14.))
+                .text_color(rgb(if name == "VS Code" { 0x168bc7 } else { p.text }));
+            choice_row(
+                name,
+                name,
+                self.state.editor == name,
+                logo,
+                (i, editors.len()),
+                &self.choices,
+                p,
+            )
+            .on_click(cx.listener(move |v, _, _, cx| {
+                v.choices.select(&v.state.editor, name);
+                v.state.editor = name.into();
+                v.save();
+                cx.notify();
+            }))
+        });
+        let faces = InterfaceFont::ALL;
+        let face_rows = faces.into_iter().enumerate().map(|(i, face)| {
+            choice_row(
+                face.label(),
+                face.label(),
+                self.state.interface_font == face,
+                label("Aa", p.dim).font_family(face.family()),
+                (i, faces.len()),
+                &self.choices,
+                p,
+            )
+            .on_click(cx.listener(move |v, _, _, cx| v.select_interface_font(face, cx)))
+        });
+        let display_switch = |id: &'static str, title: &'static str, progress, last| {
+            row()
+                .id(id)
+                .w_full()
+                .h(dp(44.))
+                .px_3()
+                .gap_2()
+                .rounded_t(dp(5.))
+                .rounded_b(dp(if last { 20. } else { 5. }))
+                .bg(rgb(p.panel))
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .border_1()
+                .border_color(transparent_black())
+                .focus(move |s| s.border_color(rgb(p.accent)))
+                .child(label(title, p.text))
+                .child(div().flex_1())
+                .child(switch_at(progress, p))
+        };
+        let layouts = self.view_selector(ViewSelector::DiffLayout, cx);
+        let whitespace = display_switch(
+            "show-whitespace",
+            "Show whitespace changes",
+            self.whitespace_slide.value(),
+            false,
+        )
+        .debug_selector(|| "Show whitespace changes".into())
+        .on_click(cx.listener(|v, _, _, cx| v.toggle_whitespace(cx)));
+        let diff_signs = display_switch(
+            "show-line-signs",
+            "Show +/− beside line numbers",
+            self.signs_slide.value(),
+            false,
+        )
+        .debug_selector(|| "Show line signs".into())
+        .on_click(cx.listener(|v, _, _, cx| {
+            v.state.show_line_signs = !v.state.show_line_signs;
+            v.signs_slide.set(v.state.show_line_signs);
+            v.rebuild();
+            v.save();
+            cx.notify();
+        }));
+        let folder_counts = display_switch(
+            "show-folder-line-counts",
+            "Show folder line counts",
+            self.folder_counts_slide.value(),
+            true,
+        )
+        .debug_selector(|| "Show folder line counts".into())
+        .on_click(cx.listener(|v, _, _, cx| {
+            v.state.show_folder_line_counts = !v.state.show_folder_line_counts;
+            v.folder_counts_slide.set(v.state.show_folder_line_counts);
+            v.save();
+            cx.notify();
+        }));
+        let path = self.state.repo.display().to_string();
+        let repo = row()
+            .id("repository-row")
+            .debug_selector(|| "Repository row".into())
+            .min_w_0()
+            .gap_2()
+            .pl_3()
+            .pr_1()
+            .py_1()
+            .rounded(dp(20.))
+            .bg(rgb(p.panel))
+            .child(
+                label(path.clone(), p.text)
+                    .id("repository-path")
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(path.clone()).build(w, cx)
+                    }),
+            )
+            .child(button("pick", "Change", false, p, cx, |v, _, cx| {
+                v.pick_repo(cx)
+            }));
+        column()
+            .id("settings-page")
+            .track_scroll(&self.settings_scroll)
+            .debug_selector(|| "Settings options".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_4()
+            .pb_4()
+            .gap_4()
+            .child(group("Repository", column().child(repo)))
+            .child(group(
+                "Open files in",
+                settings_options().children(editor_rows),
+            ))
+            .child(group(
+                "Diff display",
+                settings_options()
+                    .child(layouts)
+                    .child(whitespace)
+                    .child(diff_signs)
+                    .child(folder_counts),
+            ))
+            .child(group(
+                "Interface font",
+                settings_options().children(face_rows),
+            ))
+            .child(group(
+                "Code font",
+                column()
+                    .gap_2()
+                    .child(sample)
+                    .child(settings_options().children(font_rows)),
+            ))
+            .child(group("Language server", self.language_server_settings(cx)))
+            .child(group("Code theme", settings_options().children(theme_rows)))
+            .children(
+                [ColorSetting::Accent, ColorSetting::Background]
+                    .map(|setting| group(setting.title(), self.color_options(setting, cx))),
+            )
+    }
+    pub(crate) fn composer(
+        &self,
+        n: &Note,
+        available: Pixels,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let p = self.colors;
+        let zoom = self.state.zoom;
+        // The normal card has 24 pt of inset, two 12 pt gaps, a 20 pt
+        // location, and 32 pt actions. Keep the actions reachable at high zoom.
+        let compact = available < zoom.px(136.);
+        let chrome = if compact { 52. } else { 100. };
+        let input_cap = (available - zoom.px(chrome)).max(zoom.px(24.));
+        column()
+            .id("diff-note-editor")
+            .occlude()
+            .on_scroll_wheel(cx.listener(Viewer::scroll_diff_overlay))
+            .rounded(dp(12.))
+            .debug_selector(|| "Diff note editor".into())
+            .p(dp(if compact { 4. } else { 12. }))
+            .gap(dp(12.))
+            .bg(rgb(p.panel))
+            .when(!compact, |card| {
+                card.child(
+                    label(
+                        format!("Note on {}:{}–{}", n.path.display(), n.first, n.last),
+                        p.accent,
+                    )
+                    .id("note-location")
+                    .line_height(dp(20.))
+                    .truncate()
+                    .debug_selector(|| "Note location".into()),
+                )
+            })
+            .child(self.note_editor(Some(input_cap), cx))
+    }
+    fn note_editor(&self, input_cap: Option<Pixels>, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.colors;
+        column()
+            .id("note-editor-fields")
+            .key_context("NoteEditor")
+            .debug_selector(|| "Note editor fields".into())
+            .gap(dp(12.))
+            .on_action(cx.listener(|v, _: &SaveNote, w, cx| {
+                let composing = v.ui.note.update(cx, |input, cx| {
+                    if input.marked_text_range(w, cx).is_some() {
+                        input.unmark_text(w, cx);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !composing {
+                    v.save_note(w, cx);
+                }
+            }))
+            .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                if e.keystroke.key == "escape" && v.picker.is_none() {
+                    v.cancel_note(w, cx);
+                    w.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                Input::new(&self.ui.note)
+                    .rounded(dp(12.))
+                    .when_some(input_cap, |s, cap| s.max_h(cap)),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .id("note-form-actions")
+                    .debug_selector(|| "Note editor actions".into())
+                    .child(button("save-note", "Save note", true, p, cx, |v, w, cx| {
+                        v.save_note(w, cx)
+                    }))
+                    .child(button("cancel", "Cancel", false, p, cx, |v, w, cx| {
+                        v.cancel_note(w, cx)
+                    })),
+            )
+    }
+}
+fn styles(
+    line: &crate::git::Line,
+    side: Side,
+    p: Palette,
+    selection: Option<Range<usize>>,
+    hits: &[(Range<usize>, bool)],
+    notes: &[Range<usize>],
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut cuts = vec![0, line.text.len()];
+    let tokens = match side {
+        Side::Base => line.base_tokens.as_deref().unwrap_or(&line.tokens),
+        Side::Source => &line.tokens,
+    };
+    for r in tokens
+        .iter()
+        .map(|(r, _)| r)
+        .chain(selection.iter())
+        .chain(hits.iter().map(|(range, _)| range))
+        .chain(notes.iter())
+    {
+        cuts.extend([r.start, r.end])
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let active = hits
+        .iter()
+        .find(|(_, active)| *active)
+        .map(|(range, _)| range);
+    let mut matches = hits.iter().peekable();
+    let mut tokens = tokens.iter().peekable();
+    cuts.windows(2)
+        .filter_map(|a| {
+            let (left, right) = (a[0], a[1]);
+            if right > line.text.len() {
+                return None;
+            }
+            while tokens.peek().is_some_and(|(r, _)| r.end <= left) {
+                tokens.next();
+            }
+            let color = tokens
+                .peek()
+                .filter(|(r, _)| r.contains(&left))
+                .map(|(_, token)| rgb(p.token(*token)).into());
+            while matches.peek().is_some_and(|(range, _)| range.end <= left) {
+                matches.next();
+            }
+            let bg = if active.is_some_and(|r| r.contains(&left)) {
+                Some(p.find)
+            } else if matches
+                .peek()
+                .is_some_and(|(range, _)| range.contains(&left))
+            {
+                Some(crate::theme::mix(p.bg, p.find, 50))
+            } else if selection.as_ref().is_some_and(|r| r.contains(&left)) {
+                Some(p.tint)
+            } else if notes.iter().any(|r| r.contains(&left)) {
+                Some(p.note_bg())
+            } else {
+                None
+            };
+            (color.is_some() || bg.is_some()).then_some((
+                left..right,
+                HighlightStyle {
+                    color,
+                    background_color: bg.map(|c| rgb(c).into()),
+                    ..Default::default()
+                },
+            ))
+        })
+        .collect()
+}
+impl Render for Viewer {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.colors;
+        let skeleton = self
+            .startup_elapsed()
+            .map(|elapsed| startup::ink(p, elapsed));
+        self.note_transfers.retain(|_, slide| slide.moving());
+        if skeleton.is_some()
+            || !self.note_transfers.is_empty()
+            || self.find_slide.moving()
+            || (self.find_open && self.choices.moving())
+            || self.filters_slide.moving()
+            || self.resolved_slide.moving()
+            || self.segment_motion.iter().any(|s| s.moving())
+            || self.panel_slide.moving()
+            || self.sidebar_slide.moving()
+            || (self.page == Page::Settings
+                && (self.whitespace_slide.moving()
+                    || self.signs_slide.moving()
+                    || self.folder_counts_slide.moving()))
+            || (self.page == Page::Settings
+                && (self.choices.moving()
+                    || self
+                        .color_pickers
+                        .iter()
+                        .any(|picker| picker.motion.moving())))
+        {
+            w.request_animation_frame();
+        }
+        let page = self.review_page(skeleton, w, cx);
+        let review = self
+            .edit_actions(column(), w, cx)
+            .relative()
+            .font_family(self.state.interface_font.family())
+            .font_weight(FontWeight::NORMAL)
+            .line_height(relative(1.35))
+            .size_full()
+            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, w, cx| {
+                v.pointer_left_code(e.position, cx);
+                if let Some((origin, start)) = v.resize_start {
+                    if e.dragging() {
+                        let width = Viewer::clamp_sidebar(
+                            (start + e.position.x - origin) / v.state.zoom.factor(),
+                            w.viewport_size().width / v.state.zoom.factor(),
+                        );
+                        v.state.sidebar_width = width.into();
+                    } else {
+                        v.resize_start = None;
+                        v.save();
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| {
+                    if v.selection_drag.take().is_some() {
+                        cx.notify();
+                    }
+                    if v.resize_start.take().is_some() {
+                        v.save();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| {
+                    if v.selection_drag.take().is_some() {
+                        cx.notify();
+                    }
+                    if v.resize_start.take().is_some() {
+                        v.save();
+                    }
+                }),
+            )
+            .track_focus(&self.focus)
+            .key_context(
+                if self.files.enabled
+                    && self.shortcut_panel.is_none()
+                    && self.picker.is_none()
+                    && self.diff_menu.is_none()
+                    && self.open_swatches.is_none()
+                {
+                    "Review FileView"
+                } else {
+                    "Review"
+                },
+            )
+            .when(self.files.enabled, |s| {
+                s.on_action(cx.listener(Viewer::file_tab_command))
+            })
+            .text_size(dp(14.))
+            .text_color(rgb(p.text))
+            .bg(rgb(p.panel))
+            .on_action(cx.listener(|v, _: &ToggleSidebar, w, cx| v.toggle_sidebar(w, cx)))
+            .on_action(cx.listener(|v, _: &QuickOpen, w, cx| v.open_picker(w, cx)))
+            .on_action(cx.listener(|v, _: &FindChanges, w, cx| {
+                v.invoke_find(w, cx);
+            }))
+            .on_action(cx.listener(|v, _: &DismissPanel, w, cx| {
+                if v.dismiss_hover(cx) {
+                    return;
+                }
+                if v.diff_menu.is_some() {
+                    v.dismiss_diff_menu(w, cx);
+                } else if v.picker.is_some() {
+                    v.dismiss_picker(w, cx)
+                } else if let Some(setting) = v.open_swatches.take() {
+                    w.focus(&v.color_pickers[setting as usize].focus);
+                    cx.notify();
+                } else if v.dismiss_find(w, cx) {
+                    return;
+                } else if (!v.files.enabled && v.inline_draft.is_some())
+                    || (v.draft.is_some() && v.ui.note.read(cx).focus_handle(cx).is_focused(w))
+                {
+                    v.cancel_note(w, cx);
+                } else if v.clear_code_selection(cx) {
+                    return;
+                } else if v.page != Page::Review {
+                    v.close_panel(w, cx)
+                } else {
+                    cx.propagate()
+                }
+            }))
+            .on_action(cx.listener(|v, _: &NextMatch, _, cx| v.step(1, cx)))
+            .on_action(cx.listener(|v, _: &PreviousMatch, _, cx| v.step(-1, cx)))
+            .on_action(cx.listener(|v, _: &ToggleNotes, w, cx| v.toggle_panel(Page::Notes, w, cx)))
+            .when(
+                self.focused_field(w, cx).is_none() && self.selectable_file().is_some(),
+                |s| {
+                    s.on_action(
+                        cx.listener(|v, _: &gpui_component::input::SelectAll, _, cx| {
+                            if let Some(file) = v.selectable_file() {
+                                if !v.files.enabled && v.collapsed.remove(&file) {
+                                    v.rebuild();
+                                }
+                                v.selection = None;
+                                v.selection_drag = None;
+                                v.selected_diff = Some(file);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                },
+            )
+            .when(
+                self.focused_field(w, cx).is_none()
+                    && (self.selected_diff.is_some()
+                        || self.selection.is_some_and(|(a, b)| a != b)),
+                |s| {
+                    s.on_action(cx.listener(|v, _: &gpui_component::input::Copy, _, cx| {
+                        if let Some(text) = v.selected_code() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    }))
+                },
+            )
+            .child(self.topbar(w, cx))
+            .child(self.toolbar(w, cx))
+            .child(page)
+            .when(
+                !self.hover.content.is_empty()
+                    && self.picker.is_none()
+                    && self.diff_menu.is_none()
+                    && self.shortcut_panel.is_none(),
+                |root| root.child(self.hover_card(w, cx)),
+            )
+            .when(
+                !self.error.is_empty() || !self.filter_error.is_empty() || !self.status.is_empty(),
+                |root| {
+                    let feedback = column()
+                        .absolute()
+                        .bottom(dp(16.))
+                        .right(dp(16.))
+                        .debug_selector(|| "Review feedback".into())
+                        .max_w(relative(0.9))
+                        .rounded(dp(12.))
+                        .px_4()
+                        .py_2()
+                        .bg(rgb(p.layer))
+                        .shadow_md();
+                    root.child(
+                        feedback
+                            .when(!self.error.is_empty(), |s| {
+                                s.child(label(self.error.clone(), p.minus))
+                            })
+                            .when(!self.filter_error.is_empty(), |s| {
+                                s.child(label(self.filter_error.clone(), p.minus))
+                            })
+                            .when(!self.status.is_empty(), |s| {
+                                s.child(label(self.status.clone(), p.text))
+                            }),
+                    )
+                },
+            )
+            .when_some(self.open_swatches, |root, setting| {
+                root.child(self.swatch_popup(setting, cx))
+            })
+            .when(self.picker.is_some(), |root| {
+                root.child(self.quick_picker(w, cx))
+            })
+            .when_some(self.diff_menu.as_ref(), |root, menu| {
+                root.child(self.context_overlay(menu, cx))
+            });
+        div()
+            .relative()
+            .size_full()
+            .on_action(cx.listener(|v, _: &ZoomIn, w, cx| v.change_zoom(1, w, cx)))
+            .on_action(cx.listener(|v, _: &ZoomOut, w, cx| v.change_zoom(-1, w, cx)))
+            .on_action(cx.listener(|v, _: &ActualSize, w, cx| v.change_zoom(0, w, cx)))
+            .on_action(cx.listener(|v, _: &ShowShortcuts, w, cx| v.open_shortcuts(w, cx)))
+            .on_action(cx.listener(|v, _: &Preferences, w, cx| {
+                v.close_shortcuts(w, cx);
+                v.dismiss_picker(w, cx);
+                v.toggle_panel(Page::Settings, w, cx)
+            }))
+            .child(review)
+            .when_some(self.shortcut_panel.as_ref(), |root, panel| {
+                root.child(self.shortcut_overlay(panel, w, cx))
+            })
+    }
+}

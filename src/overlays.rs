@@ -1,0 +1,434 @@
+use crate::{
+    cards::{CardFrame, mask_corners},
+    viewer::{FLOATING_INSET, Row, Viewer},
+};
+use gpui::{prelude::*, *};
+
+impl Viewer {
+    // The list measures only visible rows. Position overlays after its prepaint, when
+    // wrapped text, the actual scroll offset and both file headers have final bounds.
+    pub(crate) fn diff_overlays(&self, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        canvas(
+            move |viewport, w, cx| {
+                let (sticky, action, endpoint, scroll, reveal, mut cards, backdrop) =
+                    view.update(cx, |v, cx| {
+                        #[cfg(test)]
+                        if let Some(frames) = &mut v.tree_frames {
+                            frames.push((v.active_file, v.sidebar_scroll.offset().y));
+                        }
+                        let cards = v.visible_cards(viewport);
+                        v.observe_blame_files(&cards, cx);
+                        let sticky = cards.first().and_then(|card| v.pinned_header(card, w, cx));
+                        let endpoint = v.selection_point.take();
+                        let action = (endpoint.is_some()
+                            && v.inline_draft.is_none()
+                            && v.picker.is_none()
+                            && v.diff_menu.is_none()
+                            && v.selection_drag.is_none()
+                            && v.selection.is_some_and(|(a, b)| a != b))
+                        .then(|| v.add_note_button(cx).into_any_element());
+                        (
+                            sticky,
+                            action,
+                            endpoint,
+                            v.scroll.clone(),
+                            v.reveal_line.take(),
+                            cards,
+                            v.colors.panel,
+                        )
+                    });
+                let mut pinned = None;
+                let mut floating = None;
+                let mut content_top = viewport.top();
+                if let (Some(mut header), Some(frame)) = (sticky, cards.first_mut()) {
+                    let available = size(
+                        AvailableSpace::Definite(viewport.size.width),
+                        AvailableSpace::MinContent,
+                    );
+                    let height = header.layout_as_root(available, w, cx).height;
+                    let y = frame.pin_header(viewport.top(), height);
+                    header.prepaint_at(point(viewport.left(), y), w, cx);
+                    pinned = Some(header);
+                    content_top = y + height;
+                }
+                if let Some(ix) = reveal {
+                    if let Some(bounds) = scroll.bounds_for_item(ix) {
+                        let delta = if bounds.top() < content_top
+                            || bounds.size.height > viewport.bottom() - content_top
+                        {
+                            bounds.top() - content_top
+                        } else {
+                            (bounds.bottom() - viewport.bottom()).max(px(0.))
+                        };
+                        if delta != px(0.) {
+                            scroll.scroll_by(delta);
+                            w.request_animation_frame();
+                        }
+                    } else {
+                        // A new composer may be outside the measured rows after rebuilding.
+                        scroll.scroll_to(ListOffset {
+                            item_ix: ix,
+                            offset_in_item: px(0.),
+                        });
+                        view.update(cx, |v, cx| {
+                            v.reveal_line = Some(ix);
+                            cx.notify();
+                        });
+                        w.request_animation_frame();
+                    }
+                }
+                if let (Some(mut action), Some(at)) = (action, endpoint)
+                    && viewport.contains(&at)
+                    && at.y >= content_top
+                {
+                    let natural = action.layout_as_root(
+                        size(AvailableSpace::MaxContent, AvailableSpace::MinContent),
+                        w,
+                        cx,
+                    );
+                    let dp = |points: f32| w.rem_size() * (points / 16.);
+                    let above = at.y - natural.height - dp(6.);
+                    let y = if above >= content_top {
+                        above
+                    } else {
+                        at.y + dp(22.)
+                    };
+                    let y = y.min(viewport.bottom() - natural.height).max(content_top);
+                    let x = (at.x + dp(4.))
+                        .min(viewport.right() - natural.width)
+                        .max(viewport.left());
+                    action.prepaint_at(point(x, y), w, cx);
+                    floating = Some(action);
+                }
+                let draft = prepaint_draft(&view, viewport, w, cx);
+                view.update(cx, |v, cx| {
+                    v.center_search_result(viewport, draft.as_ref().map(|(_, b)| *b), w, cx);
+                    if let Some(card) = cards.first() {
+                        v.sync_tree_after_layout(card.file, w, cx);
+                    }
+                });
+                (pinned, floating, draft, cards, backdrop)
+            },
+            |viewport, (pinned, floating, draft, cards, backdrop), w, cx| {
+                w.with_content_mask(Some(ContentMask { bounds: viewport }), |w| {
+                    if let Some(mut header) = pinned {
+                        header.paint(w, cx);
+                    }
+                    for card in cards {
+                        card.paint(backdrop, w);
+                    }
+                    if let Some(mut action) = floating {
+                        action.paint(w, cx);
+                    }
+                    if let Some((mut editor, _)) = draft {
+                        editor.paint(w, cx);
+                    }
+                    mask_corners(viewport, backdrop, w);
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn sync_tree_after_layout(&self, file: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.center_match.is_some() || self.active_file == Some(file) {
+            return;
+        }
+        // The tree has already painted. Only follow this header if its layout is still current.
+        let layout = self.tree_layout;
+        let search = self
+            .search_generation
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let top = self.scroll.logical_scroll_top();
+        let view = cx.entity().downgrade();
+        w.defer(cx, move |_, cx| {
+            let _ = view.update(cx, |v, cx| {
+                let current = v.scroll.logical_scroll_top();
+                if v.tree_layout == layout
+                    && v.center_match.is_none()
+                    && v.search_generation
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        == search
+                    && top.item_ix == current.item_ix
+                    && top.offset_in_item == current.offset_in_item
+                {
+                    v.follow_file(file, cx);
+                }
+            });
+        });
+    }
+
+    pub(crate) fn center_search_result(
+        &mut self,
+        viewport: Bounds<Pixels>,
+        draft: Option<Bounds<Pixels>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        {
+            let top = self.document_scroll().logical_scroll_top();
+            if let Some(frames) = &mut self.find_frames {
+                frames.push(top);
+            }
+        }
+        self.dismiss_scrolled_hover(cx);
+        let Some(measure) = self.center_match.clone() else {
+            return;
+        };
+        let row = measure.row;
+        let row_bounds = self.document_scroll().bounds_for_item(row);
+        let origin = row_bounds.map_or(viewport.origin, |bounds| bounds.origin);
+        let available_space = size(
+            AvailableSpace::Definite(viewport.size.width),
+            AvailableSpace::MinContent,
+        );
+        // Measure in the same row layout as the list, without moving the live viewport
+        // or registering the measuring row's hitboxes and focus targets.
+        let rendered_start = measure.start.get().is_some();
+        if !rendered_start || measure.bottom.get().is_none() {
+            measure.start.set(None);
+            measure.bottom.set(None);
+            let saved_endpoint = self.selection_point.get();
+            let _ = w.transact(|w| -> Result<(), ()> {
+                w.with_element_namespace("find-measure", |w| {
+                    let mut y = origin.y;
+                    for index in row..=measure.last_row {
+                        let mut element = self.search_row_element(index, w, cx);
+                        let height = element.layout_as_root(available_space, w, cx).height;
+                        if index == row || index == measure.last_row {
+                            element.prepaint_at(point(origin.x, y), w, cx);
+                        }
+                        y += height;
+                        if y - origin.y > viewport.size.height
+                            && measure
+                                .start
+                                .get()
+                                .is_some_and(|p| y - p.y > viewport.size.height)
+                        {
+                            break;
+                        }
+                    }
+                });
+                Err(())
+            });
+            self.selection_point.set(saved_endpoint);
+        }
+        let Some(first) = measure.start.take() else {
+            self.center_match = None;
+            return;
+        };
+        let last = measure.bottom.take();
+        let line_height = self.state.zoom.px(18.);
+        let mut inset = self
+            .state
+            .zoom
+            .px(crate::cards::HEADER_HEIGHT + 2. * FLOATING_INSET)
+            + self.find_height.get();
+        let mut bottom = viewport.bottom();
+        if self.files.enabled {
+            inset -= self.state.zoom.px(crate::cards::HEADER_HEIGHT);
+        }
+        if let Some(draft) = draft
+            && first.x >= draft.left()
+            && first.x <= draft.right()
+            && let Some(anchor) = self.draft_row
+        {
+            let gap = self.state.zoom.px(FLOATING_INSET);
+            if row < anchor {
+                bottom -= draft.size.height + gap * 2.;
+            } else {
+                inset += draft.size.height + gap;
+            }
+        }
+        let first = first.y;
+        let available = (bottom - viewport.top() - inset).max(line_height);
+        let end = last
+            .filter(|end| *end >= first && *end - first <= available)
+            .unwrap_or(first + line_height);
+        let midpoint = (first + end) / 2.;
+        if (measure.keep_visible
+            && rendered_start
+            && row_bounds.is_some()
+            && first >= viewport.top() + inset
+            && end <= bottom)
+            || (rendered_start
+                && row_bounds.is_some()
+                && (midpoint - viewport.top() - inset - available / 2.).abs() <= px(1.))
+        {
+            self.center_match = None;
+            return;
+        }
+        let mut offset = midpoint - origin.y - inset - available / 2.;
+        let mut top = row;
+        while offset < px(0.) && top > 0 {
+            top -= 1;
+            offset += self
+                .document_scroll()
+                .bounds_for_item(top)
+                .map(|b| b.size.height)
+                .unwrap_or_else(|| {
+                    self.search_row_element(top, w, cx)
+                        .layout_as_root(available_space, w, cx)
+                        .height
+                });
+        }
+        self.position_search(
+            ListOffset {
+                item_ix: top,
+                offset_in_item: offset.max(px(0.)),
+            },
+            w,
+            cx,
+        );
+    }
+
+    fn search_row_element(&self, index: usize, w: &Window, cx: &Context<Self>) -> AnyElement {
+        if self.files.enabled {
+            self.source_row(index, cx)
+        } else {
+            self.diff_row(index, w, cx)
+        }
+        .into_any_element()
+    }
+
+    fn position_search(&self, offset: ListOffset, w: &mut Window, cx: &mut Context<Self>) {
+        let request = self.center_match.clone();
+        let view = cx.entity().downgrade();
+        // Apply after prepaint: the list is still completing its current layout.
+        w.defer(cx, move |w, cx| {
+            let _ = view.update(cx, |v, cx| {
+                if request
+                    .as_ref()
+                    .zip(v.center_match.as_ref())
+                    .is_some_and(|(a, b)| std::rc::Rc::ptr_eq(a, b))
+                {
+                    v.center_match = None;
+                    v.document_scroll().scroll_to(offset);
+                    w.refresh();
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    pub(crate) fn scroll_diff_overlay(
+        &mut self,
+        e: &ScrollWheelEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll.scroll_by(-e.delta.pixel_delta(px(20.)).y);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn pinned_header(
+        &self,
+        card: &CardFrame,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let top = self.scroll.logical_scroll_top();
+        let row = *self.rows.get(top.item_ix)?;
+        let fi = row.file();
+        if card.file != fi
+            || self.collapsed.contains(&fi)
+            || (matches!(row, Row::Header(_)) && top.offset_in_item <= px(0.))
+        {
+            return None;
+        }
+        let element = div()
+            .id(("sticky", fi))
+            .debug_selector(|| format!("sticky-{fi}"))
+            .occlude()
+            .w_full()
+            .on_scroll_wheel(cx.listener(Self::scroll_diff_overlay))
+            .child(self.file_header(fi, w, cx))
+            .into_any_element();
+        Some(element)
+    }
+}
+
+// The list owns a spacer at the draft's natural location. This layer owns the
+// only input, so crossing a viewport edge never detaches its editing session.
+fn prepaint_draft(
+    view: &Entity<Viewer>,
+    viewport: Bounds<Pixels>,
+    w: &mut Window,
+    cx: &mut App,
+) -> Option<(AnyElement, Bounds<Pixels>)> {
+    let (mut editor, frame, anchor) = view.update(cx, |v, cx| {
+        let (file, _, _) = v.inline_draft?;
+        let (_, note) = v.draft.as_ref()?;
+        let inset = v.state.zoom.px(FLOATING_INSET);
+        let split = v.state.split && !v.review.files[file].whole();
+        let column = if split {
+            viewport.size.width / 2.
+        } else {
+            viewport.size.width
+        };
+        let left = viewport.left()
+            + if split && note.side == crate::store::Side::Source {
+                column
+            } else {
+                px(0.)
+            };
+        let find_space = (v.find_height.get() + inset) * v.find_slide.value();
+        let top =
+            viewport.top() + v.state.zoom.px(crate::cards::HEADER_HEIGHT) + inset + find_space;
+        let frame = Bounds::from_corners(
+            point(left + inset, top.min(viewport.bottom() - inset)),
+            point(left + column - inset, viewport.bottom() - inset),
+        );
+        let editor = v
+            .composer(note, frame.size.height, cx)
+            .w(frame.size.width)
+            .into_any_element();
+        let ix = v
+            .draft_row
+            .unwrap_or_else(|| v.rows.partition_point(|r| r.file() < file));
+        let anchor = v
+            .scroll
+            .bounds_for_item(ix)
+            .map(|b| b.top() + inset)
+            .unwrap_or_else(|| {
+                if ix < v.scroll.logical_scroll_top().item_ix {
+                    frame.top()
+                } else {
+                    frame.bottom()
+                }
+            });
+        Some((editor, frame, anchor))
+    })?;
+    let height = editor
+        .layout_as_root(
+            size(
+                AvailableSpace::Definite(frame.size.width),
+                AvailableSpace::MinContent,
+            ),
+            w,
+            cx,
+        )
+        .height;
+    let y = anchor.clamp(frame.top(), (frame.bottom() - height).max(frame.top()));
+    let bounds = Bounds::new(point(frame.left(), y), size(frame.size.width, height));
+    editor.prepaint_at(bounds.origin, w, cx);
+    if view.read(cx).draft_height != height {
+        let view = view.clone();
+        w.defer(cx, move |_, cx| {
+            view.update(cx, |v, cx| {
+                if v.inline_draft.is_some() && v.draft_height != height {
+                    v.draft_height = height;
+                    if let Some(ix) = v.draft_row {
+                        v.scroll.splice(ix..ix + 1, 1);
+                    }
+                    cx.notify();
+                }
+            })
+        });
+    }
+    Some((editor, bounds))
+}

@@ -1,0 +1,515 @@
+use crate::git::{File, Line, Review};
+use anyhow::{Context, Result, anyhow};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+pub const DEFAULT_EXCLUDE: &str = "";
+pub const PRESETS: [(&str, &str); 5] = [
+    (
+        "Tests and specs",
+        "**/{test,tests,spec,specs,__tests__,__snapshots__}/**,*.{spec,test}.*,*.snap",
+    ),
+    (
+        "Agent Markdown",
+        "AGENTS.md,CLAUDE.md,**/{.agents,.claude,.cursor}/**/*.md",
+    ),
+    (
+        "Lockfiles",
+        "pnpm-lock.yaml,package-lock.json,package.lock.json,yarn.lock,Cargo.lock,bun.lock,bun.lockb",
+    ),
+    (
+        "Ignore files",
+        ".gitignore,.npmignore,.prettierignore,.eslintignore,.dockerignore",
+    ),
+    (
+        "Project scaffolding",
+        "rush-project.json,rstack.lint.json,tsconfig.json,.editorconfig",
+    ),
+];
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct ReviewedFiles(Vec<BranchChecklist>);
+
+#[derive(Serialize, Deserialize)]
+struct BranchChecklist {
+    repo: PathBuf,
+    source: String,
+    target: String,
+    files: BTreeMap<String, ReviewedVersion>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct ReviewedVersion {
+    original_path: String,
+    objects_and_modes: String,
+}
+
+// Preserve arbitrary Git path bytes, including tabs and invalid UTF-8, in JSON keys.
+fn path_key(path: &Path) -> String {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .escape_ascii()
+        .to_string()
+}
+
+impl BranchChecklist {
+    fn belongs(&self, review: &Review) -> bool {
+        self.repo == review.root && self.source == review.source && self.target == review.target
+    }
+}
+
+impl ReviewedFiles {
+    pub fn matching(&self, review: &Review) -> HashSet<usize> {
+        let Some(list) = self.0.iter().find(|list| list.belongs(review)) else {
+            return HashSet::new();
+        };
+        review
+            .files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, file)| {
+                let known = list.files.get(&path_key(&file.path))?;
+                (known.objects_and_modes == file.versions
+                    && known.original_path == path_key(&file.before))
+                .then_some(i)
+            })
+            .collect()
+    }
+
+    pub fn set(&mut self, review: &Review, index: usize, checked: bool) {
+        let file = &review.files[index];
+        let list = match self.0.iter_mut().find(|list| list.belongs(review)) {
+            Some(list) => list,
+            None if checked => {
+                self.0.push(BranchChecklist {
+                    repo: review.root.clone(),
+                    source: review.source.clone(),
+                    target: review.target.clone(),
+                    files: BTreeMap::new(),
+                });
+                self.0.last_mut().unwrap()
+            }
+            None => return,
+        };
+        let path = path_key(&file.path);
+        if checked {
+            list.files.insert(
+                path,
+                ReviewedVersion {
+                    original_path: path_key(&file.before),
+                    objects_and_modes: file.versions.clone(),
+                },
+            );
+        } else {
+            list.files.remove(&path);
+            self.0.retain(|list| !list.files.is_empty());
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub repo: PathBuf,
+    pub theme: String,
+    pub zoom: crate::zoom::Zoom,
+    pub shortcuts: crate::shortcuts::Bindings,
+    #[serde(flatten)]
+    pub interface_colors: crate::theme::InterfaceColors,
+    pub show_line_signs: bool,
+    pub show_folder_line_counts: bool,
+    pub interface_font: crate::fonts::InterfaceFont,
+    pub editor: String,
+    pub code_font: String,
+    pub split: bool,
+    pub sidebar_width: f32,
+    pub include: String,
+    pub exclude: String,
+    pub presets: [bool; 5],
+    pub notes: Vec<Note>,
+    pub reviewed: ReviewedFiles,
+    pub show_reviewed: bool,
+    pub show_whitespace: bool,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            repo: PathBuf::new(),
+            interface_font: Default::default(),
+            zoom: Default::default(),
+            shortcuts: Default::default(),
+            theme: crate::theme::THEMES[0].into(),
+            interface_colors: Default::default(),
+            show_line_signs: false,
+            show_folder_line_counts: true,
+            editor: "Cursor".into(),
+            code_font: crate::fonts::DEFAULT_CODE.into(),
+            split: true,
+            sidebar_width: 300.,
+            include: String::new(),
+            exclude: DEFAULT_EXCLUDE.into(),
+            presets: [true, true, true, true, true],
+            notes: vec![],
+            reviewed: ReviewedFiles::default(),
+            show_reviewed: true,
+            show_whitespace: false,
+        }
+    }
+}
+pub fn support() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        .join("Library/Application Support/Diffuse")
+}
+fn migrate_saved_review(dir: &Path) -> Result<()> {
+    let destination = dir.join("review.json");
+    if !dir.file_name().is_some_and(|name| name == "Diffuse") || destination.try_exists()? {
+        return Ok(());
+    }
+    let legacy = dir.with_file_name("Wallet Diff Viewer").join("review.json");
+    let mut input = match fs::File::open(legacy) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::copy(&mut input, temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    match temp.persist_noclobber(destination) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+impl State {
+    pub fn load(dir: &Path) -> Result<Self> {
+        migrate_saved_review(dir)?;
+        match fs::read(dir.join("review.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("Read saved settings and notes"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(temp.as_file_mut(), self)?;
+        temp.flush()?;
+        temp.as_file().sync_all()?;
+        temp.persist(dir.join("review.json"))?;
+        Ok(())
+    }
+}
+fn compile(value: &str) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    let mut begin = 0;
+    let mut depth = 0i32;
+    let mut escaped = false;
+    let mut bracket = false;
+    for (i, c) in value
+        .char_indices()
+        .chain(std::iter::once((value.len(), ',')))
+    {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '[' => bracket = true,
+            ']' => bracket = false,
+            '{' if !bracket => depth += 1,
+            '}' if !bracket => depth -= 1,
+            ',' if !bracket && depth == 0 => {
+                let pat = value[begin..i].trim();
+                begin = i + 1;
+                if pat.is_empty() {
+                    continue;
+                }
+                let anchored = pat.starts_with("./") || pat.starts_with('/');
+                let pat = pat
+                    .trim_start_matches("./")
+                    .trim_start_matches('/')
+                    .trim_end_matches('/');
+                let pattern = if anchored || pat.starts_with("**/") {
+                    pat.to_string()
+                } else {
+                    format!("**/{pat}")
+                };
+                for glob in [pattern.clone(), format!("{pattern}/**")] {
+                    builder.add(GlobBuilder::new(&glob).literal_separator(true).build()?);
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 || bracket || begin <= value.len() {
+        return Err(anyhow!("Incomplete glob pattern"));
+    }
+    Ok(builder.build()?)
+}
+pub struct Filter {
+    include: GlobSet,
+    exclude: GlobSet,
+    presets: Vec<GlobSet>,
+}
+impl Filter {
+    pub fn new(state: &State) -> Result<Self> {
+        Ok(Self {
+            include: compile(&state.include)?,
+            exclude: compile(&state.exclude)?,
+            presets: PRESETS
+                .iter()
+                .zip(state.presets)
+                .filter(|(_, on)| *on)
+                .map(|((_, v), _)| compile(v))
+                .collect::<Result<_>>()?,
+        })
+    }
+    pub fn accepts(&self, p: &Path) -> bool {
+        (self.include.is_empty() || self.include.is_match(p))
+            && !self.exclude.is_match(p)
+            && !self.presets.iter().any(|g| g.is_match(p))
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Base,
+    Source,
+}
+impl Side {
+    pub fn number(self, l: &Line) -> Option<usize> {
+        match self {
+            Self::Base => l.old,
+            Self::Source => l.new,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Source => "source",
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Pos {
+    pub file: usize,
+    pub side: Side,
+    pub line: usize,
+    pub byte: usize,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Note {
+    pub repo: PathBuf,
+    pub source: String,
+    pub target: String,
+    pub rev: String,
+    #[serde(default)]
+    base_is_target: bool,
+    pub path: PathBuf,
+    pub side: Side,
+    pub first: usize,
+    pub last: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+    pub excerpt: String,
+    pub full_lines: Vec<String>,
+    pub preceding: Option<String>,
+    pub following: Option<String>,
+    pub comment: String,
+    pub resolved: bool,
+}
+pub struct NoteLocation<'a> {
+    pub path: &'a Path,
+    pub first: usize,
+    pub last: usize,
+    base: Option<(&'a str, &'a str, bool)>,
+}
+
+impl Note {
+    pub fn belongs(&self, r: &Review) -> bool {
+        self.repo == r.root && self.source == r.source && self.target == r.target
+    }
+    pub fn from_range(r: &Review, a: Pos, b: Pos) -> Option<Self> {
+        if (a.file, a.side) != (b.file, b.side) {
+            return None;
+        }
+        let (a, b) = if (a.line, a.byte) <= (b.line, b.byte) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let f = r.files.get(a.file)?;
+        let first = a.side.number(f.lines.get(a.line)?)?;
+        let last = a.side.number(f.lines.get(b.line)?)?;
+        let full_lines: Vec<_> = f.lines[a.line..=b.line]
+            .iter()
+            .filter(|l| a.side.number(l).is_some())
+            .map(|l| l.text.clone())
+            .collect();
+        if full_lines.len() != last - first + 1 {
+            return None;
+        }
+        let mut excerpt = full_lines.clone();
+        let tail = excerpt.last_mut()?;
+        tail.truncate(b.byte.min(tail.len()));
+        let head = excerpt.first_mut()?;
+        *head = head.get(a.byte..)?.to_string();
+        let excerpt = excerpt.join("\n");
+        if excerpt.is_empty() {
+            return None;
+        }
+        let nearby = |n: usize| {
+            f.lines
+                .iter()
+                .find(|l| a.side.number(l) == Some(n))
+                .map(|l| l.text.clone())
+        };
+        Some(Self {
+            repo: r.root.clone(),
+            source: r.source.clone(),
+            target: r.target.clone(),
+            base_is_target: r.pins.exact() && a.side == Side::Base,
+            rev: if a.side == Side::Base {
+                r.base.clone()
+            } else {
+                r.head.clone()
+            },
+            path: if a.side == Side::Base {
+                f.before.clone()
+            } else {
+                f.path.clone()
+            },
+            side: a.side,
+            first,
+            last,
+            start_col: a.byte,
+            end_col: b.byte,
+            excerpt,
+            full_lines,
+            preceding: nearby(first.saturating_sub(1)),
+            following: nearby(last + 1),
+            comment: String::new(),
+            resolved: false,
+        })
+    }
+    pub fn locate(&self, r: &Review) -> Option<(usize, usize, usize)> {
+        let (fi, f) = r.files.iter().enumerate().find(|(_, f)| {
+            if self.side == Side::Base {
+                f.before == self.path
+            } else {
+                f.path == self.path || f.before == self.path
+            }
+        })?;
+        let same = self.rev
+            == if self.side == Side::Base {
+                &r.base
+            } else {
+                &r.head
+            }
+            .as_str();
+        let rows: Vec<_> = f
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| Some((i, self.side.number(l)?, l.text.as_str())))
+            .collect();
+        let mut matches = rows
+            .windows(self.full_lines.len().max(1))
+            .enumerate()
+            .filter(|(offset, chunk)| {
+                let (idx, n, _) = chunk[0];
+                let last = chunk.last().unwrap();
+                n + chunk.len() - 1 == last.1
+                    && chunk
+                        .iter()
+                        .map(|v| v.2)
+                        .eq(self.full_lines.iter().map(String::as_str))
+                    && if same {
+                        n == self.first
+                    } else {
+                        self.preceding.as_deref().is_none_or(|s| {
+                            offset
+                                .checked_sub(1)
+                                .and_then(|p| rows.get(p))
+                                .is_some_and(|r| r.1 + 1 == n && r.2 == s)
+                        }) && self.following.as_deref().is_none_or(|s| {
+                            rows.get(offset + chunk.len())
+                                .is_some_and(|r| r.1 == last.1 + 1 && r.2 == s)
+                        }) && idx < f.lines.len()
+                    }
+            });
+        let (_, chunk) = matches.next()?;
+        let found = (fi, chunk[0].0, chunk.last()?.0);
+        matches.next().is_none().then_some(found)
+    }
+    pub fn location<'a>(
+        &'a self,
+        review: &'a Review,
+        anchor: Option<crate::annotations::Anchor>,
+    ) -> NoteLocation<'a> {
+        let is_base = self.side == Side::Base;
+        if let Some((fi, a, b)) = anchor {
+            let f = &review.files[fi];
+            if let (Some(first), Some(last)) =
+                (self.side.number(&f.lines[a]), self.side.number(&f.lines[b]))
+            {
+                return NoteLocation {
+                    path: if is_base { &f.before } else { &f.path },
+                    first,
+                    last,
+                    base: is_base.then_some((&review.target, &review.base, review.pins.exact())),
+                };
+            }
+        }
+        NoteLocation {
+            path: &self.path,
+            first: self.first,
+            last: self.last,
+            base: is_base.then_some((&self.target, &self.rev, self.base_is_target)),
+        }
+    }
+    pub fn format(&self, r: &Review, anchor: Option<crate::annotations::Anchor>) -> String {
+        let NoteLocation {
+            path,
+            first,
+            last,
+            base,
+        } = self.location(r, anchor);
+        let range = if first == last {
+            first.to_string()
+        } else {
+            format!("{first}-{last}")
+        };
+        let mut text = format!("File: {}:{range}\n", path.display());
+        if let Some((branch, rev, is_target)) = base {
+            let kind = if is_target {
+                "target commit"
+            } else {
+                "merge base"
+            };
+            text.push_str(&format!("Base: {branch} ({kind} {rev})\n"));
+        }
+        text.push_str("Reviewer note: ");
+        text.push_str(&self.comment);
+        text
+    }
+}
+pub fn totals<'a>(files: impl Iterator<Item = &'a File>) -> (usize, usize, usize) {
+    display_totals(files, true)
+}
+pub fn display_totals<'a>(
+    files: impl Iterator<Item = &'a File>,
+    show_whitespace: bool,
+) -> (usize, usize, usize) {
+    files.fold((0, 0, 0), |(n, a, d), f| {
+        let (added, removed) = f.counts(show_whitespace);
+        (n + 1, a + added, d + removed)
+    })
+}

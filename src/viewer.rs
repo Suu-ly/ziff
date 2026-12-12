@@ -1,0 +1,1623 @@
+mod files;
+mod find;
+mod hover;
+mod revisions;
+use crate::search::{Index, Options, Results};
+use crate::{
+    annotations::{Anchor, NoteIndex},
+    git::{self, Kind, Review},
+    motion::Slide,
+    navigation::{FilePicker, FileTree, PickerKind, RefSide},
+    store::{Filter, Note, Pos, Side, State},
+    theme::{ColorChoice, ColorSetting, Palette},
+};
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Theme, ThemeMode, VirtualListScrollHandle,
+    input::{InputEvent, InputState},
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+pub const SUPPORT_WIDTH: f32 = 360.;
+pub const PANE_GAP: f32 = 12.;
+pub const RESIZE_HANDLE: f32 = PANE_GAP;
+pub const FLOATING_INSET: f32 = 4.;
+
+pub use crate::menus::*;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Review,
+    Settings,
+    Notes,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    Header(usize),
+    Info(usize),
+    Gap(usize, usize),
+    Code(usize, Option<usize>, Option<usize>),
+    Note(usize, usize),
+    Draft(usize),
+    End(usize),
+}
+impl Row {
+    pub fn file(self) -> usize {
+        match self {
+            Self::Header(i)
+            | Self::Info(i)
+            | Self::Gap(i, _)
+            | Self::Code(i, ..)
+            | Self::Note(i, _)
+            | Self::Draft(i)
+            | Self::End(i) => i,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Quick,
+    Find,
+    Include,
+    Exclude,
+    Branches,
+    Commits,
+}
+pub struct Inputs {
+    pub quick: Entity<InputState>,
+    pub find: Entity<InputState>,
+    pub include: Entity<InputState>,
+    pub exclude: Entity<InputState>,
+    pub branches: Entity<InputState>,
+    pub commits: Entity<InputState>,
+    pub note: Entity<InputState>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LoadTrigger {
+    Repository,
+    Refresh,
+    Picker(PickerKind),
+}
+
+#[derive(Clone)]
+pub struct ComparisonRequest {
+    pub source: String,
+    pub target: String,
+    pub pins: git::RevisionPins,
+    pub trigger: LoadTrigger,
+}
+
+pub struct ColorPickerUi {
+    pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub focus: FocusHandle,
+    pub motion: crate::motion::ChoiceMotion,
+}
+
+struct RangeProjection {
+    file: usize,
+    range: std::ops::Range<usize>,
+    diff: Option<crate::whitespace::WhitespaceDiff>,
+}
+
+#[derive(Default)]
+pub struct MatchGeometry {
+    pub row: usize,
+    pub start: Cell<Option<Point<Pixels>>>,
+    pub bottom: Cell<Option<Pixels>>,
+    pub last_row: usize,
+    pub keep_visible: bool,
+}
+
+pub struct Viewer {
+    pub state: State,
+    pub review: Review,
+    pub files: crate::snapshot::Workspace,
+    pub ui: Inputs,
+    pub field_edits: HashMap<EntityId, crate::edit_menu::FieldEdits>,
+    pub page: Page,
+    pub colors: Palette,
+    pub(crate) hover: hover::HoverState,
+    pub(crate) language_server: Entity<crate::hover::install::Installation>,
+    pub open_swatches: Option<ColorSetting>,
+    pub color_pickers: [ColorPickerUi; 2],
+    pub sidebar_slide: Slide,
+    pub signs_slide: Slide,
+    pub whitespace_slide: Slide,
+    pub find_open: bool,
+    pub diff_menu: Option<crate::interface::context_ui::DiffMenu>,
+    pub folder_counts_slide: Slide,
+    pub sidebar_focus: FocusHandle,
+    pub notes_scroll: ScrollHandle,
+    pub editing_card: ScrollAnchor,
+    pub resolved_slide: Slide,
+    pub resolved_height: Pixels,
+    pub note_transfers: HashMap<usize, Slide>,
+    pub note_sizes: HashMap<(usize, bool), Size<Pixels>>,
+    pub draft_height: Pixels,
+    pub draft_row: Option<usize>,
+    pub filter_scroll: ScrollHandle,
+    pub tree_edge: crate::motion::ScrollEdge,
+    pub filter_edge: crate::motion::ScrollEdge,
+    pub settings_edge: crate::motion::ScrollEdge,
+    pub notes_edge: crate::motion::ScrollEdge,
+    pub choices: crate::motion::ChoiceMotion,
+    pub filters_open: bool,
+    pub filters_slide: Slide,
+    pub panel_slide: Slide,
+    pub panel_content: Page,
+    pub code_fonts: Vec<&'static str>,
+    pub font_focus: Vec<FocusHandle>,
+    pub hovered_font: Option<&'static str>,
+    pub filter_content_height: Option<Pixels>,
+    pub settings_scroll: ScrollHandle,
+    pub sidebar_scroll: VirtualListScrollHandle,
+    pub selection_drag: Option<crate::selection::SelectionDrag>,
+    pub selection_point: Rc<Cell<Option<Point<Pixels>>>>,
+    pub reveal_line: Option<usize>,
+    pub copied: HashMap<Option<usize>, u64>,
+    copy_sequence: u64,
+    status_timer: Option<Task<()>>,
+    pub shown: Vec<usize>,
+    pub reviewed: HashSet<usize>,
+    pub blame_cache: crate::blame::BlameCache,
+    pub blame: Option<crate::blame::SelectedLine>,
+    pub note_file: Option<usize>,
+    note_projection: Option<RangeProjection>,
+    pub tree: FileTree,
+    pub picker: Option<FilePicker>,
+    pub shortcut_panel: Option<crate::shortcuts::ShortcutPanel>,
+    pub branch_bounds: [Rc<Cell<Bounds<Pixels>>>; 4],
+    pub segment_focus: [FocusHandle; 4],
+    pub segment_motion: [Slide; 4],
+    picker_generation: usize,
+    pub rows: Vec<Row>,
+    pub collapsed: HashSet<usize>,
+    pub active_file: Option<usize>,
+    pub(crate) tree_layout: u64,
+    search_index: Arc<Index>,
+    pub(crate) search_generation: Arc<AtomicU64>,
+    pub search_options: Options,
+    #[cfg(test)]
+    pub find_frames: Option<Vec<ListOffset>>,
+    #[cfg(test)]
+    pub tree_frames: Option<Vec<(Option<usize>, Pixels)>>,
+    #[cfg(test)]
+    pub find_gate: Option<async_channel::Receiver<()>>,
+    search_pending: bool,
+    pub search_error: Option<String>,
+    pub find_slide: Slide,
+    pub find_height: Cell<Pixels>,
+    pub center_match: Option<Rc<MatchGeometry>>,
+    search_projection: Option<RangeProjection>,
+    pub hits: Results,
+    pub hit: usize,
+    pub scroll: ListState,
+    pub resize_start: Option<(Pixels, Pixels)>,
+    pub panel_focus: FocusHandle,
+    pub notes_button_focus: FocusHandle,
+    pub titlebar: crate::titlebar::Titlebar,
+    return_focus: Option<FocusHandle>,
+    pub focus: FocusHandle,
+    pub selected_diff: Option<usize>,
+    pub selection: Option<(Pos, Pos)>,
+    pub draft: Option<(Option<usize>, Note)>,
+    pub anchors: Vec<Option<Anchor>>,
+    pub note_index: NoteIndex,
+    pub inline_draft: Option<Anchor>,
+    pub error: String,
+    pub filter_error: String,
+    pub status: String,
+    pub pending: Option<ComparisonRequest>,
+    opened_at: Instant,
+    data_dir: PathBuf,
+    generation: usize,
+    _subscriptions: Vec<Subscription>,
+    pub saved_ok: bool,
+}
+impl Viewer {
+    #[cfg(test)]
+    pub fn new(data_dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::for_checkout(data_dir, None, window, cx)
+    }
+    pub fn for_checkout(
+        data_dir: PathBuf,
+        checkout: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let loaded = State::load(&data_dir);
+        let error = loaded
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        let saved_ok = loaded.is_ok();
+        let mut state = loaded.unwrap_or_default();
+        if let Some(checkout) = checkout {
+            state.repo = checkout;
+        }
+        let code_fonts = crate::fonts::code_families(cx);
+        if !code_fonts.contains(&state.code_font.as_str()) {
+            state.code_font = crate::fonts::DEFAULT_CODE.into();
+        }
+        let mut input = |placeholder: &'static str, value: String| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(value)
+            })
+        };
+        let ui = Inputs {
+            quick: input("Find a file", String::new()),
+            include: input("e.g. src/**,*.tsx", state.include.clone()),
+            exclude: input("e.g. *.json,*.md", state.exclude.clone()),
+            commits: input("Find a commit by message, author, or SHA", String::new()),
+            branches: input("Find a branch", String::new()),
+            find: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .auto_grow(1, 3)
+                    .placeholder("Find")
+            }),
+            note: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .auto_grow(1, 6)
+                    .placeholder("What needs to change?")
+            }),
+        };
+        let mut subscriptions = Vec::new();
+        let mut field_edits = HashMap::new();
+        for entity in [
+            &ui.quick,
+            &ui.find,
+            &ui.note,
+            &ui.include,
+            &ui.exclude,
+            &ui.branches,
+            &ui.commits,
+        ] {
+            field_edits.insert(
+                entity.entity_id(),
+                crate::edit_menu::FieldEdits::new(entity.read(cx).text()),
+            );
+            subscriptions.push(cx.observe_in(entity, window, |v: &mut Self, field, w, cx| {
+                if v.field_edits
+                    .get_mut(&field.entity_id())
+                    .unwrap()
+                    .observe(&field, w, cx)
+                {
+                    cx.notify();
+                }
+            }));
+            let focus = entity.read(cx).focus_handle(cx);
+            subscriptions.push(cx.on_focus(&focus, window, |_, _, cx| cx.notify()));
+            subscriptions.push(cx.on_blur(&focus, window, |_, _, cx| cx.notify()));
+        }
+        for (field, entity) in [
+            (Field::Quick, &ui.quick),
+            (Field::Find, &ui.find),
+            (Field::Include, &ui.include),
+            (Field::Exclude, &ui.exclude),
+            (Field::Branches, &ui.branches),
+            (Field::Commits, &ui.commits),
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                entity,
+                window,
+                move |this: &mut Self, input, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) && field == Field::Find {
+                        this.step(1, cx);
+                        return;
+                    }
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    let value = input.read(cx).value().to_string();
+                    match field {
+                        Field::Quick => {
+                            this.refresh_file_picker(cx);
+                        }
+                        Field::Find => {
+                            this.search(&value, true, cx);
+                        }
+                        Field::Include | Field::Exclude => {
+                            if field == Field::Include {
+                                this.state.include = value
+                            } else {
+                                this.state.exclude = value
+                            }
+                            this.refilter(cx);
+                            this.save();
+                        }
+                        Field::Commits => {
+                            if let Some(picker) = &mut this.picker
+                                && matches!(picker.kind, PickerKind::Commit(_))
+                            {
+                                picker.search_commits(&value);
+                            }
+                        }
+                        Field::Branches => {
+                            if let Some(picker) = &mut this.picker
+                                && matches!(picker.kind, PickerKind::Branch(_))
+                            {
+                                picker.search_branches(&this.review.refs, &value);
+                            }
+                        }
+                    }
+                    cx.notify();
+                },
+            ));
+        }
+        subscriptions.push(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+        subscriptions.push(
+            cx.observe_window_appearance(window, |this: &mut Self, w, cx| this.set_theme(w, cx)),
+        );
+        let font_focus = code_fonts
+            .iter()
+            .map(|_| {
+                let handle = cx.focus_handle().tab_stop(true);
+                subscriptions.push(cx.on_focus(&handle, window, |_, _, cx| cx.notify()));
+                subscriptions.push(cx.on_blur(&handle, window, |_, _, cx| cx.notify()));
+                handle
+            })
+            .collect();
+        let dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let colors = Palette::with_colors(&state.theme, dark, state.interface_colors);
+        let whitespace_slide = Slide::switch(state.show_whitespace);
+        let signs_slide = Slide::switch(state.show_line_signs);
+        let folder_counts_slide = Slide::switch(state.show_folder_line_counts);
+        let notes_scroll = ScrollHandle::new();
+        let language_server = crate::hover::install::Installation::shared(&data_dir, cx);
+        subscriptions
+            .push(cx.observe(&language_server, |v: &mut Self, _, cx| v.server_changed(cx)));
+        let mut this = Self {
+            language_server,
+            state,
+            review: Review::default(),
+            files: Default::default(),
+            ui,
+            field_edits,
+            page: Page::Review,
+            hover: Default::default(),
+            colors,
+            signs_slide,
+            whitespace_slide,
+            find_open: false,
+            diff_menu: None,
+            folder_counts_slide,
+            open_swatches: None,
+            color_pickers: std::array::from_fn(|_| ColorPickerUi {
+                bounds: Default::default(),
+                focus: cx.focus_handle(),
+                motion: Default::default(),
+            }),
+            sidebar_slide: Slide::panel(true),
+            sidebar_focus: cx.focus_handle(),
+            notes_scroll: notes_scroll.clone(),
+            editing_card: ScrollAnchor::for_handle(notes_scroll),
+            resolved_slide: Slide::filters(),
+            resolved_height: px(0.),
+            note_transfers: HashMap::new(),
+            note_sizes: HashMap::new(),
+            draft_height: px(0.),
+            draft_row: None,
+            filter_scroll: ScrollHandle::new(),
+            tree_edge: Default::default(),
+            filter_edge: Default::default(),
+            settings_edge: Default::default(),
+            notes_edge: Default::default(),
+            choices: Default::default(),
+            filters_open: false,
+            filters_slide: Slide::filters(),
+            panel_slide: Slide::panel(false),
+            panel_content: Page::Notes,
+            code_fonts,
+            font_focus,
+            hovered_font: None,
+            filter_content_height: None,
+            settings_scroll: ScrollHandle::new(),
+            sidebar_scroll: VirtualListScrollHandle::new(),
+            selection_drag: None,
+            selection_point: Default::default(),
+            reveal_line: None,
+            copied: HashMap::new(),
+            copy_sequence: 0,
+            status_timer: None,
+            reviewed: HashSet::new(),
+            blame_cache: Default::default(),
+            blame: None,
+            shown: vec![],
+            note_file: None,
+            note_projection: None,
+            tree: FileTree::default(),
+            picker: None,
+            shortcut_panel: None,
+            branch_bounds: Default::default(),
+            segment_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            segment_motion: std::array::from_fn(|_| Slide::radius()),
+            picker_generation: 0,
+            rows: vec![],
+            collapsed: HashSet::new(),
+            active_file: None,
+            tree_layout: 0,
+            search_index: Default::default(),
+            search_generation: Default::default(),
+            search_options: Default::default(),
+            #[cfg(test)]
+            find_frames: None,
+            #[cfg(test)]
+            tree_frames: None,
+            #[cfg(test)]
+            find_gate: None,
+            search_pending: false,
+            search_error: None,
+            find_slide: Slide::short_panel(false),
+            find_height: Cell::new(px(44.)),
+            center_match: None,
+            search_projection: None,
+            hits: Default::default(),
+            hit: 0,
+            scroll: ListState::new(0, ListAlignment::Top, px(128.)),
+            resize_start: None,
+            panel_focus: cx.focus_handle(),
+            notes_button_focus: cx.focus_handle().tab_stop(true),
+            titlebar: Default::default(),
+            return_focus: None,
+            focus: cx.focus_handle(),
+            selected_diff: None,
+            selection: None,
+            draft: None,
+            anchors: vec![],
+            note_index: NoteIndex::default(),
+            inline_draft: None,
+            error,
+            filter_error: String::new(),
+            status: String::new(),
+            pending: None,
+            opened_at: Instant::now(),
+            data_dir,
+            generation: 0,
+            _subscriptions: subscriptions,
+            saved_ok,
+        };
+        this.set_theme(window, cx);
+        window.focus(&this.focus);
+        this.reload(String::new(), String::new(), cx);
+        this
+    }
+    pub fn set_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.colors = Palette::with_colors(
+            &self.state.theme,
+            matches!(
+                window.appearance(),
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+            self.state.interface_colors,
+        );
+        let p = self.colors;
+        Theme::change(
+            if p.dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            Some(window),
+            cx,
+        );
+        let t = Theme::global_mut(cx);
+        t.font_size = self.state.zoom.px(16.);
+        t.font_family = self.state.interface_font.family().into();
+        t.mono_font_family = self.state.code_font.clone().into();
+        t.background = rgb(p.panel).into();
+        t.foreground = rgb(p.text).into();
+        t.border = rgb(p.border).into();
+        t.input = rgb(p.border).into();
+        t.muted_foreground = rgb(p.dim).into();
+        t.ring = rgb(p.accent).into();
+        t.primary = rgb(p.accent).into();
+        t.primary_foreground = rgb(p.on_accent).into();
+        t.accent = rgb(p.tint).into();
+        t.accent_foreground = rgb(p.accent).into();
+        t.caret = rgb(p.accent).into();
+        t.selection = rgb(p.tint).into();
+        t.popover = rgb(p.panel).into();
+        t.popover_foreground = rgb(p.text).into();
+        cx.notify();
+    }
+    pub fn select_color(
+        &mut self,
+        setting: ColorSetting,
+        choice: ColorChoice,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = &mut self.state.interface_colors[setting];
+        self.color_pickers[setting as usize]
+            .motion
+            .select(previous.label(), choice.label());
+        *previous = choice;
+        self.set_theme(w, cx);
+        self.save();
+    }
+    fn message(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.status = message.into();
+        self.status_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |v, cx| {
+                v.status.clear();
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+    pub fn save(&mut self) {
+        if self.saved_ok
+            && let Err(e) = self.state.save(&self.data_dir)
+        {
+            self.error = format!("Could not save review data: {e}");
+        }
+    }
+    pub fn reload(&mut self, source: String, target: String, cx: &mut Context<Self>) {
+        self.reload_revisions(
+            ComparisonRequest {
+                source,
+                target,
+                pins: Default::default(),
+                trigger: LoadTrigger::Repository,
+            },
+            cx,
+        );
+    }
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.reload_revisions(
+            ComparisonRequest {
+                source: self.review.source.clone(),
+                target: self.review.target.clone(),
+                pins: self.review.pins.clone(),
+                trigger: LoadTrigger::Refresh,
+            },
+            cx,
+        );
+    }
+    pub fn revision_labels(&self, side: RefSide) -> (&str, Option<&str>) {
+        if let Some(request) = &self.pending {
+            let branch = match side {
+                RefSide::Source => &request.source,
+                RefSide::Target => &request.target,
+            };
+            if !branch.is_empty() {
+                return (branch, side.pin(&request.pins));
+            }
+        }
+        (side.name(&self.review), side.pin(&self.review.pins))
+    }
+    pub fn is_loading(&self, trigger: LoadTrigger) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|request| request.trigger == trigger)
+    }
+    pub fn startup_elapsed(&self) -> Option<Duration> {
+        (self.generation == 1 && self.pending.is_some()).then(|| self.opened_at.elapsed())
+    }
+    fn reload_revisions(&mut self, request: ComparisonRequest, cx: &mut Context<Self>) {
+        self.picker = None;
+        for motion in &mut self.segment_motion {
+            motion.set(false);
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        let root = self.state.repo.clone();
+        self.hover.reset();
+        self.pending = Some(request.clone());
+        self.status.clear();
+        if self.saved_ok {
+            self.error.clear()
+        }
+        let work = cx.background_executor().spawn(async move {
+            git::compare_revisions(&root, &request.source, &request.target, request.pins).map(
+                |review| {
+                    let search = Arc::new(Index::new(&review.files));
+                    (review, search)
+                },
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if generation != this.generation {
+                    return;
+                }
+                this.pending = None;
+                match result {
+                    Ok((review, index)) => {
+                        this.search_index = index;
+                        this.install_comparison(review, cx);
+                    }
+                    Err(e) => {
+                        this.error = format!("{e:#}");
+                        if !this.review.root.as_os_str().is_empty()
+                            && this.state.repo != this.review.root
+                        {
+                            this.state.repo = this.review.root.clone();
+                            this.save();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn install_comparison(&mut self, review: Review, cx: &mut Context<Self>) {
+        if (&review.root, &review.source, &review.target)
+            != (&self.review.root, &self.review.source, &self.review.target)
+        {
+            self.tree = FileTree::default();
+        }
+        let file_selection = (self.selection, self.selected_diff);
+        self.files.diff_selection = Default::default();
+        self.diff_menu = None;
+        if !self.files.enabled
+            || (self.review.head != review.head || self.review.root != review.root)
+        {
+            self.blame = None;
+            self.blame_cache.reset_view();
+        }
+        self.reviewed = self.state.reviewed.matching(&review);
+        self.hover.accept_revision(&review);
+        self.review = review;
+        self.note_transfers.clear();
+        self.note_sizes.clear();
+        self.state.repo = self.review.root.clone();
+        self.draft = None;
+        self.inline_draft = None;
+        self.selected_diff = None;
+        self.selection = None;
+        self.selection_drag = None;
+        self.selection_point.set(None);
+        self.reveal_line = None;
+        self.collapsed.clear();
+        self.active_file = None;
+        if self.files.enabled {
+            (self.selection, self.selected_diff) = file_selection;
+        }
+        self.sync_snapshot(cx);
+        self.anchors();
+        self.refilter(cx);
+        self.scroll.scroll_to(ListOffset::default());
+        self.save();
+    }
+    pub fn anchors(&mut self) {
+        self.anchors = self
+            .state
+            .notes
+            .iter()
+            .map(|n| {
+                if n.belongs(&self.review) {
+                    n.locate(&self.review)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.note_index = NoteIndex::build(&self.review, &self.state.notes, &self.anchors);
+    }
+    pub fn refilter(&mut self, cx: &mut Context<Self>) {
+        self.note_file = None;
+        self.note_projection = None;
+        self.search_projection = None;
+        match Filter::new(&self.state) {
+            Ok(filter) => {
+                self.filter_error.clear();
+                self.shown = self
+                    .review
+                    .files
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, f)| {
+                        filter.accepts(&f.path)
+                            && (self.state.show_whitespace || f.visible_without_whitespace())
+                            && (self.state.show_reviewed || !self.reviewed.contains(i))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+            }
+            Err(e) => {
+                self.filter_error = e.to_string();
+                self.shown.clear();
+            }
+        }
+        if !self.files.enabled {
+            self.selected_diff = None;
+            self.selection = None;
+            self.selection_drag = None;
+        }
+        if self.shown.is_empty() {
+            if !self.files.enabled {
+                self.blame_cache.reset_view();
+            }
+            self.active_file = None;
+        }
+        self.refresh_file_picker(cx);
+        if !self.files.enabled
+            && self
+                .blame
+                .as_ref()
+                .is_some_and(|b| !self.shown.contains(&b.file))
+        {
+            self.blame = None;
+        }
+        self.update_sidebar();
+        self.rebuild();
+        if !self.files.enabled {
+            self.search(&self.ui.find.read(cx).value(), false, cx);
+        }
+        cx.notify()
+    }
+    pub fn toggle_whitespace(&mut self, cx: &mut Context<Self>) {
+        self.state.show_whitespace = !self.state.show_whitespace;
+        self.whitespace_slide.set(self.state.show_whitespace);
+        self.refilter(cx);
+        // A live composer must keep its anchor while switching the comparison.
+        if let Some((file, first, last)) = self.inline_draft
+            && let Some((_, note)) = &self.draft
+            && self.update_note_projection(file, note.side, first..last + 1)
+        {
+            self.note_file = Some(file);
+            self.reveal_original(file, first..last + 1);
+            self.update_sidebar();
+            self.rebuild();
+            self.search(&self.ui.find.read(cx).value(), false, cx);
+        }
+        self.save();
+    }
+    pub fn toggle_reviewed(&mut self, file: usize, cx: &mut Context<Self>) {
+        let checked = self.reviewed.insert(file);
+        if !checked {
+            self.reviewed.remove(&file);
+        }
+        self.state.reviewed.set(&self.review, file, checked);
+        if !self.state.show_reviewed {
+            self.refilter(cx);
+        }
+        self.save();
+        cx.notify();
+    }
+
+    fn update_sidebar(&mut self) {
+        self.tree.show_whitespace = self.state.show_whitespace;
+        self.tree.set_zoom(self.state.zoom);
+        self.tree
+            .update(&self.review.files, &self.shown, self.note_file);
+        if let Some(row) = self.tree.rows.iter().position(
+            |r| matches!(r.entry, crate::navigation::Entry::File(i) if Some(i)==self.active_file),
+        ) {
+            self.sidebar_scroll.scroll_to_item(row, ScrollStrategy::Top);
+        }
+    }
+
+    fn reveal_in_tree(&mut self, fi: usize) {
+        if let Some(row) = self.tree.reveal(fi, &self.review.files[fi].path) {
+            self.sidebar_scroll.scroll_to_item(row, ScrollStrategy::Top);
+        }
+    }
+
+    pub fn follow_file(&mut self, file: usize, cx: &mut Context<Self>) {
+        if !self.files.enabled
+            && self.active_file != Some(file)
+            && (self.shown.contains(&file) || self.note_file == Some(file))
+        {
+            self.active_file = Some(file);
+            self.reveal_in_tree(file);
+            self.warm_active_hover(cx);
+            cx.notify();
+        }
+    }
+    pub fn open_picker(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_diff_menu(w, cx);
+        self.open_swatches = None;
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.kind != PickerKind::Files)
+        {
+            self.dismiss_picker(w, cx);
+        }
+        if self.picker.is_none() {
+            let mut picker = FilePicker::new(w.focused(cx));
+            picker.zoom = self.state.zoom;
+            if self.files.enabled {
+                picker.search_snapshot(&self.files.entries, &self.files.tree.matches, "");
+            } else {
+                picker.search(&self.review.files, &self.shown, "");
+            }
+            self.picker = Some(picker);
+            self.set_field(self.ui.quick.clone(), "", w, cx);
+        }
+        self.ui.quick.update(cx, |s, cx| s.focus(w, cx));
+        cx.notify();
+    }
+    pub fn dismiss_picker(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picker) = self.picker.take() {
+            if let Some(segment) = picker.kind.segment() {
+                self.segment_motion[segment].set(false);
+            }
+            w.focus(picker.return_focus.as_ref().unwrap_or(&self.focus));
+            cx.notify();
+        }
+    }
+    pub fn choose_file(&mut self, fi: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_picker(w, cx);
+        if self.page != Page::Review {
+            self.close_panel(w, cx);
+        }
+        w.focus(&self.focus);
+        if self.files.enabled {
+            if let Some(entry) = self.files.entries.get(fi) {
+                self.open_snapshot_file(&entry.path.clone(), false, cx);
+            }
+        } else {
+            self.jump(fi, None, cx);
+        }
+    }
+    pub(crate) fn projection(&self, file: usize) -> Option<&crate::whitespace::WhitespaceDiff> {
+        if self.state.show_whitespace {
+            return None;
+        }
+        let projection = self
+            .search_projection
+            .iter()
+            .chain(self.note_projection.iter())
+            .find(|p| p.file == file);
+        match projection {
+            Some(p) => p.diff.as_ref(),
+            None => self.review.files[file].compact.as_ref(),
+        }
+    }
+    fn gaps_mut(&mut self, file: usize) -> &mut [git::ContextGap] {
+        let f = &mut self.review.files[file];
+        let projection = self
+            .search_projection
+            .iter_mut()
+            .chain(self.note_projection.iter_mut())
+            .find(|p| p.file == file);
+        let diff = if self.state.show_whitespace {
+            None
+        } else {
+            match projection {
+                Some(p) => p.diff.as_mut(),
+                None => f.compact.as_mut(),
+            }
+        };
+        diff.map_or(&mut f.gaps, |d| &mut d.gaps)
+    }
+    fn reveal_original(&mut self, file: usize, range: std::ops::Range<usize>) -> bool {
+        let range = match self.projection(file) {
+            Some(diff) => diff.positions(range),
+            None => range,
+        };
+        let mut changed = false;
+        if !range.is_empty() {
+            for gap in self.gaps_mut(file) {
+                changed |= gap.reveal_range(range.clone());
+            }
+        }
+        changed
+    }
+    fn update_note_projection(
+        &mut self,
+        file: usize,
+        side: Side,
+        range: std::ops::Range<usize>,
+    ) -> bool {
+        if self
+            .note_projection
+            .as_ref()
+            .is_some_and(|note| note.file == file && note.range == range)
+        {
+            return false;
+        }
+        let changed = self.note_projection.take().is_some();
+        let f = &self.review.files[file];
+        if !self.state.show_whitespace
+            && f.compact
+                .as_ref()
+                .is_some_and(|d| d.original_range_needed(range.clone(), side, &f.lines))
+        {
+            let diff =
+                crate::whitespace::WhitespaceDiff::with_reveal(f, std::slice::from_ref(&range))
+                    .unwrap_or_default();
+            self.note_projection = Some(RangeProjection { file, range, diff });
+            return true;
+        }
+        changed
+    }
+    fn append_file_rows(&self, file: usize, rows: &mut Vec<Row>) {
+        let f = &self.review.files[file];
+        rows.push(Row::Header(file));
+        if self.collapsed.contains(&file) {
+            return;
+        }
+        let projection = self.projection(file);
+        if projection.map_or(f.lines.is_empty(), |d| d.unified.is_empty()) {
+            rows.push(Row::Info(file));
+        } else {
+            let gaps = projection.map_or(f.gaps.as_slice(), |d| &d.gaps);
+            let mut hidden = gaps
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| !g.hidden.is_empty())
+                .peekable();
+            let mut append = |(position, (a, b)): (usize, crate::whitespace::Cells)| {
+                while hidden.peek().is_some_and(|(_, g)| g.hidden.end <= position) {
+                    hidden.next();
+                }
+                if let Some(&(id, gap)) = hidden.peek()
+                    && gap.hidden.contains(&position)
+                {
+                    if position == gap.hidden.start {
+                        rows.push(Row::Gap(file, id));
+                    }
+                } else if projection.is_some()
+                    || gaps.is_empty()
+                    || f.lines[position].kind != Kind::Hunk
+                {
+                    rows.push(Row::Code(file, a, b));
+                }
+            };
+            match (projection, self.state.split && !f.whole()) {
+                (Some(diff), true) => diff.split.iter().copied().for_each(append),
+                (Some(diff), false) => diff.unified.iter().copied().enumerate().for_each(append),
+                (None, true) => {
+                    for &(a, b) in &f.paired {
+                        append((a.or(b).unwrap(), (a, b)));
+                    }
+                }
+                (None, false) => {
+                    for i in 0..f.lines.len() {
+                        append((i, (Some(i), None)));
+                    }
+                }
+            }
+        }
+        rows.push(Row::End(file));
+    }
+    pub fn rebuild(&mut self) {
+        self.tree_layout += 1;
+        self.hover.reset();
+        if !self.files.enabled {
+            self.center_match = None;
+        }
+        let top = self.scroll.logical_scroll_top();
+        // A deleted or saved note changes row identities. Preserve the adjacent
+        // code position when the top visible row belongs to a comment.
+        let mut offset = top.offset_in_item;
+        let mut anchor = self.rows.get(top.item_ix).copied();
+        if matches!(anchor, Some(Row::Note(..) | Row::Draft(_))) {
+            anchor = self.rows[..top.item_ix]
+                .iter()
+                .rev()
+                .copied()
+                .find(|row| matches!(row, Row::Code(..)));
+            offset = px(0.);
+        }
+        self.reveal_line = None;
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.clear();
+        for &file in crate::navigation::displayed_files(&self.shown, self.note_file).iter() {
+            self.append_file_rows(file, &mut rows);
+        }
+        self.rows = rows;
+        self.note_index.add_rows(
+            &mut self.rows,
+            self.inline_draft
+                .zip(self.draft.as_ref())
+                .map(|(anchor, (i, _))| (anchor, *i)),
+        );
+        self.draft_row = self
+            .inline_draft
+            .and_then(|(file, _, _)| self.rows.iter().position(|r| *r == Row::Draft(file)));
+        self.scroll.reset(self.rows.len());
+        if let Some(anchor) = anchor {
+            let ix = self
+                .rows
+                .iter()
+                .position(|row| match (anchor, *row) {
+                    (Row::Code(fi, a, b), Row::Code(f, l, r)) => {
+                        fi == f && a.into_iter().chain(b).any(|n| l == Some(n) || r == Some(n))
+                    }
+                    (a, b) => a == b,
+                })
+                .or_else(|| {
+                    self.rows
+                        .iter()
+                        .position(|r| *r == Row::Header(anchor.file()))
+                })
+                .or_else(|| self.rows.iter().position(|row| row.file() > anchor.file()))
+                .or_else(|| self.rows.len().checked_sub(1));
+            if let Some(item_ix) = ix {
+                self.scroll.scroll_to(ListOffset {
+                    item_ix,
+                    offset_in_item: offset,
+                });
+            }
+        }
+    }
+    pub fn go_to_note(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((file, first, last)) = self.anchors.get(index).copied().flatten() else {
+            return;
+        };
+        let previous = self.note_file.replace(file);
+        let file_set_changed = previous != Some(file)
+            && (!self.shown.contains(&file) || previous.is_some_and(|i| !self.shown.contains(&i)));
+        if previous != Some(file) {
+            self.update_sidebar();
+        }
+        let mut expanded = self.collapsed.remove(&file);
+        let projection_changed =
+            self.update_note_projection(file, self.state.notes[index].side, first..last + 1);
+        expanded |= self.reveal_original(file, first..last + 1);
+        expanded |= projection_changed;
+        if file_set_changed || expanded {
+            self.rebuild();
+        }
+        if file_set_changed || projection_changed {
+            self.search(&self.ui.find.read(cx).value(), false, cx);
+        }
+        if !self.dock_panel(w) {
+            self.close_panel(w, cx);
+        }
+        self.active_file = Some(file);
+        self.warm_active_hover(cx);
+        self.reveal_in_tree(file);
+        // The overlay measures the sticky header and only scrolls an obscured anchor.
+        self.reveal_line = self.rows.iter().position(|row| {
+            matches!(row, Row::Code(f, a, b)
+            if *f == file && (*a == Some(first) || *b == Some(first)))
+        });
+        cx.notify();
+    }
+    pub fn jump(&mut self, fi: usize, li: Option<usize>, cx: &mut Context<Self>) {
+        self.center_match = None;
+        if !self.shown.contains(&fi) && self.note_file != Some(fi) {
+            self.message("This file is hidden by the active filters.", cx);
+            return;
+        }
+        self.active_file = Some(fi);
+        self.warm_active_hover(cx);
+        self.reveal_in_tree(fi);
+        let revealed = li.is_some_and(|line| self.reveal_original(fi, line..line + 1));
+        if self.collapsed.remove(&fi) || revealed {
+            self.rebuild()
+        }
+        let index = self.rows.iter().position(|&row| match (row, li) {
+            (Row::Header(f), None) => f == fi,
+            (Row::Code(f, a, b), Some(l)) => f == fi && (a == Some(l) || b == Some(l)),
+            _ => false,
+        });
+        self.reveal_line = index.filter(|_| li.is_some());
+        if let Some(ix) = index {
+            self.scroll.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+        }
+        cx.notify()
+    }
+    pub fn expand_gap(
+        &mut self,
+        fi: usize,
+        id: usize,
+        from: git::RevealFrom,
+        cx: &mut Context<Self>,
+    ) {
+        let top = self.scroll.logical_scroll_top();
+        let at_gap = self.rows.get(top.item_ix) == Some(&Row::Gap(fi, id));
+        let gap = &mut self.gaps_mut(fi)[id];
+        let first = gap.hidden.start;
+        gap.expand(from);
+        let removed = gap.hidden.is_empty();
+        let first = self
+            .projection(fi)
+            .and_then(|d| d.unified[first].0.or(d.unified[first].1))
+            .unwrap_or(first);
+        self.rebuild();
+        if at_gap
+            && (removed || matches!(from, git::RevealFrom::Above))
+            && let Some(ix) = self.rows.iter().position(
+                |r| matches!(r, Row::Code(f, Some(line), _) if *f == fi && *line == first),
+            )
+        {
+            self.scroll.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: top.offset_in_item,
+            });
+        }
+        cx.notify();
+    }
+    pub fn toggle_file(&mut self, i: usize) {
+        if !self.collapsed.remove(&i) {
+            self.collapsed.insert(i);
+        }
+        self.rebuild()
+    }
+    pub fn switch_layout(&mut self, split: bool, cx: &mut Context<Self>) {
+        self.state.split = split;
+        self.rebuild();
+        self.save();
+        cx.notify()
+    }
+    pub fn clamp_sidebar(requested: Pixels, width: Pixels) -> Pixels {
+        requested.clamp(px(220.), (width - px(440.)).clamp(px(220.), px(540.)))
+    }
+    pub fn sidebar_size(&self, width: Pixels) -> Pixels {
+        Self::clamp_sidebar(
+            px(self.state.sidebar_width),
+            width / self.state.zoom.factor(),
+        ) * self.state.zoom.factor()
+    }
+    pub fn dock_panel(&self, w: &Window) -> bool {
+        let width = w.viewport_size().width;
+        let left = if self.sidebar_slide.is_open() {
+            self.sidebar_size(width) + self.state.zoom.px(RESIZE_HANDLE)
+        } else {
+            self.state.zoom.px(PANE_GAP)
+        };
+        width - left - self.state.zoom.px(SUPPORT_WIDTH + 2. * PANE_GAP) >= self.state.zoom.px(560.)
+    }
+    pub fn change_zoom(&mut self, step: i32, w: &mut Window, cx: &mut Context<Self>) {
+        let zoom = self.state.zoom.stepped(step);
+        if zoom == self.state.zoom {
+            return;
+        }
+        self.state.zoom = zoom;
+        Theme::global_mut(cx).font_size = zoom.px(16.);
+        w.set_rem_size(zoom.px(16.));
+        self.tree.show_whitespace = self.state.show_whitespace;
+        self.tree.set_zoom(zoom);
+        self.files.tree.set_zoom(zoom);
+        self.files.reveal_tab.set(true);
+        for tab in &self.files.tabs {
+            let offset = tab.scroll.logical_scroll_top();
+            tab.scroll.reset(tab.scroll.item_count());
+            tab.scroll.scroll_to(offset);
+        }
+        if let Some(picker) = &mut self.picker {
+            picker.zoom = zoom;
+            picker.measure();
+        }
+        self.filter_content_height = None;
+        self.selection_point.set(None);
+        self.rebuild();
+        self.save();
+        w.refresh();
+        cx.notify();
+    }
+    pub fn select_interface_font(
+        &mut self,
+        font: crate::fonts::InterfaceFont,
+        cx: &mut Context<Self>,
+    ) {
+        self.choices
+            .select(self.state.interface_font.label(), font.label());
+        self.state.interface_font = font;
+        Theme::global_mut(cx).font_family = font.family().into();
+        self.rebuild();
+        self.save();
+        cx.notify();
+    }
+    pub fn select_font(&mut self, name: &'static str, cx: &mut Context<Self>) {
+        self.choices.select(&self.state.code_font, name);
+        self.state.code_font = name.into();
+        gpui_component::Theme::global_mut(cx).mono_font_family = name.into();
+        self.rebuild();
+        self.save();
+        cx.notify();
+    }
+    pub fn toggle_sidebar(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_slide.is_open() && self.sidebar_focus.contains_focused(w, cx) {
+            w.focus(&self.focus);
+        }
+        if self.resize_start.take().is_some() {
+            self.save();
+        }
+        self.sidebar_slide.set(!self.sidebar_slide.is_open());
+        cx.notify();
+    }
+    pub fn toggle_panel(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
+        if self.files.enabled && page == Page::Notes {
+            return;
+        }
+        self.dismiss_diff_menu(w, cx);
+        if self.page == page {
+            self.close_panel(w, cx)
+        } else {
+            self.open_panel(page, w, cx)
+        }
+    }
+    pub fn open_panel(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.page, Page::Settings | Page::Notes) {
+            self.return_focus = w.focused(cx);
+        }
+        self.hovered_font = None;
+        self.page = page;
+        self.open_swatches = None;
+        self.panel_content = page;
+        self.panel_slide.set(true);
+        w.focus(&self.panel_focus);
+        cx.notify();
+    }
+    pub fn close_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.hovered_font = None;
+        self.page = Page::Review;
+        self.open_swatches = None;
+        self.panel_slide.set(false);
+        w.focus(self.return_focus.take().as_ref().unwrap_or(&self.focus));
+        cx.notify();
+    }
+    pub(crate) fn clear_code_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.selected_diff.is_none() && !self.selection.is_some_and(|(start, end)| start != end)
+        {
+            return false;
+        }
+        self.selection = None;
+        self.selected_diff = None;
+        self.selection_drag = None;
+        self.selection_point.set(None);
+        cx.notify();
+        true
+    }
+
+    pub fn selected_code(&self) -> Option<String> {
+        if self.files.enabled {
+            return self.selected_file_text();
+        }
+        self.selected_diff
+            .map(|file| self.diff_text(file))
+            .or_else(|| {
+                let (a, b) = self.selection?;
+                Some(Note::from_range(&self.review, a, b)?.excerpt)
+            })
+    }
+    fn visible_line_ids(&self, file: usize) -> Vec<usize> {
+        let f = &self.review.files[file];
+        if let Some(d) = self.projection(file) {
+            return d
+                .unified
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !d.gaps.iter().any(|g| g.hidden.contains(i)))
+                .map(|(_, &(a, b))| b.or(a).unwrap())
+                .collect();
+        }
+        f.lines
+            .iter()
+            .enumerate()
+            .filter(|(i, l)| l.kind != Kind::Hunk && !f.gaps.iter().any(|g| g.hidden.contains(i)))
+            .map(|(i, _)| i)
+            .collect()
+    }
+    pub fn diff_text(&self, file: usize) -> String {
+        self.visible_line_ids(file)
+            .iter()
+            .map(|&i| self.review.files[file].lines[i].text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    pub(crate) fn file_selection_range(&self, file: usize) -> Option<(Pos, Pos)> {
+        let ids = self.visible_line_ids(file);
+        let lines = &self.review.files[file].lines;
+        let first = *ids.first()?;
+        let last = *ids.last()?;
+        let side = [Side::Source, Side::Base]
+            .into_iter()
+            .find(|s| ids.iter().all(|&i| s.number(&lines[i]).is_some()))?;
+        Some((
+            Pos {
+                file,
+                side,
+                line: first,
+                byte: 0,
+            },
+            Pos {
+                file,
+                side,
+                line: last,
+                byte: lines[last].text.len(),
+            },
+        ))
+    }
+    pub fn focused_field(&self, w: &Window, cx: &App) -> Option<&Entity<InputState>> {
+        [
+            &self.ui.quick,
+            &self.ui.find,
+            &self.ui.note,
+            &self.ui.include,
+            &self.ui.exclude,
+            &self.ui.branches,
+            &self.ui.commits,
+        ]
+        .into_iter()
+        .find(|field| field.read(cx).focus_handle(cx).is_focused(w))
+    }
+    pub fn open_checkout(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.state.repo == path
+            || (self
+                .state
+                .repo
+                .canonicalize()
+                .ok()
+                .is_some_and(|current| Some(current) == path.canonicalize().ok()))
+        {
+            return;
+        }
+        self.state.repo = path;
+        self.panel_slide.set(false);
+        self.page = Page::Review;
+        self.reload(String::new(), String::new(), cx);
+    }
+    pub fn pick_repo(&mut self, cx: &mut Context<Self>) {
+        let pick = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose repository".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = pick.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(p) = paths.first() {
+                        this.open_checkout(p.clone(), cx)
+                    }
+                }
+                Ok(Err(e)) => {
+                    this.error = e.to_string();
+                    cx.notify()
+                }
+                _ => {}
+            });
+        })
+        .detach()
+    }
+    pub fn begin_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(range) = self.selection {
+            self.begin_range_note(range, w, cx);
+        }
+    }
+    pub(crate) fn begin_range_note(
+        &mut self,
+        (a, b): (Pos, Pos),
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(note) = Note::from_range(&self.review, a, b) {
+            let anchor = (a.file, a.line.min(b.line), a.line.max(b.line));
+            self.start_draft(None, note, Some(anchor), w, cx);
+        }
+    }
+    pub fn edit_note(
+        &mut self,
+        index: usize,
+        inline: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let anchor = if inline { self.anchors[index] } else { None };
+        self.start_draft(Some(index), self.state.notes[index].clone(), anchor, w, cx);
+        if anchor.is_none() {
+            self.editing_card.scroll_to(w, cx);
+        }
+    }
+    fn start_draft(
+        &mut self,
+        index: Option<usize>,
+        note: Note,
+        anchor: Option<Anchor>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if anchor.is_none() {
+            self.open_panel(Page::Notes, w, cx);
+        } else if self.page != Page::Review && !self.dock_panel(w) {
+            self.close_panel(w, cx);
+        }
+        self.set_field(self.ui.note.clone(), note.comment.clone(), w, cx);
+        let update_diff = self.inline_draft.is_some() || anchor.is_some();
+        self.inline_draft = anchor;
+        self.draft = Some((index, note));
+        self.selected_diff = None;
+        self.selection = None;
+        self.selection_drag = None;
+        if update_diff {
+            self.rebuild();
+        }
+        if let Some((fi, _, _)) = anchor
+            && let Some(ix) = self.rows.iter().position(|r| *r == Row::Draft(fi))
+        {
+            self.scroll.scroll_to_reveal_item(ix);
+            self.reveal_line = Some(ix);
+        }
+        self.ui.note.update(cx, |s, cx| s.focus(w, cx));
+        cx.notify();
+    }
+    fn focus_after_note_edit(&self, w: &mut Window) {
+        w.focus(if self.inline_draft.is_none() && self.page == Page::Notes {
+            &self.panel_focus
+        } else {
+            &self.focus
+        });
+    }
+    pub fn cancel_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.focus_after_note_edit(w);
+        self.draft = None;
+        if self.inline_draft.take().is_some() {
+            self.rebuild();
+        }
+        cx.notify();
+    }
+    pub fn resolve_note(&mut self, i: usize, cx: &mut Context<Self>) {
+        let was_resolved = self.state.notes[i].resolved;
+        self.state.notes[i].resolved = !was_resolved;
+        if self.page == Page::Notes {
+            self.note_transfers
+                .entry(i)
+                .or_insert_with(|| Slide::note_transfer(was_resolved))
+                .set(!was_resolved);
+        }
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|(edited, _)| *edited == Some(i))
+        {
+            self.draft = None;
+            self.inline_draft = None;
+        }
+        self.notes_changed(cx);
+    }
+    pub fn delete_note(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.state.notes.remove(i);
+        self.note_transfers.clear();
+        self.note_sizes.clear();
+        self.copied = self
+            .copied
+            .drain()
+            .filter_map(|(key, token)| match key {
+                Some(n) if n == i => None,
+                Some(n) if n > i => Some((Some(n - 1), token)),
+                _ => Some((key, token)),
+            })
+            .collect();
+        if let Some((Some(edited), _)) = &mut self.draft {
+            if *edited == i {
+                self.draft = None;
+                self.inline_draft = None;
+            } else if *edited > i {
+                *edited -= 1;
+            }
+        }
+        self.notes_changed(cx);
+    }
+    fn notes_changed(&mut self, cx: &mut Context<Self>) {
+        self.anchors();
+        self.rebuild();
+        self.save();
+        cx.notify();
+    }
+    pub fn save_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let comment = self.ui.note.read(cx).value().trim().to_owned();
+        if comment.is_empty() {
+            self.message("Enter a review note first.", cx);
+            return;
+        }
+        if let Some((index, mut n)) = self.draft.take() {
+            n.comment = comment;
+            if let Some(i) = index {
+                self.state.notes[i] = n
+            } else {
+                self.state.notes.push(n)
+            }
+            self.focus_after_note_edit(w);
+            self.inline_draft = None;
+            self.notes_changed(cx);
+            self.selected_diff = None;
+            self.selection = None;
+            self.selection_drag = None;
+        }
+        cx.notify()
+    }
+    pub fn copy_notes(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let r = &self.review;
+        let notes: Vec<_> = self
+            .state
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(i, n)| n.belongs(r) && index.map_or(!n.resolved, |ix| ix == *i))
+            .map(|(i, n)| n.format(r, self.anchors[i]))
+            .collect();
+        if notes.is_empty() {
+            self.message("No open notes to copy.", cx);
+            return;
+        }
+        let text = format!(
+            "Code review for branch {} @ {}\n\n{}",
+            r.source,
+            r.head,
+            notes.join("\n\n")
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copy_sequence += 1;
+        let token = self.copy_sequence;
+        self.copied.insert(index, token);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |v, cx| {
+                v.copied.retain(|_, current| *current != token);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify()
+    }
+    pub fn open_file(&mut self, fi: usize, cx: &mut Context<Self>) {
+        let f = &self.review.files[fi];
+        let selected = self.selection.map(|(p, _)| p).filter(|p| p.file == fi);
+        let line = selected
+            .and_then(|p| p.side.number(&f.lines[p.line]))
+            .unwrap_or(1);
+        let target = crate::editor::EditorTarget::from_review(
+            &self.review,
+            f,
+            selected.is_some_and(|p| p.side == Side::Base),
+            line,
+        );
+        self.open_target(target, cx);
+    }
+    pub fn open_note_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        let target = crate::editor::EditorTarget::from_note(
+            &self.review,
+            &self.state.notes[index],
+            self.anchors[index],
+        );
+        self.open_target(target, cx);
+    }
+    pub(crate) fn open_target(
+        &mut self,
+        target: crate::editor::EditorTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = self.state.editor.clone();
+        let data_dir = self.data_dir.clone();
+        let label = editor.clone();
+        let pending = cx
+            .background_executor()
+            .spawn(async move { crate::editor::open(&editor, &target, &data_dir) });
+        cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.message(format!("Opened in {label}"), cx),
+                    Err(e) => this.error = format!("Open in {label}: {e:#}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}

@@ -1,0 +1,125 @@
+use crate::git::{DefaultBranch, git};
+use anyhow::{Context, Result, ensure};
+use std::path::Path;
+
+#[derive(Clone, Debug)]
+pub struct Commit {
+    pub sha: String,
+    first_parent: Option<String>,
+    pub author: String,
+    pub date: String,
+    pub subject: String,
+}
+
+pub struct BranchHistory {
+    pub commits: Vec<Commit>,
+    pub tip: Commit,
+    pub notice: Option<String>,
+}
+
+pub fn branch_history(
+    root: &Path,
+    branch: &str,
+    default: Option<&DefaultBranch>,
+) -> Result<BranchHistory> {
+    let tip = read_log(root, &["-1"], &[branch])?
+        .pop()
+        .context("Branch has no commits")?;
+    let (commits, notice) = match default {
+        Some(d) if d.includes(branch) => (read_log(root, &[], &[&tip.sha])?, None),
+        Some(d) => {
+            let exclude = format!("^{}", d.name);
+            let commits = read_log(root, &[], &[&tip.sha, &exclude])?;
+            let notice = commits
+                .is_empty()
+                .then(|| format!("No commits unique to this branch compared with {}.", d.name));
+            (commits, notice)
+        }
+        None => (
+            vec![],
+            Some(
+                "Cannot scope commit history because the repository’s default branch is unknown."
+                    .into(),
+            ),
+        ),
+    };
+    Ok(BranchHistory {
+        commits,
+        tip,
+        notice,
+    })
+}
+
+fn read_log(root: &Path, options: &[&str], revisions: &[&str]) -> Result<Vec<Commit>> {
+    let mut args = vec![
+        "log",
+        "--topo-order",
+        "--no-show-signature",
+        "--no-notes",
+        "-z",
+        "--format=%H%x00%P%x00%an%x00%cs%x00%s",
+    ];
+    args.extend_from_slice(options);
+    args.push("--end-of-options");
+    args.extend_from_slice(revisions);
+    args.push("--");
+    let data = git(root, &args)?;
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut fields = data.strip_suffix(&[0]).unwrap_or(&data).split(|&b| b == 0);
+    let mut commits = Vec::new();
+    while let Some(sha) = fields.next() {
+        let mut field = || {
+            fields
+                .next()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .context("Incomplete commit metadata")
+        };
+        commits.push(Commit {
+            sha: std::str::from_utf8(sha)?.into(),
+            first_parent: field()?.split_ascii_whitespace().next().map(str::to_owned),
+            author: field()?,
+            date: field()?,
+            subject: field()?,
+        });
+    }
+    Ok(commits)
+}
+
+pub fn line_counts(root: &Path, commit: &Commit) -> Result<(usize, usize)> {
+    let mut args = vec![
+        "diff-tree",
+        "--root",
+        "--no-commit-id",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--find-renames",
+        "--numstat",
+        "-r",
+        "-z",
+    ];
+    if let Some(parent) = &commit.first_parent {
+        args.push(parent);
+    }
+    args.extend([&commit.sha, "--"]);
+    let data = git(root, &args)?;
+    let mut records = data.split(|&b| b == 0);
+    let (mut added, mut removed) = (0usize, 0usize);
+    while let Some(record) = records.next().filter(|r| !r.is_empty()) {
+        let mut fields = record.splitn(3, |&b| b == b'\t');
+        let plus = fields.next().context("Missing added count")?;
+        let minus = fields.next().context("Missing removed count")?;
+        if fields.next().context("Missing changed path")?.is_empty() {
+            ensure!(
+                records.next().is_some() && records.next().is_some(),
+                "Missing rename paths"
+            );
+        }
+        if plus != b"-" {
+            added += std::str::from_utf8(plus)?.parse::<usize>()?;
+            removed += std::str::from_utf8(minus)?.parse::<usize>()?;
+        }
+    }
+    Ok((added, removed))
+}

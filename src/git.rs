@@ -1,0 +1,599 @@
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use std::{
+    ffi::OsString,
+    ops::Range,
+    os::unix::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Add,
+    Delete,
+    Context,
+    Hunk,
+}
+pub type Tokens = Vec<(Range<usize>, usize)>;
+
+#[derive(Debug)]
+pub struct Line {
+    pub kind: Kind,
+    pub old: Option<usize>,
+    pub new: Option<usize>,
+    pub text: String,
+    pub tokens: Tokens,
+    pub base_tokens: Option<Box<[(Range<usize>, usize)]>>,
+}
+#[derive(Debug)]
+pub struct File {
+    pub path: PathBuf,
+    pub before: PathBuf,
+    pub status: char,
+    pub versions: String,
+    pub added: usize,
+    pub removed: usize,
+    pub binary: bool,
+    pub lines: Vec<Line>,
+    pub gaps: Vec<ContextGap>,
+    pub compact: Option<crate::whitespace::WhitespaceDiff>,
+    pub paired: Vec<(Option<usize>, Option<usize>)>,
+}
+impl File {
+    pub fn whole(&self) -> bool {
+        matches!(self.status, 'A' | 'D')
+    }
+    pub fn counts(&self, show_whitespace: bool) -> (usize, usize) {
+        if !show_whitespace && let Some(diff) = &self.compact {
+            return diff.counts;
+        }
+        (self.added, self.removed)
+    }
+    pub fn visible_without_whitespace(&self) -> bool {
+        let mut versions = self.versions.split_ascii_whitespace();
+        self.status != 'M'
+            || self.binary
+            || versions.next() != versions.next()
+            || self
+                .compact
+                .as_ref()
+                .is_none_or(|diff| diff.counts != (0, 0))
+    }
+    pub fn name(&self) -> &str {
+        self.path
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or("File")
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RevisionPins {
+    pub source: Option<String>,
+    pub target: Option<String>,
+}
+impl RevisionPins {
+    pub fn exact(&self) -> bool {
+        self.source.is_some() || self.target.is_some()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DefaultBranch {
+    pub name: String,
+    local: String,
+}
+impl DefaultBranch {
+    pub fn includes(&self, branch: &str) -> bool {
+        branch == self.name || branch == self.local
+    }
+}
+
+pub struct Branch {
+    pub name: String,
+    pub remote: bool,
+}
+
+struct BranchRef<'a> {
+    full: &'a str,
+    short: &'a str,
+    target: &'a str,
+}
+
+fn default_branch(refs: &[BranchRef<'_>]) -> Option<DefaultBranch> {
+    let find_ref = |name: &str| refs.iter().find(|r| r.full == name);
+    let mut remote_heads = refs.iter().filter(|r| {
+        r.full.starts_with("refs/remotes/") && r.full.ends_with("/HEAD") && !r.target.is_empty()
+    });
+    let advertised = find_ref("refs/remotes/origin/HEAD").or_else(|| {
+        let first = remote_heads.next()?;
+        remote_heads.next().is_none().then_some(first)
+    });
+    let default = advertised.and_then(|r| find_ref(r.target)).or_else(|| {
+        [
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/master",
+            "refs/heads/main",
+            "refs/heads/master",
+        ]
+        .into_iter()
+        .find_map(find_ref)
+    })?;
+    let local = default.full.strip_prefix("refs/heads/").or_else(|| {
+        default
+            .full
+            .strip_prefix("refs/remotes/")?
+            .split_once('/')
+            .map(|(_, name)| name)
+    })?;
+    let local = find_ref(&format!("refs/heads/{local}")).map_or(local, |r| r.short);
+    Some(DefaultBranch {
+        name: default.short.to_owned(),
+        local: local.to_owned(),
+    })
+}
+
+fn branches(root: &Path) -> Result<(Vec<Branch>, Option<DefaultBranch>)> {
+    let listing = git(
+        root,
+        &[
+            "for-each-ref",
+            // Git gives the last sort key highest priority.
+            "--sort=refname:short",
+            "--sort=-committerdate",
+            "--format=%(refname)%09%(refname:short)%09%(symref)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )?;
+    let refs: Vec<_> = std::str::from_utf8(&listing)?
+        .lines()
+        .filter_map(|line| {
+            let (full, rest) = line.split_once('\t')?;
+            let (short, target) = rest.split_once('\t')?;
+            Some(BranchRef {
+                full,
+                short,
+                target,
+            })
+        })
+        .collect();
+    let mut names: Vec<_> = refs
+        .iter()
+        .filter(|r| r.target.is_empty())
+        .map(|r| Branch {
+            name: r.short.to_owned(),
+            remote: r.full.starts_with("refs/remotes/"),
+        })
+        .collect();
+    names.sort_by_key(|branch| branch.remote);
+    Ok((names, default_branch(&refs)))
+}
+
+#[derive(Default)]
+pub struct Review {
+    pub root: PathBuf,
+    pub source: String,
+    pub target: String,
+    pub pins: RevisionPins,
+    pub head: String,
+    pub base: String,
+    pub refs: Vec<Branch>,
+    pub default_branch: Option<DefaultBranch>,
+    pub source_worktree: Option<PathBuf>,
+    pub files: Vec<File>,
+}
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "color.ui=false", "-c", "core.quotePath=true"])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .context("Launch Git")?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(output.stdout)
+}
+fn value(root: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8(git(root, args)?)?.trim_end().to_owned())
+}
+pub fn snapshot(root: &Path, rev: &str, path: &Path) -> Result<Vec<u8>> {
+    let mut object = OsString::from(rev);
+    object.push(":");
+    object.push(path);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["cat-file", "blob"])
+        .arg(object)
+        .output()?;
+    ensure!(out.status.success(), "Could not read the reviewed file");
+    Ok(out.stdout)
+}
+#[cfg(test)]
+pub fn compare(root: &Path, source: &str, target: &str) -> Result<Review> {
+    compare_revisions(root, source, target, RevisionPins::default())
+}
+
+pub fn compare_revisions(
+    root: &Path,
+    source: &str,
+    target: &str,
+    pins: RevisionPins,
+) -> Result<Review> {
+    let mut path = git(root, &["rev-parse", "--show-toplevel"])?;
+    if path.last() == Some(&b'\n') {
+        path.pop();
+    }
+    let root = PathBuf::from(OsString::from_vec(path));
+    let (refs, default_branch) = branches(&root)?;
+    let source = if source.is_empty() {
+        value(&root, &["symbolic-ref", "--short", "HEAD"]).unwrap_or_else(|_| "HEAD".into())
+    } else {
+        source.into()
+    };
+    let target = if target.is_empty() {
+        default_branch
+            .as_ref()
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| source.clone())
+    } else {
+        target.into()
+    };
+    let resolve = |name: &str| {
+        value(
+            &root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{name}^{{commit}}"),
+            ],
+        )
+    };
+    let head = resolve(pins.source.as_deref().unwrap_or(&source))?;
+    let tip = resolve(pins.target.as_deref().unwrap_or(&target))?;
+    let base = if pins.exact() {
+        tip
+    } else {
+        value(&root, &["merge-base", &tip, &head])
+            .context("The selected branches need a common ancestor")?
+    };
+    let diff = |format: &[&str]| {
+        let mut args = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--find-renames",
+            "--no-relative",
+            "--submodule=short",
+            "--ignore-submodules=none",
+            "--line-prefix=",
+        ];
+        args.extend_from_slice(format);
+        args.extend([base.as_str(), head.as_str(), "--"]);
+        git(&root, &args)
+    };
+    let metadata = diff(&["--raw", "--no-abbrev", "-z"])?;
+    let mut fields = metadata.split(|b| *b == 0);
+    let mut files = Vec::new();
+    while let Some(s) = fields.next().filter(|x| !x.is_empty()) {
+        // The raw record carries both modes and object IDs, including for binary files.
+        let raw = std::str::from_utf8(s)?
+            .strip_prefix(':')
+            .context("Missing raw diff record")?;
+        let (versions, status) = raw.rsplit_once(' ').context("Missing change status")?;
+        let status = status.chars().next().context("Empty change status")?;
+        let mut next = || {
+            fields
+                .next()
+                .map(|p| PathBuf::from(OsString::from_vec(p.to_vec())))
+                .context("Missing path in Git output")
+        };
+        let before = next()?;
+        let path = if matches!(status, 'R' | 'C') {
+            next()?
+        } else {
+            before.clone()
+        };
+        files.push(File {
+            path,
+            before,
+            status,
+            versions: versions.into(),
+            added: 0,
+            removed: 0,
+            binary: false,
+            lines: vec![],
+            gaps: vec![],
+            compact: None,
+            paired: vec![],
+        });
+    }
+    if !files.is_empty() {
+        let stats = diff(&["--numstat", "-z"])?;
+        let mut records = stats.split(|b| *b == 0);
+        for f in &mut files {
+            let mut fields = records
+                .next()
+                .context("Missing numstat")?
+                .splitn(3, |b| *b == b'\t');
+            let adds = fields.next().context("Missing additions")?;
+            let dels = fields.next().context("Missing deletions")?;
+            if fields.next() == Some(&[][..]) {
+                records.next();
+                records.next();
+            }
+            f.binary = adds == b"-";
+            if !f.binary {
+                f.added = std::str::from_utf8(adds)?.parse()?;
+                f.removed = std::str::from_utf8(dels)?.parse()?;
+            }
+        }
+        let patch = diff(&[
+            "--patch",
+            // Keep immutable line IDs for annotations, including initially folded context.
+            "--unified=1000000000",
+            "--no-indent-heuristic",
+            "--output-indicator-new=+",
+            "--output-indicator-old=-",
+            "--output-indicator-context= ",
+        ])?;
+        let text = String::from_utf8_lossy(&patch);
+        let mut chunks = text.split("\ndiff --git ");
+        let objects = std::cell::OnceCell::new();
+        for file in &mut files {
+            let patch = chunks.next().context("Missing Git patch")?;
+            parse_patch(file, patch)?;
+            if file.status == 'T'
+                && patch
+                    .lines()
+                    .nth(1)
+                    .is_some_and(|s| s.starts_with("deleted file mode "))
+            {
+                parse_patch(file, chunks.next().context("Missing type-change addition")?)?;
+            }
+            if file.lines.is_empty() && !file.binary && matches!(file.status, 'R' | 'C' | 'M') {
+                load_unchanged_blob(file, &root, &objects)?;
+            }
+            file.compact = crate::whitespace::WhitespaceDiff::build(file)?;
+            file.gaps = context_gaps(&file.lines, |l| l.kind);
+            file.paired = paired_rows(&file.lines, |l| l.kind);
+            crate::syntax::highlight(file);
+        }
+        ensure!(chunks.next().is_none(), "Unexpected number of file patches");
+    }
+    let source_worktree = crate::worktrees::matching(&crate::worktrees::WorktreeQuery {
+        repository: &root,
+        branch: &source,
+        revision: &head,
+        historical: pins.source.is_some(),
+    })
+    .ok()
+    .and_then(|trees| trees.into_iter().next())
+    .filter(|tree| tree.linked)
+    .map(|t| t.path);
+    Ok(Review {
+        default_branch,
+        source_worktree,
+        root,
+        source,
+        target,
+        pins,
+        head,
+        base,
+        refs,
+        files,
+    })
+}
+// Git omits the hunk for a pure rename or mode change. Its text is still part of Find.
+fn load_unchanged_blob(
+    file: &mut File,
+    root: &Path,
+    objects: &std::cell::OnceCell<Option<git2::Repository>>,
+) -> Result<()> {
+    let mut fields = file.versions.split_whitespace();
+    let (Some(_), Some(mode), Some(old), Some(new)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Ok(());
+    };
+    if old != new || mode == "160000" {
+        return Ok(());
+    }
+    let repository = objects.get_or_init(|| git2::Repository::open(root).ok());
+    let blob = repository
+        .as_ref()
+        .and_then(|repo| repo.find_blob(git2::Oid::from_str(new).ok()?).ok());
+    let fallback;
+    let bytes = match blob.as_ref() {
+        Some(blob) => blob.content(),
+        None => {
+            fallback = git(root, &["cat-file", "blob", new])?;
+            &fallback
+        }
+    };
+    if bytes.iter().take(8000).any(|b| *b == 0) {
+        file.binary = true;
+        return Ok(());
+    }
+    file.lines = String::from_utf8_lossy(bytes)
+        .lines()
+        .enumerate()
+        .map(|(i, text)| Line {
+            kind: Kind::Context,
+            old: Some(i + 1),
+            new: Some(i + 1),
+            text: text.to_owned(),
+            tokens: vec![],
+            base_tokens: None,
+        })
+        .collect();
+    Ok(())
+}
+fn parse_patch(file: &mut File, patch: &str) -> Result<()> {
+    let (mut old, mut new) = (0, 0);
+    let mut active = false;
+    for line in patch.lines() {
+        if line.starts_with("@@ ") {
+            let mut fields = line.split_whitespace().skip(1);
+            let number = |field: Option<&str>| -> Result<usize> {
+                field
+                    .and_then(|s| s.get(1..))
+                    .and_then(|s| s.split(',').next())
+                    .ok_or_else(|| anyhow!("Invalid Git hunk"))?
+                    .parse()
+                    .map_err(Into::into)
+            };
+            old = number(fields.next())?;
+            new = number(fields.next())?;
+            active = true;
+            if !file.whole() {
+                file.lines.push(Line {
+                    kind: Kind::Hunk,
+                    old: None,
+                    new: None,
+                    text: line.into(),
+                    tokens: vec![],
+                    base_tokens: None,
+                });
+            }
+            continue;
+        }
+        if !active {
+            continue;
+        }
+        let kind = match line.as_bytes().first() {
+            Some(b'+') => Kind::Add,
+            Some(b'-') => Kind::Delete,
+            Some(b' ') => Kind::Context,
+            Some(b'\\') | None => continue,
+            _ => bail!("Unexpected Git hunk line"),
+        };
+        let a = (kind != Kind::Add).then_some(old);
+        let b = (kind != Kind::Delete).then_some(new);
+        file.lines.push(Line {
+            kind,
+            old: a,
+            new: b,
+            text: line[1..].into(),
+            tokens: vec![],
+            base_tokens: None,
+        });
+        old += usize::from(a.is_some());
+        new += usize::from(b.is_some());
+    }
+    Ok(())
+}
+#[derive(Debug)]
+pub struct ContextGap {
+    pub hidden: Range<usize>,
+    pub has_previous: bool,
+    pub has_next: bool,
+    pub direction: RevealFrom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevealFrom {
+    Above,
+    Below,
+}
+
+impl ContextGap {
+    pub fn expand(&mut self, from: RevealFrom) {
+        self.direction = from;
+        let count = self.hidden.len().min(20);
+        match from {
+            RevealFrom::Above => self.hidden.start += count,
+            RevealFrom::Below => self.hidden.end -= count,
+        }
+    }
+
+    pub fn reveal_range(&mut self, range: Range<usize>) -> bool {
+        let start = self.hidden.start.max(range.start);
+        let end = self.hidden.end.min(range.end);
+        if start >= end {
+            return false;
+        }
+        if !self.has_next
+            || (self.has_previous && end - self.hidden.start <= self.hidden.end - start)
+        {
+            self.hidden.start = end;
+            self.direction = RevealFrom::Above;
+        } else {
+            self.hidden.end = start;
+            self.direction = RevealFrom::Below;
+        }
+        true
+    }
+}
+
+pub(crate) fn context_gaps<T>(lines: &[T], kind: impl Fn(&T) -> Kind) -> Vec<ContextGap> {
+    const CONTEXT: usize = 3;
+    let mut gaps = Vec::new();
+    let mut start = 0;
+    while start < lines.len() {
+        if kind(&lines[start]) != Kind::Context {
+            start += 1;
+            continue;
+        }
+        let end = start
+            + lines[start..]
+                .iter()
+                .take_while(|line| kind(line) == Kind::Context)
+                .count();
+        let has_previous = start > 0 && kind(&lines[start - 1]) != Kind::Hunk;
+        let has_next = end < lines.len() && kind(&lines[end]) != Kind::Hunk;
+        let hidden = (start + if has_previous { CONTEXT } else { 0 })
+            ..end.saturating_sub(if has_next { CONTEXT } else { 0 });
+        if !hidden.is_empty() {
+            gaps.push(ContextGap {
+                hidden,
+                has_previous,
+                has_next,
+                direction: if has_previous {
+                    RevealFrom::Above
+                } else {
+                    RevealFrom::Below
+                },
+            });
+        }
+        start = end;
+    }
+    gaps
+}
+
+pub(crate) fn paired_rows<T>(
+    lines: &[T],
+    kind: impl Fn(&T) -> Kind,
+) -> Vec<(Option<usize>, Option<usize>)> {
+    let mut result = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if matches!(kind(&lines[i]), Kind::Context | Kind::Hunk) {
+            result.push((Some(i), Some(i)));
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < lines.len() && kind(&lines[i]) == Kind::Delete {
+            i += 1
+        }
+        let middle = i;
+        while i < lines.len() && kind(&lines[i]) == Kind::Add {
+            i += 1
+        }
+        for j in 0..(middle - start).max(i - middle) {
+            result.push((
+                (start + j < middle).then_some(start + j),
+                (middle + j < i).then_some(middle + j),
+            ));
+        }
+    }
+    result
+}

@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+app="$HOME/Applications/Diffuse.app"
+if root=$(/usr/bin/git rev-parse --show-toplevel 2>/dev/null && printf .); then
+    # Keep trailing newlines in checkout names through shell command substitution.
+    root=${root%??}
+    exec /usr/bin/open -a "$app" "$root"
+fi
+exec /usr/bin/open -a "$app"
