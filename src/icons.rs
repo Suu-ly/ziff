@@ -48,7 +48,7 @@ macro_rules! tabler_icons {
 }
 
 tabler_icons! {
-    Diff => ("arrows-diff", 16),
+    Diff => ("git-compare", 12),
     File => ("file", 16),
     Close => ("x", 16),
     FoldDown => ("fold-down", 16),

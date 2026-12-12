@@ -115,16 +115,18 @@ impl Viewer {
             .gap_2()
             .child(details)
             .when_some(action, |r, action| {
+                let removing = action == "Remove";
                 r.child(
-                    button("manage-tsgo", action, true, p, cx, move |v, _, cx| {
+                    button("manage-tsgo", action, false, p, cx, move |v, _, cx| {
                         v.language_server.update(cx, |s, cx| {
-                            if action == "Remove" {
+                            if removing {
                                 s.remove(cx);
                             } else {
                                 s.install(cx);
                             }
                         });
                     })
+                    .when(removing, |b| b.text_color(rgb(p.minus)))
                     .debug_selector(|| "Language server action".into()),
                 )
             });

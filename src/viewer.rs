@@ -6,6 +6,7 @@ use crate::search::{Index, Options, Results};
 use crate::{
     annotations::{Anchor, NoteIndex},
     git::{self, Kind, Review},
+    interface::file_tabs::FileTabStrip,
     motion::Slide,
     navigation::{FilePicker, FileTree, PickerKind, RefSide},
     store::{Filter, Note, Pos, Side, State},
@@ -121,6 +122,7 @@ pub struct Viewer {
     pub state: State,
     pub review: Review,
     pub files: crate::snapshot::Workspace,
+    pub(crate) file_tabs: Entity<FileTabStrip>,
     pub ui: Inputs,
     pub field_edits: HashMap<EntityId, crate::edit_menu::FieldEdits>,
     pub page: Page,
@@ -374,6 +376,8 @@ impl Viewer {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let colors = Palette::with_colors(&state.theme, dark, state.interface_colors);
+        let file_tabs = cx.new(|cx| FileTabStrip::new(colors, cx));
+        subscriptions.push(cx.subscribe_in(&file_tabs, window, Self::on_tab_event));
         let whitespace_slide = Slide::switch(state.show_whitespace);
         let signs_slide = Slide::switch(state.show_line_signs);
         let folder_counts_slide = Slide::switch(state.show_folder_line_counts);
@@ -386,6 +390,7 @@ impl Viewer {
             state,
             review: Review::default(),
             files: Default::default(),
+            file_tabs,
             ui,
             field_edits,
             page: Page::Review,
@@ -533,6 +538,7 @@ impl Viewer {
         t.selection = rgb(p.tint).into();
         t.popover = rgb(p.panel).into();
         t.popover_foreground = rgb(p.text).into();
+        self.file_tabs.update(cx, |tabs, cx| tabs.set_colors(p, cx));
         cx.notify();
     }
     pub fn select_color(
@@ -804,9 +810,7 @@ impl Viewer {
         self.tree.set_zoom(self.state.zoom);
         self.tree
             .update(&self.review.files, &self.shown, self.note_file);
-        if let Some(row) = self.tree.rows.iter().position(
-            |r| matches!(r.entry, crate::navigation::Entry::File(i) if Some(i)==self.active_file),
-        ) {
+        if let Some(row) = self.active_file.and_then(|id| self.tree.visible_row(id)) {
             self.sidebar_scroll.scroll_to_item(row, ScrollStrategy::Top);
         }
     }
@@ -842,7 +846,7 @@ impl Viewer {
             let mut picker = FilePicker::new(w.focused(cx));
             picker.zoom = self.state.zoom;
             if self.files.enabled {
-                picker.search_snapshot(&self.files.entries, &self.files.tree.matches, "");
+                picker.search_snapshot(self.files.entries(), &self.files.tree.matches, "");
             } else {
                 picker.search(&self.review.files, &self.shown, "");
             }
@@ -868,7 +872,7 @@ impl Viewer {
         }
         w.focus(&self.focus);
         if self.files.enabled {
-            if let Some(entry) = self.files.entries.get(fi) {
+            if let Some(entry) = self.files.entries().get(fi) {
                 self.open_snapshot_file(&entry.path.clone(), false, cx);
             }
         } else {
@@ -1191,7 +1195,7 @@ impl Viewer {
         self.tree.show_whitespace = self.state.show_whitespace;
         self.tree.set_zoom(zoom);
         self.files.tree.set_zoom(zoom);
-        self.files.reveal_tab.set(true);
+        self.reveal_active_tab(cx);
         for tab in &self.files.tabs {
             let offset = tab.scroll.logical_scroll_top();
             tab.scroll.reset(tab.scroll.item_count());
@@ -1217,6 +1221,7 @@ impl Viewer {
             .select(self.state.interface_font.label(), font.label());
         self.state.interface_font = font;
         Theme::global_mut(cx).font_family = font.family().into();
+        self.reveal_active_tab(cx);
         self.rebuild();
         self.save();
         cx.notify();
@@ -1225,6 +1230,7 @@ impl Viewer {
         self.choices.select(&self.state.code_font, name);
         self.state.code_font = name.into();
         gpui_component::Theme::global_mut(cx).mono_font_family = name.into();
+        self.reveal_active_tab(cx);
         self.rebuild();
         self.save();
         cx.notify();

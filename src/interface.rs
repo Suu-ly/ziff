@@ -4,6 +4,7 @@ use crate::shortcuts::Command as Shortcut;
 use crate::zoom::dp;
 pub(crate) mod context_ui;
 use context_ui::DiffLocation;
+pub(crate) mod file_tabs;
 mod files_ui;
 mod find_ui;
 mod hover_docs;
@@ -179,11 +180,14 @@ pub(crate) fn button(
     control(id, selected, p)
         .h(dp(32.))
         .px_3()
+        .text_color(rgb(if selected { p.accent } else { p.text }))
         .debug_selector(|| text.to_string())
         .child(
-            label(text, if selected { p.accent } else { p.text })
+            div()
+                .text_size(dp(12.))
                 .font_family(Theme::global(cx).font_family.clone())
-                .font_weight(FontWeight::MEDIUM),
+                .font_weight(FontWeight::MEDIUM)
+                .child(text),
         )
         .on_click(cx.listener(move |v, _, w, cx| {
             cx.stop_propagation();
@@ -725,6 +729,7 @@ impl Viewer {
                 None => column()
                     .group("file-tree")
                     .relative()
+                    .min_w_0()
                     .min_h_0()
                     .flex_1()
                     .child(self.file_tree(cx))
@@ -914,7 +919,16 @@ impl Viewer {
             .w_full()
             .justify_end()
             .child(self.view_selector(ViewSelector::Workspace, cx))
-            .when(self.files.enabled, |bar| bar.child(self.tab_strip(w, cx)))
+            .when(self.files.enabled, |bar| {
+                bar.child(
+                    AnyView::from(self.file_tabs.clone()).cached(
+                        StyleRefinement::default()
+                            .flex_1()
+                            .min_w_0()
+                            .h(dp(TAB_HEIGHT)),
+                    ),
+                )
+            })
             .when(!self.files.enabled, |bar| {
                 bar.child(div().flex_1()).child(self.review_metadata(w))
             })
@@ -2550,6 +2564,9 @@ impl Render for Viewer {
             .text_color(rgb(p.text))
             .bg(rgb(p.panel))
             .on_action(cx.listener(|v, _: &ToggleSidebar, w, cx| v.toggle_sidebar(w, cx)))
+            .on_action(cx.listener(|v, _: &ToggleWorkspaceView, w, cx| {
+                v.switch_view(!v.files.enabled, w, cx)
+            }))
             .on_action(cx.listener(|v, _: &QuickOpen, w, cx| v.open_picker(w, cx)))
             .on_action(cx.listener(|v, _: &FindChanges, w, cx| {
                 v.invoke_find(w, cx);

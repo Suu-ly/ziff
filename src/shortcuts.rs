@@ -39,6 +39,7 @@ impl FileTabCommand {
 pub enum Command {
     Sidebar,
     Notes,
+    WorkspaceView,
     Quick,
     Find,
     Next,
@@ -50,9 +51,10 @@ pub enum Command {
     Actual,
 }
 impl Command {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Sidebar,
         Self::Notes,
+        Self::WorkspaceView,
         Self::Quick,
         Self::Find,
         Self::Next,
@@ -75,6 +77,11 @@ impl Command {
                 Box::new(ToggleSidebar),
             ),
             Notes => ("Toggle Review Notes", Some("cmd-r"), Box::new(ToggleNotes)),
+            WorkspaceView => (
+                "Toggle Diff / File View",
+                Some(TOGGLE_VIEW_KEY),
+                Box::new(ToggleWorkspaceView),
+            ),
             Quick => (
                 "Quick Open Changed File",
                 Some("cmd-p"),
@@ -97,8 +104,23 @@ impl Command {
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(from = "BTreeMap<Command, Option<String>>")]
 pub struct Bindings(BTreeMap<Command, Option<String>>);
+
+const TOGGLE_VIEW_KEY: &str = "cmd-d";
+
+impl From<BTreeMap<Command, Option<String>>> for Bindings {
+    fn from(mut saved: BTreeMap<Command, Option<String>>) -> Self {
+        // Honor existing assignments made before the view toggle was introduced.
+        if saved
+            .values()
+            .any(|key| key.as_deref() == Some(TOGGLE_VIEW_KEY))
+        {
+            saved.entry(Command::WorkspaceView).or_insert(None);
+        }
+        Self(saved)
+    }
+}
 
 const PLUS_ALIASES: [&str; 2] = ["cmd-=", "cmd-shift-="];
 const RESERVED: [&str; 11] = [

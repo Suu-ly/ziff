@@ -1,4 +1,5 @@
 use super::*;
+use crate::interface::file_tabs::TabEvent;
 use crate::shortcuts::FileTabCommand;
 use crate::snapshot::{self, Document, Selection};
 use std::path::Path;
@@ -95,7 +96,7 @@ impl Viewer {
         if files {
             self.sync_snapshot(cx);
             self.load_active_tab(cx);
-            self.files.reveal_tab.set(true);
+            self.reveal_active_tab(cx);
         } else {
             self.warm_active_hover(cx);
         }
@@ -111,46 +112,34 @@ impl Viewer {
         if self.files.revision.as_ref() == Some(&revision) && self.files.error.is_none() {
             return;
         }
-        if self
-            .files
-            .revision
-            .as_ref()
-            .is_some_and(|(root, _)| root != &revision.0)
-        {
-            self.files.tabs.clear();
-            self.files.active = None;
-            self.files.tree = FileTree::default();
-        }
-        self.files.generation += 1;
+        self.files.begin_listing(revision.clone());
         let generation = self.files.generation;
-        self.files.revision = Some(revision.clone());
-        self.files.listing = true;
-        self.files.error = None;
-        self.files.entries.clear();
-        self.files.tree.update_paths(std::iter::empty());
+        self.sync_tab_headers(cx);
         self.files.tree.set_zoom(self.state.zoom);
-        for t in &mut self.files.tabs {
-            t.document = None;
-            t.loading = false;
-            t.selection = Default::default();
-        }
         if self.files.enabled {
             self.selection = None;
             self.selected_diff = None;
             self.refresh_file_picker(cx);
             self.search(&self.ui.find.read(cx).value(), false, cx);
         }
-        let work = cx.background_spawn(async move { snapshot::entries(&revision.0, &revision.1) });
+        let work = cx.background_spawn(async move {
+            snapshot::entries(&revision.0, &revision.1).map(snapshot::Listing::from)
+        });
         cx.spawn(async move |view, cx| {
             let result = work.await;
             let _ = view.update(cx, |v, cx| {
                 if v.files.generation != generation {
                     return;
                 }
-                v.files.listing = false;
                 match result {
-                    Ok(entries) => v.files.accept(entries),
-                    Err(err) => v.files.error = Some(format!("Could not list files: {err}")),
+                    Ok(listing) => {
+                        v.files.accept(listing);
+                        v.sync_tab_headers(cx);
+                    }
+                    Err(err) => {
+                        v.files.listing = false;
+                        v.files.error = Some(format!("Could not list files: {err}"));
+                    }
                 }
                 if v.files.enabled {
                     v.load_active_tab(cx);
@@ -167,21 +156,62 @@ impl Viewer {
         };
         let query = self.ui.quick.read(cx).value();
         if self.files.enabled {
-            picker.search_snapshot(&self.files.entries, &self.files.tree.matches, &query);
+            picker.search_snapshot(self.files.entries(), &self.files.tree.matches, &query);
         } else {
             picker.search(&self.review.files, &self.shown, &query);
         }
     }
+    fn sync_tab_headers(&self, cx: &mut Context<Self>) {
+        self.file_tabs
+            .update(cx, |strip, cx| strip.set_tabs(&self.files, cx));
+    }
+
+    pub(super) fn reveal_active_tab(&self, cx: &mut Context<Self>) {
+        self.file_tabs
+            .update(cx, |strip, cx| strip.activate(self.files.active, cx));
+    }
+
+    pub(super) fn on_tab_event(
+        &mut self,
+        _: &Entity<FileTabStrip>,
+        event: &TabEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match *event {
+            TabEvent::Activate(id) => {
+                if let Some(index) = self.files.tab_index(id) {
+                    self.activate_tab(index, cx);
+                    w.focus(&self.files.tabs[index].focus);
+                }
+            }
+            TabEvent::Close(id) => {
+                if let Some(index) = self.files.tab_index(id) {
+                    self.close_file_tab(index, w, cx);
+                }
+            }
+        }
+    }
+
     pub fn open_snapshot_file(&mut self, path: &Path, append: bool, cx: &mut Context<Self>) {
-        if self.files.tab().is_some_and(|t| t.path == path) {
-            self.files.reveal_tab.set(true);
-            cx.notify();
+        if let Some(index) = self.files.tabs.iter().position(|tab| tab.path == path) {
+            self.activate_tab(index, cx);
             return;
         }
         self.stash_selection();
         self.files
-            .open(path, append, || cx.focus_handle().tab_stop(true));
-        self.activate_tab(cx);
+            .open_new(path, append, cx.focus_handle().tab_stop(true));
+        self.sync_tab_headers(cx);
+        self.active_tab_changed(cx);
+    }
+
+    fn activate_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.files.active != Some(index) {
+            self.stash_selection();
+            self.files.activate(index);
+            self.active_tab_changed(cx);
+        }
+        self.reveal_active_tab(cx);
     }
     pub(crate) fn file_tab_command(
         &mut self,
@@ -201,13 +231,8 @@ impl Viewer {
             FileTabCommand::Position(i) if i < count => i,
             FileTabCommand::Position(_) => return,
         };
-        let focus_tab = self
-            .files
-            .tabs
-            .iter()
-            .any(|t| t.focus.contains_focused(w, cx));
-        let path = self.files.tabs[next].path.clone();
-        self.open_snapshot_file(&path, false, cx);
+        let focus_tab = self.file_tabs.read(cx).focus.contains_focused(w, cx);
+        self.activate_tab(next, cx);
         if focus_tab {
             w.focus(&self.files.tabs[next].focus);
         }
@@ -220,23 +245,21 @@ impl Viewer {
             self.stash_selection();
         }
         self.files.close(index);
+        self.sync_tab_headers(cx);
         if focus_tab {
             w.focus(self.files.tab().map_or(&self.focus, |t| &t.focus));
         }
         if active {
-            self.activate_tab(cx);
+            self.active_tab_changed(cx);
         }
         cx.notify();
     }
-    fn activate_tab(&mut self, cx: &mut Context<Self>) {
+    fn active_tab_changed(&mut self, cx: &mut Context<Self>) {
         self.hover.reset();
         self.restore_selection();
         self.blame_cache.reset_view();
         self.blame = None;
-        if let Some(path) = self.files.tab().map(|t| t.path.clone())
-            && let Some(id) = self.files.entries.iter().position(|e| e.path == path)
-            && let Some(ix) = self.files.tree.reveal(id, &path)
-        {
+        if let Some(ix) = self.files.reveal_active_file() {
             self.files.sidebar.scroll_to_item(ix, ScrollStrategy::Top);
         }
         self.load_active_tab(cx);
@@ -244,57 +267,33 @@ impl Viewer {
         cx.notify();
     }
     fn load_active_tab(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.files.tab() else { return };
-        if tab.document.is_some() {
+        if self.files.tab().is_some_and(|tab| tab.document.is_some()) {
             self.warm_active_hover(cx);
             return;
         }
-        if tab.loading || self.files.listing {
-            return;
-        }
-        let Some(entry) = self
-            .files
-            .entries
-            .iter()
-            .find(|e| e.path == tab.path)
-            .cloned()
-        else {
+        let Some((root, _)) = &self.files.revision else {
             return;
         };
-        let Some(revision) = self.files.revision.clone() else {
+        let root = root.clone();
+        let Some((request, entry)) = self.files.start_load() else {
             return;
         };
-        let generation = self.files.generation;
-        let focus = tab.focus.clone();
-        self.files.tab_mut().unwrap().loading = true;
         let work = cx.background_spawn(async move {
             entry
-                .load(&revision.0)
+                .load(&root)
                 .unwrap_or_else(|e| Document::Message(format!("Could not read file: {e}")))
         });
         cx.spawn(async move |view, cx| {
             let doc = work.await;
             let _ = view.update(cx, |v, cx| {
-                if v.files.generation != generation {
-                    return;
-                }
-                let Some(index) = v.files.tabs.iter().position(|t| t.focus == focus) else {
-                    return;
-                };
-                let tab = &mut v.files.tabs[index];
-                let offset = tab.scroll.logical_scroll_top();
-                tab.scroll.reset(match &doc {
-                    Document::Text(f, _) => f.lines.len(),
-                    _ => 0,
-                });
-                tab.scroll.scroll_to(offset);
-                tab.document = Some(doc);
-                tab.loading = false;
-                if v.files.enabled && v.files.active == Some(index) {
+                if let Some(index) = v.files.finish_load(request, doc)
+                    && v.files.enabled
+                    && v.files.active == Some(index)
+                {
                     v.warm_active_hover(cx);
                     v.search(&v.ui.find.read(cx).value(), false, cx);
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();

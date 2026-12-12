@@ -41,6 +41,7 @@ fn check_native_menus(cx: &mut gpui::App) {
         (
             "View",
             vec![
+                "Toggle Diff / File View",
                 "Toggle File Sidebar",
                 "Toggle Review Notes",
                 "Zoom In",

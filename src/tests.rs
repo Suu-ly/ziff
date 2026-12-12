@@ -1129,6 +1129,39 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
             .hint(Shortcut::Notes),
         ""
     );
+    click(cx, "Bind Toggle Diff / File View");
+    cx.simulate_keystrokes("cmd-b");
+    assert!(cx.update(|_, cx| {
+        view.read(cx)
+            .shortcut_panel
+            .as_ref()
+            .unwrap()
+            .error
+            .contains("Toggle File Sidebar")
+    }));
+    cx.simulate_keystrokes("cmd-shift-d");
+    assert_eq!(
+        State::load(data.path())
+            .unwrap()
+            .shortcuts
+            .hint(Shortcut::WorkspaceView),
+        "⇧⌘D"
+    );
+    cx.simulate_keystrokes("escape cmd-d");
+    assert!(!cx.update(|_, cx| view.read(cx).files.enabled));
+    cx.simulate_keystrokes("cmd-shift-d");
+    assert!(cx.update(|_, cx| view.read(cx).files.enabled));
+    cx.simulate_keystrokes("cmd-shift-d");
+    cx.dispatch_action(edit::ShowShortcuts);
+    cx.run_until_parked();
+    click(cx, "Clear Toggle Diff / File View");
+    assert!(
+        State::load(data.path())
+            .unwrap()
+            .shortcuts
+            .hint(Shortcut::WorkspaceView)
+            .is_empty()
+    );
     click(cx, "Restore defaults");
     cx.simulate_keystrokes("escape");
     cx.simulate_keystrokes("cmd-r cmd-r");
@@ -2478,6 +2511,8 @@ fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
     assert!(name.right() <= counts.left() && counts.right() <= narrow_row.right());
     let indent = cx.debug_bounds("sidebar-name-0").unwrap().left()
         - cx.debug_bounds("sidebar-0").unwrap().left();
+    // The compacted folder contributes one level between the row inset and the file icon.
+    assert_eq!(indent, px(10. + 8. + 12. + 8.));
     cx.update(|w, cx| {
         let v = view.read(cx);
         let mut run = w.text_style().to_run(deep.len());
@@ -2998,6 +3033,121 @@ fn check_tree_bottom_edge(
     cx.simulate_click(folder.center(), Default::default());
     cx.update(|w, cx| exclude.update(cx, |s, cx| s.set_value(original, w, cx)));
     cx.run_until_parked();
+}
+
+#[test]
+fn an_existing_shortcut_keeps_command_d_after_upgrade() {
+    use crate::shortcuts::Command::{Notes, WorkspaceView};
+    let data = tempfile::tempdir().unwrap();
+    fs::write(
+        data.path().join("review.json"),
+        r#"{"shortcuts":{"Notes":"cmd-d"}}"#,
+    )
+    .unwrap();
+    let state = State::load(data.path()).unwrap();
+    assert_eq!(state.shortcuts.hint(Notes), "⌘D");
+    assert!(state.shortcuts.hint(WorkspaceView).is_empty());
+    state.save(data.path()).unwrap();
+    assert!(
+        State::load(data.path())
+            .unwrap()
+            .shortcuts
+            .hint(WorkspaceView)
+            .is_empty()
+    );
+    assert_eq!(State::default().shortcuts.hint(WorkspaceView), "⌘D");
+}
+
+#[gpui::test]
+fn narrow_file_trees_scroll_only_vertically(cx: &mut gpui::TestAppContext) {
+    use crate::viewer::Viewer;
+    use gpui::{ScrollDelta, ScrollWheelEvent, point, prelude::*, px, size};
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    run(root, &["init", "-qb", "main"]);
+    run(root, &["config", "user.name", "Reviewer"]);
+    run(root, &["config", "user.email", "review@example.invalid"]);
+    run(
+        root,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Base",
+        ],
+    );
+    run(root, &["switch", "-qc", "topic"]);
+    let directory = Path::new("a-deeply-nested/repository/directory/with/a/long/name/to-truncate");
+    let dir = root.join(directory);
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..40 {
+        fs::write(
+            dir.join(format!("{i:02}-long-file-name-for-a-narrow-tree.rs")),
+            "fn f() {}\n",
+        )
+        .unwrap();
+    }
+    run(root, &["config", "commit.gpgsign", "false"]);
+    commit(root, "Add files");
+    let data = tempfile::tempdir().unwrap();
+    State {
+        repo: root.into(),
+        sidebar_width: 220.,
+        zoom: crate::zoom::Zoom::default().stepped(1).stepped(1),
+        ..Default::default()
+    }
+    .save(data.path())
+    .unwrap();
+    cx.update(|cx| {
+        crate::fonts::register(cx).unwrap();
+        gpui_component::init(cx);
+        crate::bind_review_keys(cx);
+    });
+    let mut view = None;
+    let (_, cx) = cx.add_window_view(|w, cx| {
+        let v = cx.new(|cx| Viewer::new(data.path().into(), w, cx));
+        view = Some(v.clone());
+        gpui_component::Root::new(v, w, cx)
+    });
+    let view = view.unwrap();
+    cx.simulate_resize(size(px(850.), px(540.)));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.review.files[0].added = 123456;
+            v.review.files[0].removed = 98765;
+            v.refilter(cx);
+        })
+    });
+    cx.run_until_parked();
+    for files in [false, true] {
+        if files {
+            cx.simulate_keystrokes("cmd-d");
+            cx.run_until_parked();
+            let folder = cx.debug_bounds("folder-name-0").unwrap();
+            cx.simulate_click(folder.center(), Default::default());
+            cx.run_until_parked();
+        }
+        let row = if files { "tracked-0" } else { "sidebar-0" };
+        let bounds = cx.update(|_, cx| view.read(cx).tree_scroll().bounds());
+        let before = cx.debug_bounds(row).unwrap();
+        assert_eq!(before.size.width, bounds.size.width);
+        for (dx, dy) in [(-120., 0.), (-120., -12.)] {
+            let old = cx.update(|_, cx| view.read(cx).tree_scroll().offset());
+            cx.simulate_event(ScrollWheelEvent {
+                position: bounds.center(),
+                delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            let new = cx.update(|_, cx| view.read(cx).tree_scroll().offset());
+            assert_eq!(new, point(px(0.), old.y + px(dy)));
+            assert_eq!(cx.debug_bounds(row).unwrap().left(), before.left());
+        }
+    }
 }
 
 #[gpui::test]

@@ -3,7 +3,7 @@ use crate::navigation::{Entry, TREE_ROW_HEIGHT};
 
 impl Viewer {
     pub(super) fn file_tree(&self, cx: &Context<Self>) -> impl IntoElement {
-        gpui_component::v_virtual_list(
+        let mut list = gpui_component::v_virtual_list(
             cx.entity(),
             if self.files.enabled {
                 "snapshot-tree"
@@ -15,8 +15,13 @@ impl Viewer {
         )
         .track_scroll(self.tree_scroll())
         .w_full()
+        .min_w_0()
+        .overflow_x_hidden()
         .flex_1()
-        .min_h_0()
+        .min_h_0();
+        // GPUI otherwise translates a purely horizontal wheel event into vertical movement.
+        list.style().restrict_scroll_to_axis = Some(true);
+        list
     }
 
     // Shape the label at its final flex width. GPUI 0.2 caches a no-wrap
@@ -105,7 +110,7 @@ impl Viewer {
             .cursor_pointer();
         // Only the name column clips. Counters are independent of depth and sidebar width.
         let name_column = div().flex_1().min_w_0().h_full().overflow_hidden();
-        const INDENT: f32 = 12.;
+        const INDENT: f32 = 8.;
         let branch = row()
             .relative()
             .w_full()
@@ -183,7 +188,7 @@ impl Viewer {
             Entry::File(fi) => {
                 let fi = *fi;
                 if self.files.enabled {
-                    let entry = &self.files.entries[fi];
+                    let entry = &self.files.entries()[fi];
                     let path = entry.path.clone();
                     let hint = path.display().to_string();
                     let active = self.files.tab().is_some_and(|t| t.path == path);
@@ -297,7 +302,7 @@ impl Viewer {
                 )
             }
             PickerKind::Files if self.files.enabled => {
-                let entry = &self.files.entries[id];
+                let entry = &self.files.entries()[id];
                 let name = entry.name().into_owned();
                 (
                     "quick-file",

@@ -25,6 +25,7 @@ gpui::actions!(
         PreviousMatch,
         SaveNote,
         ToggleSidebar,
+        ToggleWorkspaceView,
         DismissPanel
     ]
 );
@@ -65,6 +66,7 @@ pub fn set_menus(cx: &mut App) {
         menu(
             "View",
             vec![
+                MenuItem::action("Toggle Diff / File View", ToggleWorkspaceView),
                 MenuItem::action("Toggle File Sidebar", ToggleSidebar),
                 MenuItem::action("Toggle Review Notes", ToggleNotes),
                 MenuItem::separator(),

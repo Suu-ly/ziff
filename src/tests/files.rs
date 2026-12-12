@@ -20,6 +20,24 @@ fn click(cx: &mut VisualTestContext, id: &'static str, shift: bool) {
     cx.run_until_parked();
 }
 
+#[test]
+fn sidebar_reveal_tracks_visible_rows_through_collapses() {
+    let mut tree = crate::navigation::FileTree::default();
+    let path = Path::new("a/b/same.rs");
+    tree.update_paths([path, Path::new("a/other.rs"), Path::new("root.rs")].into_iter());
+    assert_eq!(tree.visible_row(0), None);
+    assert_eq!(tree.visible_row(2), Some(1));
+    assert_eq!(tree.reveal(0, path), Some(2));
+    assert_eq!(tree.visible_row(2), Some(4));
+    tree.toggle(Path::new("a/b"));
+    assert_eq!(tree.visible_row(0), None);
+    assert_eq!(tree.visible_row(2), Some(3));
+    assert_eq!(tree.reveal(0, path), Some(2));
+    assert_eq!(tree.reveal(0, path), Some(2));
+    tree.update_paths(std::iter::empty());
+    assert_eq!(tree.reveal(0, path), None);
+}
+
 #[gpui::test]
 fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
     let repo = tempfile::tempdir().unwrap();
@@ -144,7 +162,7 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
         let v = view.read(cx);
         assert!(v.review.pins.source.is_some());
         assert!(v.files.tab().is_none());
-        assert_eq!(v.files.entries.len(), 5);
+        assert_eq!(v.files.entries().len(), 5);
         assert!(
             v.files
                 .tree
@@ -156,7 +174,8 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
     assert!(cx.update(|_, cx| view.read(cx).page == Page::Review));
     assert!(cx.debug_bounds("Open source file").is_none());
     check_empty_file_layout(cx);
-    click(cx, "Diff view", false);
+    cx.simulate_keystrokes("cmd-d");
+    cx.run_until_parked();
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
             assert!(v.inline_draft.is_some());
@@ -164,7 +183,8 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
             v.cancel_note(w, cx);
         })
     });
-    click(cx, "File view", false);
+    cx.simulate_keystrokes("cmd-d");
+    cx.run_until_parked();
     click(cx, "folder-a", false);
     click(cx, "tracked-0", false);
     let original_width = cx.update(|_, cx| view.read(cx).state.sidebar_width);
@@ -178,7 +198,7 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
         cx.run_until_parked();
         let name = cx.debug_bounds("tracked-name-0").unwrap();
         let row = cx.debug_bounds("tracked-0").unwrap();
-        assert_eq!(name.left() - row.left(), px(10. + 12. + 12. + 8.));
+        assert_eq!(name.left() - row.left(), px(10. + 8. + 12. + 8.));
     }
     let editor = cx.debug_bounds("Open source file").unwrap();
     let pane = cx.debug_bounds("File pane").unwrap();
@@ -191,6 +211,14 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
         checkout.join("a/same.rs").canonicalize().unwrap()
     );
 
+    // GPUI reuses painted tabs on document-only frames without copying debug bounds.
+    let draw_tab_geometry = |cx: &mut VisualTestContext| {
+        cx.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear();
+        })
+    };
+    draw_tab_geometry(cx);
     let tab_bounds = cx.debug_bounds("tab-a/same.rs").unwrap();
     assert_eq!(
         cx.debug_bounds("tab-close-glyph-a/same.rs").unwrap().size,
@@ -204,6 +232,7 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
     for font in crate::fonts::InterfaceFont::ALL {
         cx.update(|_, cx| view.update(cx, |v, cx| v.select_interface_font(font, cx)));
         cx.run_until_parked();
+        draw_tab_geometry(cx);
         let text = cx.debug_bounds("tab-label-a/same.rs").unwrap();
         let icon = cx.debug_bounds("tab-icon-a/same.rs").unwrap();
         let close = cx.debug_bounds("close-a/same.rs").unwrap();
@@ -249,13 +278,15 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
     check_view_switcher_insets(cx, &view);
     assert!(cx.update(|_, cx| {
         view.read(cx)
-            .files
-            .tab_edges
+            .file_tabs
+            .read(cx)
+            .edges
             .iter()
             .all(|edge| !edge.scrolled())
     }));
     cx.simulate_mouse_move(tab_bounds.center(), None, Default::default());
     cx.run_until_parked();
+    draw_tab_geometry(cx);
     assert_eq!(cx.debug_bounds("tab-a/same.rs").unwrap(), tab_bounds);
     assert_eq!(
         cx.debug_bounds("close-a/same.rs").unwrap().size,
@@ -275,6 +306,7 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
         assert_eq!(file.lines[1].text, "fn stable() {}");
         assert!(!file.lines[1].tokens.is_empty());
     });
+    check_cached_file_tabs(cx, &view);
     check_file_tab_keys(cx, &view);
     cx.simulate_keystrokes("cmd-a cmd-c");
     cx.run_until_parked();
@@ -365,9 +397,9 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
     click(cx, "tracked-0", true);
     // Size the actual window so the last tab ends on the strip's right edge.
     let fitting_width = cx.update(|w, cx| {
-        let workspace = &view.read(cx).files;
-        let strip = &workspace.tab_strip;
-        let last = strip.bounds_for_item(workspace.tabs.len() - 1).unwrap();
+        let viewer = view.read(cx);
+        let strip = &viewer.file_tabs.read(cx).scroll;
+        let last = strip.bounds_for_item(viewer.files.tabs.len() - 1).unwrap();
         (w.viewport_size().width + last.right() - strip.bounds().right()).ceil()
     });
     for (width, clipped) in [(fitting_width, false), (fitting_width - px(4.), true)] {
@@ -376,19 +408,35 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
         cx.run_until_parked();
         let edges = cx.update(|_, cx| {
             view.read(cx)
-                .files
-                .tab_edges
+                .file_tabs
+                .read(cx)
+                .edges
                 .each_ref()
                 .map(|e| e.scrolled())
         });
         assert_eq!(edges, [false, clipped], "at width {width:?}");
     }
+    let position = cx.update(|_, cx| view.read(cx).file_tabs.read(cx).scroll.bounds().center());
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(-90.), px(0.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let strip = view.read(cx).file_tabs.read(cx);
+        assert!(strip.scroll.offset().x < px(0.));
+        assert_eq!(
+            strip.edges.each_ref().map(|edge| edge.scrolled()),
+            [true, false]
+        );
+    });
     cx.simulate_keystrokes("cmd-9");
     cx.run_until_parked();
     for width in [1220., 850.] {
         cx.simulate_resize(size(px(width), px(700.)));
         cx.run_until_parked();
-        let strip = cx.debug_bounds("File tabs").unwrap();
+        let strip = cx.update(|_, cx| view.read(cx).file_tabs.read(cx).scroll.bounds());
         let find = cx.debug_bounds("Open Find").unwrap();
         assert!(strip.right() <= find.left() && find.right() <= px(width));
     }
@@ -439,6 +487,7 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
         (1, "GitHub Light", ColorChoice::Theme),
         (-1, "GitHub Dark", ColorChoice::Theme),
     ] {
+        let before = cx.update(|_, cx| view.read(cx).file_tabs.read(cx).render_count);
         cx.update(|w, cx| {
             view.update(cx, |v, cx| {
                 v.state.theme = theme.into();
@@ -448,6 +497,20 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
             })
         });
         cx.run_until_parked();
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            let strip = v.file_tabs.read(cx);
+            assert!(strip.render_count > before);
+            let active = strip
+                .scroll
+                .bounds_for_item(v.files.active.unwrap())
+                .unwrap();
+            let height = v.state.zoom.px(30.);
+            assert!(
+                (active.size.height - height).abs() <= px(1.),
+                "{active:?} at {height:?}"
+            );
+        });
         check_view_switcher_insets(cx, &view);
         let pane = cx.debug_bounds("File pane").unwrap();
         let pill = cx.debug_bounds("File attribution").unwrap();
@@ -460,8 +523,9 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
         check_blame_alignment(cx, &view);
         assert!(cx.update(|_, cx| {
             view.read(cx)
-                .files
-                .tab_edges
+                .file_tabs
+                .read(cx)
+                .edges
                 .iter()
                 .any(|edge| edge.scrolled())
         }));
@@ -571,6 +635,66 @@ fn check_empty_file_layout(cx: &mut VisualTestContext) {
     assert!((art.center().x - label.center().x).abs() <= px(1.));
     let center_y = (art.top() + label.bottom()) / 2.;
     assert!((pane.center().y - center_y).abs() <= px(1.));
+}
+
+fn check_cached_file_tabs(cx: &mut VisualTestContext, view: &gpui::Entity<Viewer>) {
+    let renders = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.read(cx).file_tabs.read(cx).render_count)
+    };
+    let before = renders(cx);
+    let start = Pos {
+        file: 0,
+        side: Side::Source,
+        line: 1,
+        byte: 3,
+    };
+    let selection = Some((start, Pos { byte: 9, ..start }));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.selection = selection;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        renders(cx),
+        before,
+        "document selection invalidated the strip"
+    );
+    cx.update(|_, cx| view.update(cx, |v, cx| v.search("stable", false, cx)));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).hits.len()), 1);
+    assert_eq!(renders(cx), before, "search invalidated the strip");
+
+    // Cached frames reuse the hitboxes but don't populate GPUI's debug selectors.
+    let second = cx.update(|_, cx| {
+        let scroll = &view.read(cx).file_tabs.read(cx).scroll;
+        scroll.bounds_for_item(1).unwrap().center() + scroll.offset()
+    });
+    cx.simulate_click(second, Default::default());
+    cx.run_until_parked();
+    assert!(renders(cx) > before);
+    cx.update(|w, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files.active, Some(1));
+        assert!(v.files.tabs[1].focus.is_focused(w));
+        assert!(v.selection.is_none());
+    });
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.run_until_parked();
+    let focused = renders(cx);
+    cx.update(|w, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files.active, Some(0));
+        assert!(v.files.tabs[0].focus.is_focused(w));
+        assert!(v.selection == selection);
+        w.focus(&v.focus);
+    });
+    cx.run_until_parked();
+    assert!(
+        renders(cx) > focused,
+        "leaving tab focus must refresh the strip"
+    );
 }
 
 fn check_file_tab_keys(cx: &mut VisualTestContext, view: &gpui::Entity<Viewer>) {

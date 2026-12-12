@@ -1,0 +1,231 @@
+use super::*;
+use crate::{
+    file_icons,
+    motion::ScrollEdge,
+    snapshot::{Tab, TabId, Workspace},
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum TabEvent {
+    Activate(TabId),
+    Close(TabId),
+}
+
+struct TabHeader {
+    id: TabId,
+    focus: FocusHandle,
+    name: SharedString,
+    hint: SharedString,
+    group: SharedString,
+    light_icon: ImageSource,
+    dark_icon: ImageSource,
+}
+
+impl TabHeader {
+    fn new(tab: &Tab) -> Self {
+        let name = tab.path.file_name().unwrap_or_default().to_string_lossy();
+        Self {
+            id: tab.id,
+            focus: tab.focus.clone(),
+            light_icon: file_icons::image_source(file_icons::filename_icon(&name, false)),
+            dark_icon: file_icons::image_source(file_icons::filename_icon(&name, true)),
+            name: name.into_owned().into(),
+            hint: tab.path.display().to_string().into(),
+            group: format!("tab-{}", tab.id.0).into(),
+        }
+    }
+}
+
+pub(crate) struct FileTabStrip {
+    tabs: Vec<TabHeader>,
+    active: Option<usize>,
+    colors: Palette,
+    pub(crate) focus: FocusHandle,
+    pub(crate) scroll: ScrollHandle,
+    pub(crate) edges: [ScrollEdge; 2],
+    #[cfg(test)]
+    pub(crate) render_count: usize,
+}
+
+impl EventEmitter<TabEvent> for FileTabStrip {}
+
+impl FileTabStrip {
+    pub(crate) fn new(colors: Palette, cx: &mut Context<Self>) -> Self {
+        Self {
+            tabs: Vec::new(),
+            active: None,
+            colors,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            edges: Default::default(),
+            #[cfg(test)]
+            render_count: 0,
+        }
+    }
+
+    pub(crate) fn set_colors(&mut self, colors: Palette, cx: &mut Context<Self>) {
+        self.colors = colors;
+        cx.notify();
+    }
+
+    // Only structural changes need to reconcile headers. A switch just updates the active index.
+    pub(crate) fn set_tabs(&mut self, files: &Workspace, cx: &mut Context<Self>) {
+        let mut previous: std::collections::HashMap<_, _> = self
+            .tabs
+            .drain(..)
+            .map(|header| (header.id, header))
+            .collect();
+        self.tabs.extend(files.tabs.iter().map(|tab| {
+            previous
+                .remove(&tab.id)
+                .unwrap_or_else(|| TabHeader::new(tab))
+        }));
+        self.activate(files.active, cx);
+    }
+
+    pub(crate) fn activate(&mut self, active: Option<usize>, cx: &mut Context<Self>) {
+        self.active = active;
+        if let Some(index) = active {
+            self.scroll.scroll_to_item(index);
+        }
+        cx.notify();
+    }
+}
+
+impl Render for FileTabStrip {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.render_count += 1;
+        }
+        let handle = &self.scroll;
+        let edges = self.edges.clone();
+        let scroll = handle.clone();
+        let color = self.colors.border;
+        let last = self.tabs.len().checked_sub(1);
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(
+                row()
+                    .id("file-tabs")
+                    .track_focus(&self.focus)
+                    .track_scroll(handle)
+                    .w_full()
+                    .overflow_x_scroll()
+                    .gap_1()
+                    .debug_selector(|| "File tabs".into())
+                    .children(
+                        self.tabs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, tab)| self.file_tab(tab, self.active == Some(i), w, cx)),
+                    ),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, w, _| {
+                        let viewport = scroll.bounds();
+                        let offset = scroll.offset().x;
+                        let tolerance = px(1. / w.scale_factor());
+                        let clipped = [
+                            scroll
+                                .bounds_for_item(0)
+                                .is_some_and(|b| b.left() + offset < viewport.left() - tolerance),
+                            last.and_then(|i| scroll.bounds_for_item(i))
+                                .is_some_and(|b| b.right() + offset > viewport.right() + tolerance),
+                        ];
+                        for (index, clipped) in clipped.into_iter().enumerate() {
+                            let opacity = edges[index].opacity(clipped, std::time::Instant::now());
+                            if (clipped && opacity < 1.) || (!clipped && opacity > 0.) {
+                                w.request_animation_frame();
+                            }
+                            let width = w.rem_size() / 16.;
+                            let x = if index == 0 {
+                                bounds.left()
+                            } else {
+                                bounds.right() - width
+                            };
+                            w.paint_quad(fill(
+                                Bounds::new(
+                                    point(x, bounds.top()),
+                                    size(width, bounds.size.height),
+                                ),
+                                Hsla::from(rgb(color)).opacity(opacity * 0.75),
+                            ));
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+    }
+}
+
+impl FileTabStrip {
+    fn file_tab(
+        &self,
+        tab: &TabHeader,
+        active: bool,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let id = tab.id;
+        let hint = tab.hint.clone();
+        let p = self.colors;
+        let focused = tab.focus.contains_focused(w, cx);
+        let icon = if p.dark {
+            &tab.dark_icon
+        } else {
+            &tab.light_icon
+        };
+        let close = control(("close-tab", id.0), false, p)
+            .size(dp(18.))
+            .when(!active && !focused, |s| s.invisible())
+            .group_hover(tab.group.clone(), |s| s.visible())
+            .debug_selector(|| format!("close-{}", tab.hint))
+            .child(
+                Symbol::Close
+                    .icon_at(p.text, 10)
+                    .debug_selector(|| format!("tab-close-glyph-{}", tab.hint)),
+            )
+            .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Close tab").build(w, cx))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(TabEvent::Close(id));
+            }));
+        row()
+            .id(("source-tab", id.0))
+            .group(tab.group.clone())
+            .track_focus(&tab.focus)
+            .debug_selector(|| format!("tab-{}", tab.hint))
+            .h(dp(TAB_HEIGHT))
+            .px_2()
+            .gap_1()
+            .rounded_full()
+            .flex_shrink_0()
+            .when(active, |s| s.bg(rgb(p.layer)))
+            .cursor_pointer()
+            .child(
+                img(icon.clone())
+                    .size(dp(12.))
+                    .flex_shrink_0()
+                    .debug_selector(|| format!("tab-icon-{}", tab.hint)),
+            )
+            .child(
+                label(tab.name.clone(), p.text)
+                    .debug_selector(|| format!("tab-label-{}", tab.hint))
+                    .ml_1()
+                    .line_height(dp(16.))
+                    .whitespace_nowrap()
+                    .text_size(dp(12.)),
+            )
+            .child(close)
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(TabEvent::Activate(id));
+            }))
+    }
+}

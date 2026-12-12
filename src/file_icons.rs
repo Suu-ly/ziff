@@ -130,10 +130,12 @@ pub fn icon(file: &File, dark: bool, size: f32) -> Img {
     image(artwork(file, dark), size)
 }
 
+pub fn image_source(artwork: &'static str) -> gpui::ImageSource {
+    format!("bearded/{artwork}").into()
+}
+
 pub fn image(artwork: &'static str, size: f32) -> Img {
-    img(format!("bearded/{artwork}"))
-        .size(dp(size))
-        .flex_shrink_0()
+    img(image_source(artwork)).size(dp(size)).flex_shrink_0()
 }
 
 #[cfg(test)]

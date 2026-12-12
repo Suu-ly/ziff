@@ -66,6 +66,7 @@ pub struct FileTree {
     zoom: crate::zoom::Zoom,
     pub matches: Vec<usize>,
     pub rows: Vec<TreeRow>,
+    visible_files: HashMap<usize, usize>,
     pub row_sizes: Rc<Vec<Size<Pixels>>>,
     pub matching_count: usize,
     root: Directory,
@@ -119,6 +120,17 @@ impl FileTree {
             self.initially_closed,
             &mut self.rows,
         );
+        self.visible_files.clear();
+        self.visible_files
+            .extend(
+                self.rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ix, row)| match row.entry {
+                        Entry::File(id) => Some((id, ix)),
+                        Entry::Directory { .. } => None,
+                    }),
+            );
         if self.row_sizes.len() != self.rows.len() {
             let mut sizes = vec![size(px(0.), self.zoom.px(TREE_ROW_HEIGHT)); self.rows.len()];
             if let Some(last) = sizes.last_mut() {
@@ -135,8 +147,15 @@ impl FileTree {
         self.flatten();
     }
 
+    pub fn visible_row(&self, id: usize) -> Option<usize> {
+        self.visible_files.get(&id).copied()
+    }
+
     pub fn reveal(&mut self, id: usize, path: &Path) -> Option<usize> {
-        if !self.matches.contains(&id) {
+        if let Some(row) = self.visible_row(id) {
+            return Some(row);
+        }
+        if self.matches.binary_search(&id).is_err() {
             return None;
         }
         let mut changed = false;
@@ -150,9 +169,7 @@ impl FileTree {
         if changed {
             self.flatten();
         }
-        self.rows
-            .iter()
-            .position(|r| matches!(r.entry, Entry::File(i) if i == id))
+        self.visible_row(id)
     }
 }
 
