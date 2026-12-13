@@ -69,17 +69,12 @@ impl Viewer {
             Location::Diff(file) => ("diff-playback", file),
             Location::Tab(tab) => ("file-playback", tab.0),
         };
-        header.child(icon_button(
-            id,
-            action,
-            icon,
-            false,
-            self.colors,
-            cx,
-            move |v, _, cx| {
+        header.child(
+            icon_button(id, action, icon, false, self.colors, cx, move |v, _, cx| {
                 v.previews.toggle(location, cx.background_executor().now());
-            },
-        ))
+            })
+            .tab_stop(matches!(location, Location::Tab(_)) == self.files.enabled),
+        )
     }
 
     pub(super) fn image_canvas(
@@ -106,6 +101,10 @@ impl Viewer {
                         || bounds.size.height <= px(0.)
                     {
                         return None;
+                    }
+                    let viewer = view.read(cx);
+                    if matches!(location, Location::Tab(_)) != viewer.files.enabled {
+                        return viewer.previews.still_frame(location, blob);
                     }
                     let request = FrameRequest {
                         location,

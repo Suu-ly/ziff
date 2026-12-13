@@ -1,4 +1,5 @@
 mod files;
+mod panels;
 mod svg;
 use super::{
     git::{self, Kind},
@@ -1043,6 +1044,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
             assert_eq!(header.size.height, px(40. * factor));
             cx.dispatch_action(edit::ShowShortcuts);
             cx.run_until_parked();
+            advance_animation(cx, 150);
             let row = cx.debug_bounds("Bind Toggle Review Notes").unwrap();
             let shortcuts = cx.debug_bounds("Shortcut panel").unwrap();
             assert_eq!(shortcuts.right() - row.right(), px(8. * factor));
@@ -1074,6 +1076,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
                 finish_transition(cx, crate::motion::PANEL_DURATION);
             }
             click(cx, "Source");
+            advance_animation(cx, 150);
             let bounds = cx.debug_bounds("Branch picker").unwrap();
             assert_eq!(
                 bounds.size.width,
@@ -1405,6 +1408,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     // The branch popup is anchored to the clicked trigger and leaves the diff mounted.
     click(cx, "Target");
     let trigger = cx.debug_bounds("Target").unwrap();
+    advance_animation(cx, 150);
     let popup = cx.debug_bounds("Branch picker").unwrap();
     assert_eq!(popup.left(), trigger.left());
     assert_eq!(popup.top(), trigger.bottom() + px(4.));
@@ -2155,6 +2159,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         if cx.update(|_, cx| view.read(cx).open_swatches) != Some(setting) {
             click(cx, name);
         }
+        advance_animation(cx, 150);
         assert_grid_position(cx, name);
     };
     for (width, height) in [(1600., 800.), (850., 540.), (1600., 4000.), (1220., 800.)] {
@@ -2259,6 +2264,13 @@ fn finish_transition(cx: &mut gpui::VisualTestContext, duration: std::time::Dura
     // GPUI 0.2 uses the wall clock for transitions even on its test platform.
     std::thread::sleep(duration + std::time::Duration::from_millis(16));
     cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+fn advance_animation(cx: &mut gpui::VisualTestContext, ms: u64) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(ms));
+    cx.update(|w, _| w.refresh());
     cx.run_until_parked();
 }
 
@@ -2665,6 +2677,7 @@ fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
     cx.simulate_keystrokes("cmd-p");
     cx.simulate_input("changed.ts");
     cx.run_until_parked();
+    advance_animation(cx, 150);
     let result = cx.debug_bounds("quick-file-0").unwrap();
     let quick = cx.debug_bounds("Quick Open").unwrap();
     assert_eq!(result.left(), quick.left() + px(8.));
@@ -3294,7 +3307,7 @@ fn narrow_file_trees_scroll_only_vertically(cx: &mut gpui::TestAppContext) {
                         v.state.zoom
                     })
                 });
-                cx.run_until_parked();
+                advance_animation(cx, 150);
                 let track = cx.debug_bounds("tree-bar").unwrap();
                 let divider = cx.debug_bounds("Resize sidebar").unwrap();
                 let indicator = cx.debug_bounds("Resize indicator").unwrap();
@@ -3566,6 +3579,7 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
                         cx.simulate_keystrokes("cmd-p");
                     }
                     cx.run_until_parked();
+                    advance_animation(cx, 150);
                 };
                 open(cx);
                 let popup_name = if branch {
@@ -3611,12 +3625,15 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
                     }
                     if expected == 1 {
                         let handle = cx
-                            .update(|_, cx| view.read(cx).picker.as_ref().unwrap().scroll.clone());
+                            .update(|_, cx| view.read(cx).picker.as_ref().unwrap().scroll_handle());
                         let results = handle.bounds();
                         assert_eq!(results.left(), popup.left());
                         assert_eq!(results.right(), popup.right());
-                        assert_eq!(results.top(), search.bottom());
-                        assert!((handle.bounds().bottom() - popup.bottom()).abs() <= px(1.));
+                        let viewport = cx.debug_bounds("Picker viewport").unwrap();
+                        assert_eq!(viewport.top(), search.bottom());
+                        assert_eq!(viewport.bottom(), popup.bottom());
+                        assert_eq!(results.top(), search.bottom() + px(8.));
+                        assert!((results.bottom() + px(8.) - popup.bottom()).abs() <= px(1.));
                         if keyboard {
                             cx.simulate_keystrokes("enter");
                         } else {
@@ -3698,6 +3715,7 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
                 })
             });
             cx.run_until_parked();
+            advance_animation(cx, 150);
             let loading = cx.debug_bounds("Commit picker").unwrap();
             let field = cx.debug_bounds("Picker search").unwrap();
             let spinner = cx.debug_bounds("Commit history spinner").unwrap();
@@ -3769,8 +3787,8 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
             let search = cx.debug_bounds("Picker search").unwrap();
             cx.update(|_, cx| {
                 let p = view.read(cx).picker.as_ref().unwrap();
-                assert_eq!(p.scroll.bounds().top(), search.bottom());
-                assert_eq!(p.scroll.bounds().bottom(), popup.bottom());
+                assert_eq!(p.scroll_handle().bounds().top(), search.bottom() + px(8.));
+                assert_eq!(p.scroll_handle().bounds().bottom() + px(8.), popup.bottom());
                 assert_eq!(p.counts.get(&10), Some(&Some((40 * 42, 0))));
             });
             if keyboard {
@@ -5610,6 +5628,8 @@ fn symbol_hover_follows_the_pointer_and_revision(cx: &mut gpui::TestAppContext) 
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+        // The server response starts the entrance after the hover delay.
+        advance_animation(cx, 150);
         let tip = cx.debug_bounds("Symbol information").unwrap();
         for part in ["Hover signature", "Hover documentation"] {
             let section = cx

@@ -197,7 +197,12 @@ impl Viewer {
         }
     }
 
-    pub(super) fn context_overlay(&self, menu: &DiffMenu, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn context_overlay(
+        &self,
+        menu: &DiffMenu,
+        w: &mut Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let p = self.colors;
         let panel = column()
             .id("diff-context-menu")
@@ -294,11 +299,12 @@ impl Viewer {
                         cx.stop_propagation();
                     })),
             )
-            .child(
-                anchored()
-                    .position(menu.position)
-                    .snap_to_window_with_margin(self.state.zoom.px(4.))
-                    .child(panel),
-            )
+            .child(self.entrance("context-entry", w, cx).panel(
+                panel,
+                Placement::Pointer {
+                    at: menu.position,
+                    margin: self.state.zoom.px(4.),
+                },
+            ))
     }
 }

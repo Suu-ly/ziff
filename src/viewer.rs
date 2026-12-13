@@ -3,6 +3,7 @@ mod files;
 mod find;
 mod hover;
 mod revisions;
+mod workspace;
 use crate::search::{Index, Options, Results};
 use crate::{
     annotations::{Anchor, NoteIndex},
@@ -29,6 +30,13 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+pub(crate) use workspace::{WorkspaceFrame, WorkspaceMode};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelectionOrigin {
+    TreeClick,
+    Navigation,
+}
 
 pub const SUPPORT_WIDTH: f32 = 360.;
 pub const PANE_GAP: f32 = 12.;
@@ -86,6 +94,11 @@ pub struct Inputs {
     pub commits: Entity<InputState>,
     pub note: Entity<InputState>,
 }
+impl Inputs {
+    pub const INCLUDE_HINT: &str = "e.g. src/**,*.tsx";
+    pub const EXCLUDE_HINT: &str = "e.g. *.json,*.md";
+    pub const NOTE_HINT: &str = "What needs to change?";
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LoadTrigger {
     Repository,
@@ -127,6 +140,7 @@ pub struct Viewer {
     pub state: State,
     pub review: Review,
     pub files: crate::snapshot::Workspace,
+    pub(crate) workspace: workspace::WorkspaceTransition,
     pub(crate) file_tabs: Entity<FileTabStrip>,
     pub ui: Inputs,
     pub field_edits: HashMap<EntityId, crate::edit_menu::FieldEdits>,
@@ -141,6 +155,7 @@ pub struct Viewer {
     pub open_swatches: Option<ColorSetting>,
     pub color_pickers: [ColorPickerUi; 2],
     pub sidebar_slide: Slide,
+    pub animation_switches: [Slide; 3],
     pub signs_slide: Slide,
     pub whitespace_slide: Slide,
     pub find_open: bool,
@@ -276,8 +291,8 @@ impl Viewer {
         };
         let ui = Inputs {
             quick: input("Find a file", String::new()),
-            include: input("e.g. src/**,*.tsx", state.include.clone()),
-            exclude: input("e.g. *.json,*.md", state.exclude.clone()),
+            include: input(Inputs::INCLUDE_HINT, state.include.clone()),
+            exclude: input(Inputs::EXCLUDE_HINT, state.exclude.clone()),
             commits: input("Find a commit by message, author, or SHA", String::new()),
             branches: input("Find a branch", String::new()),
             find: cx.new(|cx| {
@@ -288,7 +303,7 @@ impl Viewer {
             note: cx.new(|cx| {
                 InputState::new(window, cx)
                     .auto_grow(1, 6)
-                    .placeholder("What needs to change?")
+                    .placeholder(Inputs::NOTE_HINT)
             }),
         };
         let mut subscriptions = Vec::new();
@@ -394,6 +409,8 @@ impl Viewer {
         let colors = Palette::with_colors(&state.theme, dark, state.interface_colors);
         let file_tabs = cx.new(|cx| FileTabStrip::new(colors, cx));
         subscriptions.push(cx.subscribe_in(&file_tabs, window, Self::on_tab_event));
+        let animation_switches = crate::store::Animation::ALL
+            .map(|kind| Slide::switch(*state.animations.preference(kind)));
         let whitespace_slide = Slide::switch(state.show_whitespace);
         let signs_slide = Slide::switch(state.show_line_signs);
         let folder_counts_slide = Slide::switch(state.show_folder_line_counts);
@@ -422,12 +439,14 @@ impl Viewer {
             state,
             review: Review::default(),
             files: Default::default(),
+            workspace: Default::default(),
             file_tabs,
             ui,
             field_edits,
             page: Page::Review,
             hover: Default::default(),
             colors,
+            animation_switches,
             signs_slide,
             whitespace_slide,
             find_open: false,
@@ -711,6 +730,7 @@ impl Viewer {
         cx.notify();
     }
     fn install_comparison(&mut self, review: Review, cx: &mut Context<Self>) {
+        self.workspace.reset(self.mode());
         if (&review.root, &review.source, &review.target)
             != (&self.review.root, &self.review.source, &self.review.target)
         {
@@ -860,15 +880,11 @@ impl Viewer {
         self.tree.set_zoom(self.state.zoom);
         self.tree
             .update(&self.review.files, &self.shown, self.note_file);
-        if let Some(row) = self.active_file.and_then(|id| self.tree.visible_row(id)) {
-            self.sidebar_scroll.scroll_to_item(row, ScrollStrategy::Top);
-        }
+        self.tree.follow(self.active_file);
     }
 
     fn reveal_in_tree(&mut self, fi: usize) {
-        if let Some(row) = self.tree.reveal(fi, &self.review.files[fi].path) {
-            self.sidebar_scroll.scroll_to_item(row, ScrollStrategy::Top);
-        }
+        self.tree.reveal(fi, &self.review.files[fi].path);
     }
 
     pub fn follow_file(&mut self, file: usize, cx: &mut Context<Self>) {
@@ -895,7 +911,6 @@ impl Viewer {
         }
         if self.picker.is_none() {
             let mut picker = FilePicker::new(w.focused(cx));
-            picker.zoom = self.state.zoom;
             if self.files.enabled {
                 picker.search_snapshot(self.files.entries(), self.files.tree.matches(), "");
             } else {
@@ -1155,6 +1170,15 @@ impl Viewer {
         cx.notify();
     }
     pub fn jump(&mut self, fi: usize, li: Option<usize>, cx: &mut Context<Self>) {
+        self.jump_from(fi, li, SelectionOrigin::Navigation, cx)
+    }
+    pub(crate) fn jump_from(
+        &mut self,
+        fi: usize,
+        li: Option<usize>,
+        origin: SelectionOrigin,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_definition();
         self.center_match = None;
         if !self.shown.contains(&fi) && self.note_file != Some(fi) {
@@ -1163,7 +1187,10 @@ impl Viewer {
         }
         self.active_file = Some(fi);
         self.warm_active_hover(cx);
-        self.reveal_in_tree(fi);
+        match origin {
+            SelectionOrigin::Navigation => self.reveal_in_tree(fi),
+            SelectionOrigin::TreeClick => self.tree.follow(None),
+        }
         let revealed = li.is_some_and(|line| self.reveal_original(fi, line..line + 1));
         if self.collapsed.remove(&fi) || revealed {
             self.rebuild()
@@ -1282,10 +1309,6 @@ impl Viewer {
             tab.scroll.reset(tab.scroll.item_count());
             tab.scroll.scroll_to(offset);
         }
-        if let Some(picker) = &mut self.picker {
-            picker.zoom = zoom;
-            picker.measure();
-        }
         self.filter_content_height = None;
         self.selection_point.set(None);
         self.rebuild();
@@ -1316,6 +1339,25 @@ impl Viewer {
         self.save();
         cx.notify();
     }
+    pub fn toggle_animation(&mut self, kind: crate::store::Animation, cx: &mut Context<Self>) {
+        use crate::store::Animation;
+        let enabled = self.state.animations.preference(kind);
+        *enabled = !*enabled;
+        self.animation_switches[kind as usize].set(*enabled);
+        if !*enabled {
+            match kind {
+                Animation::Workspace => self.workspace.reset(self.mode()),
+                Animation::Floating => self.find_slide.finish(),
+                Animation::Side => {
+                    self.sidebar_slide.finish();
+                    self.panel_slide.finish();
+                    self.filters_slide.finish();
+                }
+            }
+        }
+        self.save();
+        cx.notify();
+    }
     pub fn toggle_sidebar(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_slide.is_open() && self.sidebar_focus.contains_focused(w, cx) {
             w.focus(&self.focus);
@@ -1323,7 +1365,8 @@ impl Viewer {
         if self.resize_start.take().is_some() {
             self.save();
         }
-        self.sidebar_slide.set(!self.sidebar_slide.is_open());
+        self.sidebar_slide
+            .set_animated(!self.sidebar_slide.is_open(), self.state.animations.side);
         cx.notify();
     }
     pub fn toggle_panel(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
@@ -1345,7 +1388,8 @@ impl Viewer {
         self.page = page;
         self.open_swatches = None;
         self.panel_content = page;
-        self.panel_slide.set(true);
+        self.panel_slide
+            .set_animated(true, self.state.animations.side);
         w.focus(&self.panel_focus);
         cx.notify();
     }
@@ -1353,7 +1397,8 @@ impl Viewer {
         self.hovered_font = None;
         self.page = Page::Review;
         self.open_swatches = None;
-        self.panel_slide.set(false);
+        self.panel_slide
+            .set_animated(false, self.state.animations.side);
         w.focus(self.return_focus.take().as_ref().unwrap_or(&self.focus));
         cx.notify();
     }
@@ -1454,7 +1499,8 @@ impl Viewer {
             return;
         }
         self.state.repo = path;
-        self.panel_slide.set(false);
+        self.panel_slide
+            .set_animated(false, self.state.animations.side);
         self.page = Page::Review;
         self.reload(String::new(), String::new(), cx);
     }

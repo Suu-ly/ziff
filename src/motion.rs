@@ -1,5 +1,15 @@
 use std::time::{Duration, Instant};
 
+pub const ENTRANCE_DURATION: Duration = Duration::from_millis(150);
+
+pub fn entrance_progress(elapsed: Duration) -> f32 {
+    const EASING: Curve = Curve::Cubic {
+        x: [0., 0.],
+        y: [0., 1.],
+    };
+    EASING.value((elapsed.as_secs_f64() / ENTRANCE_DURATION.as_secs_f64()).min(1.)) as f32
+}
+
 pub const FILTER_DURATION: Duration = Duration::from_millis(300);
 pub const CHECK_DURATION: Duration = Duration::from_millis(300);
 
@@ -183,12 +193,26 @@ impl Slide {
         self.value_at(Instant::now()) as f32
     }
     pub fn moving(&self) -> bool {
-        self.phase(Instant::now()) < 1.
+        self.moving_at(Instant::now())
+    }
+    pub(crate) fn moving_at(&self, now: Instant) -> bool {
+        self.phase(now) < 1.
+    }
+    pub fn finish(&mut self) {
+        self.start_phase = 1.;
+    }
+    pub fn set_animated(&mut self, open: bool, animate: bool) {
+        if animate {
+            self.set(open);
+        } else {
+            self.open = open;
+            self.finish();
+        }
     }
     pub fn set(&mut self, open: bool) {
         self.set_at(open, Instant::now());
     }
-    fn set_at(&mut self, open: bool, now: Instant) {
+    pub(crate) fn set_at(&mut self, open: bool, now: Instant) {
         if self.open == open {
             return;
         }

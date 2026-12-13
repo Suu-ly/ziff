@@ -1,16 +1,38 @@
 use super::*;
 use crate::search::Flag;
 
+const EDITABLE_WIDTH: f32 = 64.;
+const FIELD_PADDING: f32 = 8.;
+const OPTION_SIZE: f32 = 28.;
+const OPTION_GAP: f32 = 2.;
+const ARROW_SIZE: f32 = 22.;
+const GAP: f32 = 4.;
+const PANEL_PADDING: f32 = 6.;
+const FIELD_WIDTH: f32 = EDITABLE_WIDTH + 2. * FIELD_PADDING;
+
 impl Viewer {
-    pub(super) fn floating_find(
-        &self,
-        compact: bool,
-        w: &Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
+    pub(super) fn minimum_find_width(&self, w: &Window) -> Pixels {
+        // Reserve both navigation arrows before typing to avoid moving the
+        // panel on the first keystroke. Measure enough digits for the last hit.
+        let zoom = self.state.zoom;
+        let count = format!("{0}/{0}", self.hits.len());
+        let mut run = w.text_style().to_run(count.len());
+        run.font.family = self.state.interface_font.family().into();
+        let counter = w
+            .text_system()
+            .shape_line(count.into(), zoom.px(12.), &[run], None)
+            .width
+            .ceil();
+        let controls = 4. * OPTION_SIZE + 2. * OPTION_GAP + 2. * (GAP + PANEL_PADDING);
+        // Each edge of the query has a one-point border and two points of padding.
+        let query = FIELD_WIDTH + 6. + 2. * (ARROW_SIZE + GAP);
+        zoom.px(controls + query) + counter.max(zoom.px(64.))
+    }
+
+    pub(super) fn floating_find(&self, w: &Window, cx: &Context<Self>) -> impl IntoElement {
         let p = self.colors;
         let value = self.ui.find.read(cx).value();
-        let options = row().gap(dp(2.)).children(
+        let options = row().flex_shrink_0().gap(dp(OPTION_GAP)).children(
             [
                 ("Match Case", "Aa", Flag::Case),
                 ("Whole Word", "ab", Flag::Word),
@@ -22,7 +44,7 @@ impl Viewer {
                 let selected = self.search_options.enabled(flag);
                 let inner = group_corner(14., self.choices.progress(title, selected));
                 control(title, selected, p)
-                    .size(dp(28.))
+                    .size(dp(OPTION_SIZE))
                     .rounded_l(if index == 0 { dp(14.) } else { inner })
                     .rounded_r(if index == 2 { dp(14.) } else { inner })
                     .bg(rgb(if selected { p.tint } else { p.panel }))
@@ -59,23 +81,30 @@ impl Viewer {
             ))
             .p(dp(2.))
             .child(
-                div().min_w_0().flex_1().child(
-                    input(&self.ui.find, p, w, cx)
-                        .rounded(dp(14.))
-                        .bg(transparent_black())
-                        .border_0()
-                        .px(dp(8.))
-                        .py(dp(2.))
-                        .min_h(dp(22.))
-                        .max_h(dp(58.)),
-                ),
+                div()
+                    .debug_selector(|| "Find text input".into())
+                    .min_w(dp(FIELD_WIDTH))
+                    .flex_1()
+                    .child(
+                        input(&self.ui.find, p, w, cx)
+                            .rounded(dp(14.))
+                            .bg(transparent_black())
+                            .border_0()
+                            .px(dp(FIELD_PADDING))
+                            .py(dp(2.))
+                            .min_h(dp(22.))
+                            .max_h(dp(58.)),
+                    ),
             )
             .when(!value.is_empty(), |s| {
                 s.child(
                     row()
-                        .gap(dp(4.))
+                        .min_w_0()
+                        .gap(dp(GAP))
                         .child(
                             label(format!("{count}/{}", self.hits.len()), p.dim)
+                                .min_w_0()
+                                .truncate()
                                 .debug_selector(|| "Find match count".into()),
                         )
                         .children(
@@ -93,13 +122,12 @@ impl Viewer {
                                     cx,
                                     move |v, _, cx| v.step(step, cx),
                                 )
-                                .size(dp(22.))
+                                .size(dp(ARROW_SIZE))
                                 .debug_selector(move || title.into())
                             }),
                         ),
                 )
             });
-        let mut options = Some(options);
         column()
             .id("find-box")
             .key_context("ChangeSearch")
@@ -107,11 +135,10 @@ impl Viewer {
             .w(dp(500.))
             .max_w_full()
             .min_w_0()
-            .p(dp(6.))
-            .gap(dp(4.))
+            .p(dp(PANEL_PADDING))
+            .gap(dp(GAP))
             .occlude()
             .rounded(dp(20.))
-            .when(compact || self.search_error.is_some(), |s| s.px(dp(16.)))
             .bg(rgb(p.layer))
             .shadow_md()
             .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
@@ -121,26 +148,21 @@ impl Viewer {
                 }
             }))
             .child(
-                row()
-                    .gap(dp(4.))
-                    .children(options.take_if(|_| !compact))
-                    .child(query)
-                    .child(
-                        icon_button(
-                            "dismiss-search",
-                            "Close search",
-                            Symbol::Close,
-                            false,
-                            p,
-                            cx,
-                            |v, w, cx| v.close_find(w, cx),
-                        )
-                        .size(dp(28.)),
-                    ),
+                row().gap(dp(GAP)).child(options).child(query).child(
+                    icon_button(
+                        "dismiss-search",
+                        "Close search",
+                        Symbol::Close,
+                        false,
+                        p,
+                        cx,
+                        |v, w, cx| v.close_find(w, cx),
+                    )
+                    .size(dp(OPTION_SIZE)),
+                ),
             )
-            .children(options)
             .when_some(self.search_error.clone(), |s, error| {
-                s.child(label(error, p.minus).px_2())
+                s.child(label(error, p.minus).px(dp(18.)))
             })
     }
 }

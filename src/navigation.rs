@@ -111,6 +111,7 @@ pub struct FileTree {
     contents: PreparedTree,
     toggled_folders: Arc<HashSet<PathBuf>>,
     initially_closed: bool,
+    pending_reveal: std::cell::Cell<Option<usize>>,
 }
 
 impl FileTree {
@@ -148,6 +149,7 @@ impl FileTree {
         self.flatten();
     }
     pub fn install(&mut self, contents: PreparedTree) {
+        self.pending_reveal.set(None);
         self.initially_closed = true;
         self.matching_count = contents.matches.len();
         self.contents = contents;
@@ -180,7 +182,16 @@ impl FileTree {
         self.contents.visible_files.get(&id).copied()
     }
 
+    // Resolve the row only once the tree is mounted. A later selection
+    // supersedes an earlier one, even when the sidebar was hidden.
+    pub fn take_reveal_row(&self) -> Option<usize> {
+        self.visible_row(self.pending_reveal.take()?)
+    }
+    pub fn follow(&self, file: Option<usize>) {
+        self.pending_reveal.set(file);
+    }
     pub fn reveal(&mut self, id: usize, path: &Path) -> Option<usize> {
+        self.follow(Some(id));
         if let Some(row) = self.visible_row(id) {
             return Some(row);
         }
@@ -320,7 +331,6 @@ pub struct CommitChoice<'a> {
 }
 
 pub struct FilePicker {
-    pub zoom: crate::zoom::Zoom,
     pub edge: crate::motion::ScrollEdge,
     pub kind: PickerKind,
     pub commits: Arc<[Commit]>,
@@ -333,14 +343,12 @@ pub struct FilePicker {
     pub results: Arc<[usize]>,
     pub selected: usize,
     pub return_focus: Option<FocusHandle>,
-    pub scroll: gpui_component::VirtualListScrollHandle,
-    pub row_sizes: std::rc::Rc<Vec<gpui::Size<gpui::Pixels>>>,
+    pub scroll: gpui::UniformListScrollHandle,
 }
 
 impl FilePicker {
     pub fn new(return_focus: Option<FocusHandle>) -> Self {
         Self {
-            zoom: Default::default(),
             kind: PickerKind::Files,
             commits: Default::default(),
             default_results: Default::default(),
@@ -353,8 +361,7 @@ impl FilePicker {
             selected: 0,
             edge: Default::default(),
             return_focus,
-            scroll: gpui_component::VirtualListScrollHandle::new(),
-            row_sizes: Default::default(),
+            scroll: gpui::UniformListScrollHandle::new(),
         }
     }
     pub fn search(&mut self, files: &[File], shown: &[usize], query: &str) {
@@ -457,41 +464,44 @@ impl FilePicker {
     fn reset_results(&mut self, results: Arc<[usize]>) {
         self.results = results;
         self.selected = 0;
-        self.measure();
-        self.scroll.set_offset(Default::default());
+        self.scroll_handle().set_offset(Default::default());
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
-    pub fn measure(&mut self) {
-        let length = self.results.len();
-        let height = self.zoom.px(self.kind.row_height());
-        if self.row_sizes.len() == length
-            && self.row_sizes.first().is_none_or(|s| {
-                s.height == height + self.zoom.px(if length == 1 { 16. } else { 8. })
-            })
-        {
-            return;
-        }
-        self.row_sizes = Self::sizes(self.kind, self.zoom, length).into();
+
+    pub fn scroll_handle(&self) -> gpui::ScrollHandle {
+        self.scroll.0.borrow().base_handle.clone()
     }
 
-    pub fn sizes(kind: PickerKind, zoom: crate::zoom::Zoom, length: usize) -> Vec<Size<Pixels>> {
-        let mut sizes = vec![gpui::size(px(0.), zoom.px(kind.row_height())); length];
-        if let Some(first) = sizes.first_mut() {
-            first.height += zoom.px(8.);
+    // Keep the same logical top row as the picker scales, including a
+    // previously pinned commit far down the list. New queries reset to zero.
+    pub fn scroll_for_height(&self, row_height: Pixels) -> gpui::UniformListScrollHandle {
+        let state = self.scroll.0.borrow();
+        let height = row_height * self.results.len();
+        if let Some(last) = state.last_item_size
+            && last.contents.height > px(0.)
+            && last.contents.height != height
+        {
+            let offset = state.base_handle.offset();
+            state.base_handle.set_offset(gpui::point(
+                offset.x,
+                offset.y * (height / last.contents.height),
+            ));
         }
-        if let Some(last) = sizes.last_mut() {
-            last.height += zoom.px(8.);
-        }
-        sizes
+        self.scroll.clone()
     }
+
     pub fn step(&mut self, delta: isize) {
         self.selected = self
             .selected
             .saturating_add_signed(delta)
             .min(self.results.len().saturating_sub(1));
         if !self.results.is_empty() {
-            self.scroll
-                .scroll_to_item(self.selected, ScrollStrategy::Top);
+            let edge = if delta < 0 {
+                ScrollStrategy::Top
+            } else {
+                ScrollStrategy::Bottom
+            };
+            self.scroll.scroll_to_item(self.selected, edge);
         }
     }
 }

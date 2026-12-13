@@ -110,6 +110,7 @@ impl Viewer {
         };
         let (file, first, last, side) = (hit.file, hit.first, hit.last, hit.side);
         if self.files.enabled {
+            self.files.reveal_active_file();
             self.set_file_svg_text(true, cx);
             self.measure_search_hit(first, last, keep_visible);
             cx.notify();
@@ -191,7 +192,8 @@ impl Viewer {
         self.diff_menu = None;
         self.cancel_definition();
         self.find_open = true;
-        self.find_slide.set(true);
+        self.find_slide
+            .set_animated(true, self.state.animations.floating);
         if let Some(text) = &seed {
             let query = if self.search_options.regex {
                 regex::escape(text)
@@ -237,7 +239,8 @@ impl Viewer {
             self.rebuild();
         }
 
-        self.find_slide.set(false);
+        self.find_slide
+            .set_animated(false, self.state.animations.floating);
         self.set_field(self.ui.find.clone(), "", w, cx);
         if self.return_focus.as_ref() == Some(&self.ui.find.read(cx).focus_handle(cx)) {
             self.return_focus = None;

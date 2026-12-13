@@ -63,6 +63,10 @@ impl Playback {
         self.wake = None;
     }
 
+    pub fn current_frame(&self, timeline: &Timeline) -> usize {
+        timeline.frame(self.elapsed).0
+    }
+
     pub fn frame(
         &mut self,
         timeline: &Timeline,

@@ -411,9 +411,12 @@ impl Workspace {
     fn active_entry_index(&self) -> Option<usize> {
         self.listing_data.by_path.get(&self.tab()?.path).copied()
     }
-    pub fn reveal_active_file(&mut self) -> Option<usize> {
-        let id = self.active_entry_index()?;
-        self.tree.reveal(id, &self.listing_data.entries[id].path)
+    pub fn reveal_active_file(&mut self) {
+        if let Some(id) = self.active_entry_index() {
+            self.tree.reveal(id, &self.listing_data.entries[id].path);
+        } else {
+            self.tree.follow(None);
+        }
     }
     pub fn tab_index(&self, id: TabId) -> Option<usize> {
         self.tab_indices.get(&id).copied()

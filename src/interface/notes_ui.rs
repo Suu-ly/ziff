@@ -91,7 +91,8 @@ impl Viewer {
     fn note_actions(&self, i: usize, section: Option<bool>, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.colors;
         let resolved = section.unwrap_or(self.state.notes[i].resolved);
-        let interactive = resolved == self.state.notes[i].resolved;
+        let interactive =
+            resolved == self.state.notes[i].resolved && (section.is_some() || !self.files.enabled);
         let inline = section.is_none();
         let copied = self.copied.contains_key(&Some(i));
         let actions = [

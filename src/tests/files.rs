@@ -42,6 +42,345 @@ fn sidebar_reveal_tracks_visible_rows_through_collapses() {
 }
 
 #[gpui::test]
+fn workspace_slide_keeps_the_divider_panels_and_viewports_independent(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{ScrollDelta, ScrollWheelEvent, point};
+    let repo = repository();
+    let root = repo.path();
+    fs::write(root.join("a.txt"), "old").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "feature"]);
+    fs::write(root.join("a.txt"), "updated line\n".repeat(400)).unwrap();
+    fs::write(root.join("b.txt"), "another file").unwrap();
+    commit(root, "changed text");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(1740.), px(860.)));
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.open_panel(Page::Settings, w, cx);
+            v.invoke_find(w, cx);
+        })
+    });
+    finish_transition(cx, crate::motion::PANEL_DURATION);
+    let fixed = [
+        "Workspace view switcher",
+        "Resize indicator",
+        "Docked panel",
+        "Find box",
+    ];
+    let chrome = fixed.map(|id| cx.debug_bounds(id).expect(id));
+    let diff = cx.debug_bounds("Diff pane").unwrap();
+    let row = cx.debug_bounds("sidebar-0").unwrap();
+    let saved = cx.update(|_, cx| view.read(cx).scroll.logical_scroll_top());
+
+    click(cx, "Diff view", false);
+    assert!(!cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
+    click(cx, "File view", false);
+    let entering = cx.debug_bounds("File pane").unwrap();
+    assert_eq!(entering.size, diff.size);
+    assert_eq!(entering.left(), diff.left() + px(32.));
+    advance_animation(cx, 25);
+    let left = cx.debug_bounds("Diff pane").unwrap().left();
+    let right = cx.debug_bounds("File pane").unwrap().left();
+    assert!((left - diff.left() + px(12.8)).abs() < px(0.51));
+    assert_eq!(right - left, px(32.));
+    assert_eq!(
+        cx.debug_bounds("sidebar-0").unwrap().left() - row.left(),
+        left - diff.left()
+    );
+    assert_eq!(
+        cx.debug_bounds("tracked-0").unwrap().left() - row.left(),
+        right - diff.left()
+    );
+    assert_eq!(fixed.map(|id| cx.debug_bounds(id).expect(id)), chrome);
+
+    // Clicking the sliver of the departing tree cannot navigate either mode.
+    let old_row = cx.debug_bounds("sidebar-1").unwrap();
+    cx.simulate_click(point(px(8.), old_row.center().y), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.files.enabled && v.files.tabs.is_empty());
+        assert_eq!(v.active_file, Some(0));
+    });
+
+    // The outgoing Diff is still visible here. Its list must ignore wheel events.
+    cx.simulate_event(ScrollWheelEvent {
+        position: point(diff.left() + px(3.), diff.center().y),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-160.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let offset = view.read(cx).scroll.logical_scroll_top();
+        assert_eq!(
+            (offset.item_ix, offset.offset_in_item),
+            (saved.item_ix, saved.offset_in_item)
+        );
+    });
+    cx.simulate_keystrokes("cmd-d");
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("Diff pane").unwrap().left(), left);
+    assert_eq!(cx.debug_bounds("File pane").unwrap().left(), right);
+    advance_animation(cx, 150);
+    assert_eq!(cx.debug_bounds("Diff pane").unwrap(), diff);
+    assert!(!cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
+
+    click(cx, "File view", false);
+    advance_animation(cx, 75);
+    click(cx, "tracked-0", false);
+    advance_animation(cx, 74);
+    assert!(cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
+    advance_animation(cx, 1);
+    assert!(!cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
+    assert_eq!(cx.debug_bounds("File pane").unwrap(), diff);
+    assert_eq!(fixed.map(|id| cx.debug_bounds(id).expect(id)), chrome);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files.tab().unwrap().path, Path::new("a.txt"));
+    });
+
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, 25);
+    assert!(cx.debug_bounds("File pane").unwrap().left() > diff.left());
+    assert!(cx.debug_bounds("Diff pane").unwrap().left() < diff.left());
+    advance_animation(cx, 125);
+    assert!(!cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
+    assert_eq!(cx.debug_bounds("Diff pane").unwrap(), diff);
+}
+
+#[gpui::test]
+fn workspace_slide_crosses_the_divider_without_moving_its_hit_target(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{MouseButton, point};
+    let repo = repository();
+    let root = repo.path();
+    fs::write(root.join("a.txt"), "before").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "feature"]);
+    fs::write(root.join("a.txt"), "after").unwrap();
+    commit(root, "changed");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let divider = cx.debug_bounds("Resize sidebar").unwrap();
+    click(cx, "File view", false);
+    advance_animation(cx, 12);
+    let row = cx.debug_bounds("tracked-0").unwrap();
+    let grip = point(divider.center().x, row.center().y);
+    assert!(row.contains(&grip));
+    let end = point(grip.x + px(20.), grip.y);
+    cx.simulate_mouse_move(grip, None, Default::default());
+    cx.simulate_mouse_down(grip, MouseButton::Left, Default::default());
+    assert!(cx.update(|_, cx| view.read(cx).resize_start.is_some()));
+    cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+    assert_eq!(
+        cx.update(|_, cx| px(view.read(cx).state.sidebar_width)),
+        divider.left() + px(20.)
+    );
+    cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).resize_start.is_none()));
+    let moved = cx.debug_bounds("Resize sidebar").unwrap();
+    assert_eq!(moved.left(), divider.left() + px(20.));
+    assert!(cx.update(|_, cx| view.read(cx).files.tabs.is_empty()));
+
+    // A translated element can have the right bounds but still be clipped.
+    // Hit-test the portion of the incoming tree over the document.
+    let row = cx.debug_bounds("tracked-0").unwrap();
+    let over_document = point(row.right() - px(4.), row.center().y);
+    assert!(over_document.x > moved.right());
+    cx.simulate_click(over_document, Default::default());
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).files.tabs.len()), 1);
+    advance_animation(cx, 150);
+
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, 12);
+    let title = cx.debug_bounds("card-title-0").unwrap();
+    let over_tree = point(title.left() + px(15.), title.center().y);
+    assert!(over_tree.x < moved.left());
+    cx.simulate_click(over_tree, Default::default());
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).collapsed.contains(&0)));
+    assert_eq!(cx.debug_bounds("Resize sidebar").unwrap(), moved);
+    advance_animation(cx, 150);
+
+    cx.simulate_resize(size(px(620.), px(700.)));
+    cx.run_until_parked();
+    let overlay_divider = cx.debug_bounds("Resize sidebar").unwrap();
+    let diff = cx.debug_bounds("Diff pane").unwrap();
+    assert!(diff.left() < overlay_divider.left());
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, 25);
+    assert_eq!(cx.debug_bounds("Resize sidebar").unwrap(), overlay_divider);
+    assert_eq!(cx.debug_bounds("File pane").unwrap().size, diff.size);
+    advance_animation(cx, 125);
+    assert_eq!(cx.debug_bounds("File pane").unwrap(), diff);
+}
+
+#[gpui::test]
+fn workspace_slide_preserves_note_layout_and_draft(cx: &mut gpui::TestAppContext) {
+    use gpui::{Bounds, EntityInputHandler, Pixels, ScrollDelta, ScrollWheelEvent, Size, point};
+    #[derive(Debug, PartialEq)]
+    struct DraftLayout {
+        field_size: Size<Pixels>,
+        top: Pixels,
+        actions_top: Pixels,
+        visible_top: Pixels,
+        text_range: Bounds<Pixels>,
+    }
+
+    let repo = repository();
+    let root = repo.path();
+    fs::write(root.join("base.txt"), "before").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "feature"]);
+    fs::write(root.join("note.txt"), "after").unwrap();
+    commit(root, "changed");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let start = Pos {
+        file: 0,
+        side: Side::Source,
+        line: 0,
+        byte: 0,
+    };
+    let note = cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.begin_range_note((start, Pos { byte: 3, ..start }), w, cx);
+            v.ui.note.clone()
+        })
+    });
+    let measure = |cx: &mut VisualTestContext| {
+        let fields = cx.debug_bounds("Note editor fields").unwrap();
+        let actions = cx.debug_bounds("Note editor actions").unwrap();
+        let pane = cx.debug_bounds("Diff pane").unwrap();
+        // Query the editor's actual shaped text and its visible range, in
+        // local coordinates so that the horizontal slide cancels out.
+        let (visible_top, text_range) = cx.update(|w, cx| {
+            note.update(cx, |input, cx| {
+                let end = input.value().encode_utf16().count();
+                let mut bounds = |range| {
+                    input
+                        .bounds_for_range(range, Default::default(), w, cx)
+                        .unwrap()
+                };
+                (bounds(0..0).top(), bounds(end.saturating_sub(3)..end))
+            })
+        });
+        DraftLayout {
+            field_size: fields.size,
+            top: fields.top() - pane.top(),
+            actions_top: actions.top() - fields.top(),
+            visible_top,
+            text_range,
+        }
+    };
+    for (zoom_step, text) in [
+        (0, String::new()),
+        (
+            1,
+            format!("{}\nsecond line", "wrap this comment ".repeat(5)),
+        ),
+        (1, "scroll this draft\n".repeat(12) + "end"),
+    ] {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| v.change_zoom(zoom_step, w, cx));
+            note.update(cx, |input, cx| {
+                input.set_value(text.clone(), w, cx);
+                input.focus(w, cx);
+            });
+        });
+        cx.run_until_parked();
+        if text.lines().count() > 6 {
+            let fields = cx.debug_bounds("Note editor fields").unwrap();
+            cx.simulate_event(ScrollWheelEvent {
+                position: fields.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        }
+        let before = measure(cx);
+        let line_height = cx.update(|_, cx| view.read(cx).state.zoom.px(20.));
+        assert_eq!(before.text_range.size.height, line_height);
+        if text.lines().count() > 6 {
+            assert!(before.visible_top > px(0.), "the draft should be scrolled");
+        } else if !text.is_empty() {
+            assert!(
+                before.text_range.top() >= line_height * 2.,
+                "the draft should wrap"
+            );
+        }
+        click(cx, "File view", false);
+        advance_animation(cx, 25);
+        assert_eq!(measure(cx), before);
+        click(cx, "Note editor fields", false);
+        assert!(!cx.update(|w, cx| note.read(cx).focus_handle(cx).is_focused(w)));
+        cx.simulate_keystrokes("tab");
+        assert!(!cx.update(|w, cx| note.read(cx).focus_handle(cx).is_focused(w)));
+        if !text.is_empty() {
+            advance_animation(cx, 125);
+        }
+        cx.simulate_keystrokes("cmd-d");
+        advance_animation(cx, 20);
+        assert!(!cx.update(|_, cx| view.read(cx).files.enabled));
+        assert_eq!(measure(cx), before);
+        advance_animation(cx, 150);
+        assert_eq!(measure(cx), before);
+        cx.update(|_, cx| {
+            assert!(view.read(cx).inline_draft.is_some());
+            assert_eq!(note.read(cx).value().as_str(), text);
+        });
+    }
+}
+
+#[gpui::test]
+fn workspace_slide_survives_resize_and_ends_on_comparison_replacement(
+    cx: &mut gpui::TestAppContext,
+) {
+    let repo = repository();
+    let root = repo.path();
+    fs::write(root.join("a.txt"), "one").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "feature"]);
+    fs::write(root.join("a.txt"), "two").unwrap();
+    commit(root, "changed");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.toggle_sidebar(w, cx);
+            v.change_zoom(1, w, cx);
+            v.change_zoom(1, w, cx);
+        })
+    });
+    finish_transition(cx, crate::motion::PANEL_DURATION);
+    let original = cx.debug_bounds("Diff pane").unwrap();
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, 25);
+    let diff = cx.debug_bounds("Diff pane").unwrap();
+    let file = cx.debug_bounds("File pane").unwrap();
+    assert_eq!(diff.left(), original.left() - px(16.));
+    assert_eq!(file.left() - diff.left(), px(40.));
+    cx.simulate_resize(size(px(760.), px(560.)));
+    cx.run_until_parked();
+    let resized = cx.debug_bounds("File pane").unwrap();
+    assert_eq!(cx.debug_bounds("Diff pane").unwrap().size, resized.size);
+    assert!(resized.size.width < original.size.width);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.files.enabled && v.pending.is_none() && v.error.is_empty());
+        assert!(!v.workspace.has_outgoing());
+    });
+    assert_eq!(
+        cx.debug_bounds("File pane").unwrap().left(),
+        original.left()
+    );
+}
+
+#[gpui::test]
 fn diff_guides_skip_the_selected_and_hovered_files(cx: &mut gpui::TestAppContext) {
     check_indent_guides(cx, false);
 }
@@ -1148,6 +1487,10 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
     });
     cx.simulate_click(source, command);
     cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
+    assert!(cx.debug_bounds("File pane").is_some());
+    advance_animation(cx, 150);
+    assert!(!cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
     cx.update(|_, cx| {
         let v = view.read(cx);
         assert!(v.files.enabled);
@@ -1193,6 +1536,7 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
         assert_eq!(choices[0].path, Path::new("target.ts"));
         assert_eq!(choices[1].path, Path::new("other.ts"));
     });
+    advance_animation(cx, 150);
     let picker = cx.debug_bounds("Definition choices").unwrap();
     let choice = cx.debug_bounds("definition-choice-0").unwrap();
     assert_eq!(picker.right() - choice.right(), px(8.));
@@ -1279,6 +1623,7 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
         });
         cx.run_until_parked();
         cx.update(|w, cx| w.draw(cx).clear());
+        advance_animation(cx, 150);
         cx.update(|w, cx| {
             view.update(cx, |v, cx| {
                 assert!(v.files.enabled);

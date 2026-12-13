@@ -444,6 +444,27 @@ impl Previews {
         );
     }
 
+    // The outgoing pane can paint cached pixels without touching LRU order,
+    // starting a decode or resuming its animation clock.
+    pub fn still_frame(&self, location: Location, blob: Blob) -> Option<DisplayFrame> {
+        let cached = self
+            .images
+            .items
+            .iter()
+            .rev()
+            .find(|item| item.key.blob == blob)?;
+        let index = self
+            .players
+            .get(&location)
+            .filter(|_| cached.timeline.animated())
+            .map_or(0, |clock| clock.current_frame(&cached.timeline));
+        Some(DisplayFrame {
+            image: cached.image.clone(),
+            preferred: cached.natural.preferred(blob),
+            index,
+        })
+    }
+
     pub fn frame(
         &mut self,
         root: &Path,

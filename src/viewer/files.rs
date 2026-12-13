@@ -6,15 +6,18 @@ use crate::snapshot::{Document, Selection};
 use std::path::Path;
 
 impl Viewer {
-    pub fn displayed_tree(&self) -> &FileTree {
-        if self.files.enabled {
+    pub(crate) fn tree_for(&self, mode: WorkspaceMode) -> &FileTree {
+        if mode == WorkspaceMode::File {
             &self.files.tree
         } else {
             &self.tree
         }
     }
     pub fn tree_scroll(&self) -> &VirtualListScrollHandle {
-        if self.files.enabled {
+        self.tree_scroll_for(self.mode())
+    }
+    pub(crate) fn tree_scroll_for(&self, mode: WorkspaceMode) -> &VirtualListScrollHandle {
+        if mode == WorkspaceMode::File {
             &self.files.sidebar
         } else {
             &self.sidebar_scroll
@@ -127,6 +130,7 @@ impl Viewer {
         }
         self.dismiss_diff_menu(w, cx);
         self.dismiss_picker(w, cx);
+        self.begin_view_transition(files, cx.background_executor().now());
         self.stash_selection();
         if files && self.page == Page::Notes {
             self.close_panel(w, cx);
@@ -136,7 +140,6 @@ impl Viewer {
         self.files.enabled = files;
         self.tree_layout += 1;
         self.restore_selection();
-        self.blame = None;
         self.blame_cache.reset_view();
         if files {
             self.sync_snapshot(cx);
@@ -189,7 +192,7 @@ impl Viewer {
                             v.sync_tab_headers(cx);
                         }
                         if v.files.enabled {
-                            v.reveal_sidebar_file();
+                            v.files.reveal_active_file();
                         }
                     }
                     Err(err) => {
@@ -246,11 +249,11 @@ impl Viewer {
             tab.show_text = true;
         }
         if self.files.enabled {
-            self.active_tab_changed(cx);
+            self.active_tab_changed(SelectionOrigin::Navigation, cx);
             self.reveal_active_tab(cx);
         } else {
             self.switch_view(true, w, cx);
-            self.reveal_sidebar_file();
+            self.files.reveal_active_file();
         }
     }
 
@@ -274,7 +277,7 @@ impl Viewer {
         match *event {
             TabEvent::Activate(id) => {
                 if let Some(index) = self.files.tab_index(id) {
-                    self.activate_tab(index, cx);
+                    self.activate_tab(index, SelectionOrigin::Navigation, cx);
                     w.focus(&self.files.tabs[index].focus);
                 }
             }
@@ -287,8 +290,17 @@ impl Viewer {
     }
 
     pub fn open_snapshot_file(&mut self, path: &Path, append: bool, cx: &mut Context<Self>) {
+        self.open_snapshot_from(path, append, SelectionOrigin::Navigation, cx);
+    }
+    pub(crate) fn open_snapshot_from(
+        &mut self,
+        path: &Path,
+        append: bool,
+        origin: SelectionOrigin,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(index) = self.files.tab_for_path(path) {
-            self.activate_tab(index, cx);
+            self.activate_tab(index, origin, cx);
             return;
         }
         self.stash_selection();
@@ -298,15 +310,18 @@ impl Viewer {
         self.files
             .open_new(path, append, cx.focus_handle().tab_stop(true));
         self.sync_tab_headers(cx);
-        self.active_tab_changed(cx);
+        self.active_tab_changed(origin, cx);
     }
 
-    fn activate_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn activate_tab(&mut self, index: usize, origin: SelectionOrigin, cx: &mut Context<Self>) {
         self.cancel_definition();
         if self.files.active != Some(index) {
             self.stash_selection();
             self.files.activate(index);
-            self.active_tab_changed(cx);
+            self.active_tab_changed(origin, cx);
+        } else {
+            self.update_tab_selection(origin);
+            cx.notify();
         }
         self.reveal_active_tab(cx);
     }
@@ -317,6 +332,9 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let Some(active) = self.files.active else {
+            if *command == FileTabCommand::Close && self.files.tabs.is_empty() {
+                self.switch_view(false, w, cx);
+            }
             return;
         };
         let count = self.files.tabs.len();
@@ -329,7 +347,7 @@ impl Viewer {
             FileTabCommand::Position(_) => return,
         };
         let focus_tab = self.file_tabs.read(cx).focus.contains_focused(w, cx);
-        self.activate_tab(next, cx);
+        self.activate_tab(next, SelectionOrigin::Navigation, cx);
         if focus_tab {
             w.focus(&self.files.tabs[next].focus);
         }
@@ -349,25 +367,26 @@ impl Viewer {
             w.focus(self.files.tab().map_or(&self.focus, |t| &t.focus));
         }
         if active {
-            self.active_tab_changed(cx);
+            self.active_tab_changed(SelectionOrigin::Navigation, cx);
         }
         cx.notify();
     }
-    fn active_tab_changed(&mut self, cx: &mut Context<Self>) {
+    fn active_tab_changed(&mut self, origin: SelectionOrigin, cx: &mut Context<Self>) {
         self.diff_menu = None;
         self.cancel_definition();
         self.hover.reset();
         self.restore_selection();
         self.blame_cache.reset_view();
         self.blame = None;
-        self.reveal_sidebar_file();
+        self.update_tab_selection(origin);
         self.load_active_tab(cx);
         self.search(&self.ui.find.read(cx).value(), false, cx);
         cx.notify();
     }
-    fn reveal_sidebar_file(&mut self) {
-        if let Some(ix) = self.files.reveal_active_file() {
-            self.files.sidebar.scroll_to_item(ix, ScrollStrategy::Top);
+    fn update_tab_selection(&mut self, origin: SelectionOrigin) {
+        match origin {
+            SelectionOrigin::Navigation => self.files.reveal_active_file(),
+            SelectionOrigin::TreeClick => self.files.tree.follow(None),
         }
     }
     fn load_active_tab(&mut self, cx: &mut Context<Self>) {

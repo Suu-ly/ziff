@@ -3,6 +3,7 @@ use super::*;
 impl Viewer {
     pub(super) fn hover_card(&self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.colors;
+        let entrance = self.entrance(("hover-entry", self.hover.generation as usize), w, cx);
         let (natural_width, body) = self.hover_body(w, cx);
         // Two 0.75-rem padding edges and two one-pixel borders.
         let inset = w.rem_size() * 1.5 + px(2.);
@@ -26,8 +27,8 @@ impl Viewer {
                 .relative()
                 .id("semantic-hover")
                 .debug_selector(|| "Symbol information".into())
-                .w(width)
-                .max_h(w.viewport_size().height * 0.45)
+                .w(width * entrance.scale)
+                .max_h(w.viewport_size().height * 0.45 * entrance.scale)
                 .overflow_hidden()
                 .rounded(dp(12.))
                 .bg(rgb(p.bg))
@@ -46,13 +47,16 @@ impl Viewer {
                         .overflow_y_scroll()
                         .track_scroll(&scroll)
                         .p_3()
-                        .child(body.w((width - inset).max(px(1.)))),
+                        .child(body.w(((width - inset) * entrance.scale).ceil().max(px(1.)))),
                 )
                 .child(scrollbar::area("hover-bar", &scroll, p));
-        anchored()
-            .position(self.hover.anchor)
-            .snap_to_window_with_margin(self.state.zoom.px(4.))
-            .child(card)
+        entrance.panel(
+            card,
+            Placement::Pointer {
+                at: self.hover.anchor,
+                margin: self.state.zoom.px(4.),
+            },
+        )
     }
 
     pub(super) fn hover_code_block(&self, lines: &[crate::git::Line]) -> Div {
@@ -94,6 +98,7 @@ impl Viewer {
             )
             .read(cx)
             .clone();
+        let entrance = self.entrance(("definitions-entry", self.hover.generation as usize), w, cx);
         let list = popup_surface("definition-picker", p)
             .debug_selector(|| "Definition choices".into())
             .relative()
@@ -115,7 +120,7 @@ impl Viewer {
                             .w_full()
                             .px_2()
                             .py_1()
-                            .child(self.definition_label(&title, w))
+                            .child(self.definition_label(&title, entrance.scale, w))
                             .tooltip(move |w, cx| {
                                 gpui_component::tooltip::Tooltip::new(title.clone()).build(w, cx)
                             })
@@ -136,12 +141,13 @@ impl Viewer {
                     cx.stop_propagation();
                 }),
             )
-            .child(
-                anchored()
-                    .position(self.hover.anchor)
-                    .snap_to_window_with_margin(self.state.zoom.px(8.))
-                    .child(list),
-            )
+            .child(entrance.panel(
+                list,
+                Placement::Pointer {
+                    at: self.hover.anchor,
+                    margin: self.state.zoom.px(8.),
+                },
+            ))
     }
 
     pub(super) fn language_server_settings(&self, cx: &Context<Self>) -> Div {

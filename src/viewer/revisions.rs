@@ -47,7 +47,6 @@ struct PreparedHistory {
 
 struct CachedHistory {
     history: PreparedHistory,
-    sizes: Rc<Vec<Size<Pixels>>>,
     counts: Rc<HashMap<usize, Option<(usize, usize)>>>,
     loading_counts: bool,
 }
@@ -59,7 +58,6 @@ impl CachedHistory {
         picker.branch_tip = Some(self.history.tip.clone());
         picker.default_results = self.history.order.clone();
         picker.history_message = self.history.notice.clone();
-        picker.row_sizes = self.sizes.clone();
         picker.counts.clone_from(&self.counts);
         picker.loading_counts = self.loading_counts;
         picker.search_commits(query);
@@ -110,7 +108,6 @@ impl Viewer {
         }
         self.open_swatches = None;
         let mut picker = FilePicker::new(Some(self.segment_focus[segment].clone()));
-        picker.zoom = self.state.zoom;
         picker.kind = kind;
         let field = match kind {
             PickerKind::Branch(_) => {
@@ -184,17 +181,9 @@ impl Viewer {
             return;
         }
         let request = key.clone();
-        let zoom = self.state.zoom;
-        let work = cx.background_executor().spawn(async move {
-            request.prepare().map(|history| {
-                let sizes = FilePicker::sizes(
-                    PickerKind::Commit(RefSide::Source),
-                    zoom,
-                    history.order.len(),
-                );
-                (history, sizes)
-            })
-        });
+        let work = cx
+            .background_executor()
+            .spawn(async move { request.prepare() });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |v, cx| {
@@ -207,10 +196,9 @@ impl Viewer {
                 }
                 let side = v.active_history(&key);
                 match result {
-                    Ok((history, sizes)) => {
+                    Ok(history) => {
                         let cached = CachedHistory {
                             history,
-                            sizes: sizes.into(),
                             counts: Default::default(),
                             loading_counts: false,
                         };

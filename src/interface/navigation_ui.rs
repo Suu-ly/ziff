@@ -30,18 +30,44 @@ fn indent_guides(ix: usize, depth: usize, color: u32) -> Div {
 }
 
 impl Viewer {
-    pub(super) fn file_tree(&self, cx: &Context<Self>) -> impl IntoElement {
+    // Run before the virtual list consumes its pending scroll request. Use
+    // this frame's viewport (including Filters), excluding the final row gap.
+    pub(super) fn tree_reveal(&self, row: usize) -> impl IntoElement {
+        let scroll = self.tree_scroll().clone();
+        let height = self.state.zoom.px(TREE_ROW_HEIGHT);
+        canvas(
+            move |viewport, _, _| {
+                let top = height * row + scroll.offset().y;
+                if top < px(0.) || top + height > viewport.size.height {
+                    scroll.scroll_to_item(row, ScrollStrategy::Center);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    pub(super) fn file_tree(
+        &self,
+        mode: WorkspaceMode,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if mode != self.mode() {
+            return self.outgoing_tree(mode, w, cx).into_any_element();
+        }
         let mut list = gpui_component::v_virtual_list(
             cx.entity(),
-            if self.files.enabled {
+            if mode == WorkspaceMode::File {
                 "snapshot-tree"
             } else {
                 "changed-file-tree"
             },
-            self.displayed_tree().row_sizes.clone(),
-            |v, range, w, cx| range.map(|ix| v.tree_item(ix, w, cx)).collect(),
+            self.tree_for(mode).row_sizes.clone(),
+            move |v, range, w, cx| range.map(|ix| v.tree_item(mode, ix, w, cx)).collect(),
         )
-        .track_scroll(self.tree_scroll())
+        .track_scroll(self.tree_scroll_for(mode))
         .w_full()
         .min_w_0()
         .overflow_x_hidden()
@@ -49,7 +75,31 @@ impl Viewer {
         .min_h_0();
         // GPUI otherwise translates a purely horizontal wheel event into vertical movement.
         list.style().restrict_scroll_to_axis = Some(true);
-        list
+        list.into_any_element()
+    }
+
+    // Don't attach a second virtual list to the departing tree's scroll handle.
+    // Its fixed-height rows can be positioned directly from the previous viewport.
+    fn outgoing_tree(&self, mode: WorkspaceMode, w: &Window, cx: &Context<Self>) -> Div {
+        let scroll = self.tree_scroll_for(mode);
+        let height = self.state.zoom.px(TREE_ROW_HEIGHT);
+        let offset = -scroll.offset().y;
+        let start = (offset / height).floor() as usize;
+        let end = ((offset + scroll.bounds().size.height) / height).ceil() as usize;
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .children(
+                (start..end.min(self.tree_for(mode).rows().len())).map(|ix| {
+                    div()
+                        .absolute()
+                        .w_full()
+                        .top(height * ix as f32 - offset)
+                        .child(self.tree_item(mode, ix, w, cx))
+                }),
+            )
     }
 
     // Shape the label at its final flex width. GPUI 0.2 caches a no-wrap
@@ -117,12 +167,12 @@ impl Viewer {
         ellipsis
     }
 
-    pub(super) fn definition_label(&self, title: &str, w: &Window) -> Div {
+    pub(super) fn definition_label(&self, title: &str, scale: f32, w: &Window) -> Div {
         let style = TextStyle {
             color: rgb(self.colors.text).into(),
             ..w.text_style()
         };
-        self.measured_label(title, px(12.), style, Self::fit_definition, w)
+        self.measured_label(title, px(12.) * scale, style, Self::fit_definition, w)
     }
 
     pub(super) fn fitted_label(&self, name: &str, size: Pixels, w: &Window) -> Div {
@@ -151,7 +201,7 @@ impl Viewer {
         fit: fn(&ShapedLine, TextRun, Pixels, &Window) -> ShapedLine,
         w: &Window,
     ) -> Div {
-        let size = size * self.state.zoom.factor();
+        let size = size * (w.rem_size() / px(16.));
         let name = SharedString::from(name.to_owned());
         let mut run = style.to_run(name.len());
         run.font.family = self.state.interface_font.family().into();
@@ -176,12 +226,18 @@ impl Viewer {
                 .min_w_0(),
             )
     }
-    fn tree_item(&self, ix: usize, w: &Window, cx: &Context<Self>) -> AnyElement {
-        let tree_row = &self.displayed_tree().rows()[ix];
+    fn tree_item(
+        &self,
+        mode: WorkspaceMode,
+        ix: usize,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let tree_row = &self.tree_for(mode).rows()[ix];
         let p = self.colors;
         let active = match &tree_row.entry {
             Entry::Directory { .. } => false,
-            Entry::File(i) if self.files.enabled => self
+            Entry::File(i) if mode == WorkspaceMode::File => self
                 .files
                 .tab()
                 .is_some_and(|t| t.path == self.files.entries()[*i].path),
@@ -245,7 +301,7 @@ impl Viewer {
                         ),
                     )
                     .when(
-                        !self.files.enabled && self.state.show_folder_line_counts,
+                        mode == WorkspaceMode::Diff && self.state.show_folder_line_counts,
                         |r| {
                             r.child(
                                 label(format!("+{}  −{}", counts.added, counts.removed), p.dim)
@@ -270,7 +326,7 @@ impl Viewer {
             }
             Entry::File(fi) => {
                 let fi = *fi;
-                if self.files.enabled {
+                if mode == WorkspaceMode::File {
                     let entry = &self.files.entries()[fi];
                     let path = entry.path.clone();
                     let hint = path.display().to_string();
@@ -294,7 +350,12 @@ impl Viewer {
                             gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
                         })
                         .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
-                            v.open_snapshot_file(&path, e.modifiers().shift, cx);
+                            v.open_snapshot_from(
+                                &path,
+                                e.modifiers().shift,
+                                SelectionOrigin::TreeClick,
+                                cx,
+                            );
                             w.focus(&v.focus);
                         }))
                         .into_any_element();
@@ -340,14 +401,15 @@ impl Viewer {
                     .tooltip(move |w, cx| {
                         gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
                     })
-                    .on_click(cx.listener(move |v, _, _, cx| v.jump(fi, None, cx)))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.jump_from(fi, None, SelectionOrigin::TreeClick, cx)
+                    }))
                     .into_any_element()
             }
         }
     }
-    fn picker_row(&self, ix: usize, w: &Window, cx: &Context<Self>) -> AnyElement {
+    fn picker_row(&self, ix: usize, w: &Window, cx: &Context<Self>) -> Div {
         let picker = self.picker.as_ref().unwrap();
-        let length = picker.results.len();
         let id = picker.results[ix];
         let p = self.colors;
         let (prefix, contents) = match picker.kind {
@@ -468,46 +530,41 @@ impl Viewer {
                 )
             }
         };
-        div()
-            .w_full()
-            .px(dp(8.))
-            .when(ix == 0, |s| s.pt(dp(8.)))
-            .when(ix + 1 == length, |s| s.pb(dp(8.)))
-            .child(
-                column()
-                    .id((prefix, id))
-                    .debug_selector(move || format!("{prefix}-{id}"))
-                    .w_full()
-                    .min_w_0()
-                    .px_3()
-                    .h(dp(picker.kind.row_height()))
-                    .justify_center()
-                    .rounded(dp(10.))
-                    .cursor_pointer()
-                    .when(ix == picker.selected, |s| s.bg(rgb(p.tint)))
-                    .hover(move |s| s.bg(rgb(p.layer)))
-                    .child(contents)
-                    .when(matches!(picker.kind, PickerKind::Branch(_)), |row| {
-                        let name = self.review.refs[id].name.clone();
-                        row.tooltip(move |w, cx| {
-                            let name = name.clone();
-                            gpui_component::tooltip::Tooltip::element(move |w, _| {
-                                div()
-                                    .max_w(w.viewport_size().width - w.rem_size() * 3.)
-                                    .debug_selector(|| format!("Full branch name {name}"))
-                                    .child(name.clone())
-                            })
-                            .build(w, cx)
+        div().w_full().px(dp(8.)).child(
+            column()
+                .id((prefix, id))
+                .debug_selector(move || format!("{prefix}-{id}"))
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .h(dp(picker.kind.row_height()))
+                .justify_center()
+                .rounded(dp(10.))
+                .cursor_pointer()
+                .when(ix == picker.selected, |s| s.bg(rgb(p.tint)))
+                .hover(move |s| s.bg(rgb(p.layer)))
+                .child(contents)
+                .when(matches!(picker.kind, PickerKind::Branch(_)), |row| {
+                    let name = self.review.refs[id].name.clone();
+                    row.tooltip(move |w, cx| {
+                        let name = name.clone();
+                        gpui_component::tooltip::Tooltip::element(move |w, _| {
+                            div()
+                                .max_w(w.viewport_size().width - w.rem_size() * 3.)
+                                .debug_selector(|| format!("Full branch name {name}"))
+                                .child(name.clone())
                         })
+                        .build(w, cx)
                     })
-                    .on_click(cx.listener(move |v, _, w, cx| v.choose_result(id, w, cx))),
-            )
-            .into_any_element()
+                })
+                .on_click(cx.listener(move |v, _, w, cx| v.choose_result(id, w, cx))),
+        )
     }
-    pub(super) fn quick_picker(&self, w: &Window, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn quick_picker(&self, w: &mut Window, cx: &Context<Self>) -> impl IntoElement {
         let picker = self.picker.as_ref().expect("open picker");
         let p = self.colors;
         let kind = picker.kind;
+        let entrance = self.entrance(("picker-entry", kind.segment().unwrap_or(4)), w, cx);
         let width = self
             .state
             .zoom
@@ -523,22 +580,40 @@ impl Viewer {
         });
         let available = (w.viewport_size().height - popup_top - self.state.zoom.px(36. + 12.))
             .max(self.state.zoom.px(0.));
-        let list_height = (self.state.zoom.px(kind.row_height()) * picker.results.len().min(8)
-            + self.state.zoom.px(16.))
-        .min(available);
-        let results = gpui_component::v_virtual_list(
-            cx.entity(),
+        let pixel_ratio = w.scale_factor();
+        let row_height = (self.state.zoom.px(kind.row_height()) * entrance.scale * pixel_ratio)
+            .round()
+            / pixel_ratio;
+        let list_height = (row_height * picker.results.len().min(8)
+            + self.state.zoom.px(16.) * entrance.scale)
+            .min(available * entrance.scale);
+        // Only one representative row needs measuring at each scale.
+        let results = uniform_list(
             "picker-results",
-            picker.row_sizes.clone(),
-            |v, range, w, cx| {
-                v.load_visible_counts(range.clone(), cx);
-                range.map(|ix| v.picker_row(ix, w, cx)).collect()
-            },
+            picker.results.len(),
+            cx.processor(move |v, range: Range<usize>, w, cx| {
+                // GPUI also asks for a sample row during measurement. Start
+                // one batch only when the visible rows actually prepaint.
+                let commits = matches!(kind, PickerKind::Commit(_));
+                range
+                    .clone()
+                    .map(|ix| {
+                        v.picker_row(ix, w, cx)
+                            .when(commits && ix == range.start, |row| {
+                                let visible = range.clone();
+                                row.on_children_prepainted(cx.processor(move |v, _, _, cx| {
+                                    v.load_visible_counts(visible.clone(), cx);
+                                }))
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            }),
         )
-        .track_scroll(&picker.scroll)
+        .with_width_from_item(Some(picker.selected))
+        .track_scroll(picker.scroll_for_height(row_height))
         .w_full()
-        .h(list_height)
-        .flex_shrink_0();
+        .min_h_0()
+        .flex_1();
         let popup = popup_surface("quick-picker", p)
             .debug_selector(move || {
                 match kind {
@@ -549,7 +624,7 @@ impl Viewer {
                 .into()
             })
             .key_context("FilePicker")
-            .w(width)
+            .w(width * entrance.scale)
             .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
                 let Some(picker) = v.picker.as_mut() else {
                     return;
@@ -594,10 +669,7 @@ impl Viewer {
                         .rounded_t(dp(20.))
                         .rounded_b(dp(0.)),
                     )
-                    .child(
-                        scroll_separator(&picker.edge, picker.scroll.base_handle().clone(), p)
-                            .bottom_0(),
-                    ),
+                    .child(scroll_separator(&picker.edge, picker.scroll_handle(), p).bottom_0()),
             )
             .when(picker.loading_history, |s| {
                 let height = self
@@ -605,7 +677,7 @@ impl Viewer {
                     .zoom
                     .px(360.)
                     .min(available + self.state.zoom.px(36.));
-                s.h(height).child(
+                s.h(height * entrance.scale).child(
                     row().flex_1().w_full().justify_center().child(
                         div()
                             .debug_selector(|| "Commit history spinner".into())
@@ -643,32 +715,22 @@ impl Viewer {
                 s.child(
                     column()
                         .relative()
+                        .debug_selector(|| "Picker viewport".into())
+                        .py(dp(8.))
                         .h(list_height)
                         .flex_shrink_0()
                         .child(results)
-                        .child(scrollbar::area(
-                            "picker-bar",
-                            picker.scroll.base_handle(),
-                            p,
-                        )),
+                        .child(scrollbar::area("picker-bar", &picker.scroll_handle(), p)),
                 )
             });
-        let popup = if let Some(trigger) = trigger {
-            let left = trigger
-                .left()
-                .min(w.viewport_size().width - width - self.state.zoom.px(8.))
-                .max(self.state.zoom.px(8.));
-            popup.absolute().left(left).top(popup_top)
-        } else {
-            popup
+        let placement = trigger.map_or(Placement::TopCenter, Placement::Control);
+        let dim = match trigger {
+            None => 0.24,
+            Some(_) if p.dark => 0.25,
+            Some(_) => 0.12,
         };
         popup_backdrop("quick-backdrop")
-            .when(trigger.is_some(), |s| {
-                s.bg(black().opacity(if p.dark { 0.25 } else { 0.12 }))
-            })
-            .when(trigger.is_none(), |s| {
-                s.pt(dp(64.)).bg(black().opacity(0.24))
-            })
+            .bg(black().opacity(dim * entrance.opacity))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, event: &MouseDownEvent, w, cx| {
@@ -693,6 +755,6 @@ impl Viewer {
                     cx.stop_propagation()
                 }),
             )
-            .child(popup)
+            .child(entrance.panel(popup, placement))
     }
 }

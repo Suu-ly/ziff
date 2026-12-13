@@ -5,9 +5,10 @@ impl Viewer {
     pub(super) fn shortcut_overlay(
         &self,
         panel: &ShortcutPanel,
-        w: &Window,
+        w: &mut Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let entrance = self.entrance("shortcut-entry", w, cx);
         let p = self.colors;
         let zoom = self.state.zoom;
         let viewport = w.viewport_size();
@@ -52,8 +53,8 @@ impl Viewer {
             .font_family(self.state.interface_font.family())
             .text_size(dp(12.))
             .text_color(rgb(p.text))
-            .w(zoom.px(544.).min(viewport.width - zoom.px(16.)))
-            .max_h(viewport.height - zoom.px(72.))
+            .w(zoom.px(544.).min(viewport.width - zoom.px(16.)) * entrance.scale)
+            .max_h((viewport.height - zoom.px(72.)) * entrance.scale)
             .child(header)
             .child(
                 column()
@@ -63,8 +64,7 @@ impl Viewer {
                     .child(scrollbar::area("shortcuts-bar", &panel.scroll, p)),
             );
         popup_backdrop("shortcut-backdrop")
-            .pt(dp(64.))
-            .bg(black().opacity(0.24))
+            .bg(black().opacity(0.24 * entrance.opacity))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|v, _, w, cx| {
@@ -72,7 +72,7 @@ impl Viewer {
                     cx.stop_propagation();
                 }),
             )
-            .child(popup)
+            .child(entrance.panel(popup, Placement::TopCenter))
     }
     fn shortcut_row(
         &self,

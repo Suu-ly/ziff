@@ -341,6 +341,17 @@ mod tests {
                 w.refresh();
             });
             cx.run_until_parked();
+            if text == "Hello" {
+                let fragment = cx.debug_bounds("Hover fragment 0").unwrap();
+                assert!(
+                    fragment.size.height <= px(20.),
+                    "unexpected wrap during entry {fragment:?}"
+                );
+            }
+            cx.executor()
+                .advance_clock(crate::motion::ENTRANCE_DURATION);
+            cx.update(|w, _| w.refresh());
+            cx.run_until_parked();
             cx.debug_bounds("Symbol information").unwrap()
         };
         let short = show(cx, "Hello");

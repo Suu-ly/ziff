@@ -12,9 +12,12 @@ mod hover_ui;
 mod image_ui;
 mod navigation_ui;
 mod notes_ui;
+mod popup_ui;
+use popup_ui::Placement;
 mod scrollbar;
 mod shortcuts_ui;
 mod startup;
+mod workspace_ui;
 use crate::{
     cards::{CARD_BOTTOM, CARD_RADIUS, HEADER_HEIGHT, gap_after},
     fonts::InterfaceFont,
@@ -707,12 +710,15 @@ impl Viewer {
     }
     fn sidebar(
         &self,
+        mode: WorkspaceMode,
         width: Pixels,
         skeleton: Option<Hsla>,
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let p = self.colors;
+        let files = mode == WorkspaceMode::File;
+        let active = mode == self.mode();
         let progress = self.filters_slide.value();
         column()
             .w(width)
@@ -731,40 +737,34 @@ impl Viewer {
                     .flex_shrink_0()
                     .gap_2()
                     .child(
-                        label(
-                            if self.files.enabled {
-                                "Files"
-                            } else {
-                                "Files changed"
-                            },
-                            p.text,
-                        )
-                        .text_size(dp(16.))
-                        .font_weight(FontWeight::SEMIBOLD),
+                        label(if files { "Files" } else { "Files changed" }, p.text)
+                            .text_size(dp(16.))
+                            .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(div().flex_1())
-                    .when(!self.files.enabled && skeleton.is_none(), |r| {
-                        r.child(label(
-                            self.displayed_tree().matching_count.to_string(),
-                            p.dim,
-                        ))
+                    .when(!files && skeleton.is_none(), |r| {
+                        r.child(label(self.tree_for(mode).matching_count.to_string(), p.dim))
                     })
-                    .when(!self.files.enabled, |h| {
-                        h.child(icon_button(
-                            "filter-switch",
-                            "Filters",
-                            Symbol::Filters,
-                            self.filters_open,
-                            p,
-                            cx,
-                            |v, _, _| {
-                                v.filters_open = !v.filters_open;
-                                v.filters_slide.set(v.filters_open);
-                            },
-                        ))
+                    .when(!files, |h| {
+                        h.child(
+                            icon_button(
+                                "filter-switch",
+                                "Filters",
+                                Symbol::Filters,
+                                self.filters_open,
+                                p,
+                                cx,
+                                |v, _, _| {
+                                    v.filters_open = !v.filters_open;
+                                    v.filters_slide
+                                        .set_animated(v.filters_open, v.state.animations.side);
+                                },
+                            )
+                            .tab_stop(active),
+                        )
                     }),
             )
-            .when(!self.files.enabled && progress > 0., |s| {
+            .when(!files && progress > 0., |s| {
                 s.child(self.filter_panel(progress, w, cx))
             })
             .child(match skeleton {
@@ -775,24 +775,31 @@ impl Viewer {
                     .min_w_0()
                     .min_h_0()
                     .flex_1()
-                    .child(self.file_tree(cx))
-                    .child(scrollbar::sidebar(
-                        "tree-bar",
-                        self.tree_scroll().base_handle(),
-                        p,
-                    ))
-                    .child(
-                        scroll_separator(
-                            if self.files.enabled {
-                                &self.files.tree_edge
-                            } else {
-                                &self.tree_edge
-                            },
-                            self.tree_scroll().base_handle().clone(),
+                    .when(active, |s| {
+                        s.when_some(self.tree_for(mode).take_reveal_row(), |s, row| {
+                            s.child(self.tree_reveal(row))
+                        })
+                    })
+                    .child(self.file_tree(mode, w, cx))
+                    .when(active, |pane| {
+                        pane.child(scrollbar::sidebar(
+                            "tree-bar",
+                            self.tree_scroll().base_handle(),
                             p,
+                        ))
+                        .child(
+                            scroll_separator(
+                                if files {
+                                    &self.files.tree_edge
+                                } else {
+                                    &self.tree_edge
+                                },
+                                self.tree_scroll().base_handle().clone(),
+                                p,
+                            )
+                            .top_0(),
                         )
-                        .top_0(),
-                    ),
+                    }),
             })
     }
     fn filter_panel(&self, progress: f32, w: &Window, cx: &Context<Self>) -> Div {
@@ -801,7 +808,8 @@ impl Viewer {
         let height = self.filter_content_height.unwrap_or(cap).min(cap);
         let content = div()
             .on_children_prepainted(cx.processor(|v, bounds: Vec<Bounds<Pixels>>, _, cx| {
-                if let Some(content) = bounds.first()
+                if !v.files.enabled
+                    && let Some(content) = bounds.first()
                     && v.filter_content_height != Some(content.size.height)
                 {
                     v.filter_content_height = Some(content.size.height);
@@ -811,10 +819,14 @@ impl Viewer {
             .child(self.filters(w, cx));
         let scroll = div()
             .id("filter-scroll")
-            .track_scroll(&self.filter_scroll)
             .debug_selector(|| "Filter options".into())
             .h(height)
-            .overflow_y_scroll()
+            .when(!self.files.enabled, |s| {
+                s.track_scroll(&self.filter_scroll).overflow_y_scroll()
+            })
+            .when(self.files.enabled, |s| {
+                s.relative().top(self.filter_scroll.offset().y)
+            })
             .child(content);
 
         // Clip the animated surface independently of the adjacent scrollbar.
@@ -832,21 +844,42 @@ impl Viewer {
                     .bg(rgb(p.layer))
                     .child(scroll),
             )
-            .child(scrollbar::sidebar("filters-bar", &self.filter_scroll, p))
+            .when(!self.files.enabled, |pane| {
+                pane.child(scrollbar::sidebar("filters-bar", &self.filter_scroll, p))
+            })
     }
 
     fn filters(&self, w: &Window, cx: &Context<Self>) -> Div {
         let p = self.colors;
-        let pattern_field = |title: &'static str, field: &Entity<InputState>| {
+        let pattern_field = |title: &'static str, field: &Entity<InputState>, hint| {
             column()
                 .gap(dp(8.))
                 .child(label(title, p.dim))
-                .child(input(field, p, w, cx).bg(rgb(p.panel)))
+                .child(if self.files.enabled {
+                    workspace_ui::outgoing_filter(field.read(cx).value(), hint, p)
+                        .flex()
+                        .items_center()
+                        .px_4()
+                        .h(dp(36.))
+                        .rounded_full()
+                        .bg(rgb(p.panel))
+                        .into_any_element()
+                } else {
+                    input(field, p, w, cx).bg(rgb(p.panel)).into_any_element()
+                })
         };
         let patterns = column()
             .gap(dp(12.))
-            .child(pattern_field("Files to include", &self.ui.include))
-            .child(pattern_field("Files to exclude", &self.ui.exclude));
+            .child(pattern_field(
+                "Files to include",
+                &self.ui.include,
+                Inputs::INCLUDE_HINT,
+            ))
+            .child(pattern_field(
+                "Files to exclude",
+                &self.ui.exclude,
+                Inputs::EXCLUDE_HINT,
+            ));
         let mut visibility = column()
             .gap(dp(8.))
             .child(label("Visibility", p.text).font_weight(FontWeight::SEMIBOLD));
@@ -862,7 +895,7 @@ impl Viewer {
                 .id(name)
                 .debug_selector(move || name.into())
                 .focusable()
-                .tab_stop(true)
+                .tab_stop(!self.files.enabled)
                 .border_1()
                 .border_color(transparent_black())
                 .focus(move |s| s.border_color(rgb(p.accent)))
@@ -896,30 +929,33 @@ impl Viewer {
             .child(patterns)
             .child(visibility)
     }
-    fn review_metadata(&self, w: &Window) -> Div {
+    fn review_metadata(&self, mode: WorkspaceMode, w: &Window) -> Div {
         let p = self.colors;
         row()
             .justify_end()
             .min_w_0()
             .overflow_hidden()
             .gap_2()
-            .when_some(self.blame.as_ref().map(|b| &b.details), |bar, blame| {
-                let tip = format!("{}\n{}\n{}", blame.date, blame.subject, blame.sha);
-                bar.child(
-                    label(
-                        format!("{} ({})", blame.author, blame.relative_date()),
-                        p.dim,
+            .when_some(
+                self.attribution(mode).0.map(|b| &b.details),
+                |bar, blame| {
+                    let tip = format!("{}\n{}\n{}", blame.date, blame.subject, blame.sha);
+                    bar.child(
+                        label(
+                            format!("{} ({})", blame.author, blame.relative_date()),
+                            p.dim,
+                        )
+                        .id("line-blame")
+                        .debug_selector(|| "Line blame".into())
+                        .when(mode == WorkspaceMode::File, |s| s.text_right())
+                        .min_w_0()
+                        .truncate()
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                        }),
                     )
-                    .id("line-blame")
-                    .debug_selector(|| "Line blame".into())
-                    .when(self.files.enabled, |s| s.text_right())
-                    .min_w_0()
-                    .truncate()
-                    .tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
-                    }),
-                )
-            })
+                },
+            )
             .when_some(self.review.source_worktree.as_deref(), |bar, path| {
                 let name = path
                     .file_name()
@@ -930,7 +966,9 @@ impl Viewer {
                     row()
                         .id("worktree-name")
                         .debug_selector(|| "Source worktree".into())
-                        .when(self.files.enabled, |s| s.flex_shrink_0().max_w_full())
+                        .when(mode == WorkspaceMode::File, |s| {
+                            s.flex_shrink_0().max_w_full()
+                        })
                         .min_w_0()
                         .gap_2()
                         .child(Symbol::Worktree.icon(p.dim))
@@ -1024,7 +1062,8 @@ impl Viewer {
                 )
             })
             .when(!self.files.enabled, |bar| {
-                bar.child(div().flex_1()).child(self.review_metadata(w))
+                bar.child(div().flex_1())
+                    .child(self.review_metadata(WorkspaceMode::Diff, w))
             })
             .child(
                 icon_button(
@@ -1079,84 +1118,57 @@ impl Viewer {
                 )
             })
     }
-    fn review_page(&self, skeleton: Option<Hsla>, w: &Window, cx: &Context<Self>) -> Div {
-        let rail = self.sidebar_size(w.viewport_size().width);
-        let progress = self.panel_slide.value();
-        let panel = progress > 0.;
-        let dock = panel && self.dock_panel(w);
-        let surface = self.colors.layer;
-        let divider = div()
-            .id("sidebar-resize")
-            .debug_selector(|| "Resize sidebar".into())
-            .w(dp(RESIZE_HANDLE))
-            .h_full()
-            .flex_shrink_0()
-            .group("sidebar-divider")
-            .flex()
-            .justify_start()
-            .cursor(CursorStyle::ResizeLeftRight)
-            .child(
-                div()
-                    .id("resize-indicator")
-                    .debug_selector(|| "Resize indicator".into())
-                    .w(dp(2.))
-                    .h_full()
-                    .rounded_full()
-                    .when(self.resize_start.is_some(), |line| line.bg(rgb(surface)))
-                    .group_hover("sidebar-divider", move |line| line.bg(rgb(surface))),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |v, e: &MouseDownEvent, _, cx| {
-                    if !v.sidebar_slide.moving() && v.sidebar_slide.is_open() {
-                        v.resize_start = Some((e.position.x, rail));
-                        cx.notify();
-                    }
-                    cx.stop_propagation()
-                }),
-            );
-        let document = if self.files.enabled {
-            self.file_document(w, cx)
-        } else {
-            column()
-                .id("document-pane")
-                .debug_selector(|| "Diff pane".into())
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .when(skeleton.is_none(), |s| s.rounded(dp(CARD_RADIUS)))
-                .when_some(skeleton, |s, ink| {
-                    let layout = startup::DiffLayout {
-                        split: self.state.split,
-                        unzoomed_viewport_height: f32::from(w.viewport_size().height)
-                            / self.state.zoom.factor(),
+    fn diff_document(
+        &self,
+        skeleton: Option<Hsla>,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        column()
+            .id("document-pane")
+            .debug_selector(|| "Diff pane".into())
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .when(skeleton.is_none(), |s| s.rounded(dp(CARD_RADIUS)))
+            .when_some(skeleton, |s, ink| {
+                let layout = startup::DiffLayout {
+                    split: self.state.split,
+                    unzoomed_viewport_height: f32::from(w.viewport_size().height)
+                        / self.state.zoom.factor(),
+                };
+                s.rounded_t(dp(CARD_RADIUS))
+                    .child(startup::diff(self.colors, ink, layout))
+            })
+            .when(
+                skeleton.is_none() && self.rows.is_empty() && self.inline_draft.is_none(),
+                |s| {
+                    let state = if self.review.root.as_os_str().is_empty() && !self.error.is_empty()
+                    {
+                        ReviewState::LoadError
+                    } else if self.review.files.is_empty() {
+                        ReviewState::NoChanges
+                    } else {
+                        ReviewState::Filtered
                     };
-                    s.rounded_t(dp(CARD_RADIUS))
-                        .child(startup::diff(self.colors, ink, layout))
-                })
-                .when(
-                    skeleton.is_none() && self.rows.is_empty() && self.inline_draft.is_none(),
-                    |s| {
-                        let state =
-                            if self.review.root.as_os_str().is_empty() && !self.error.is_empty() {
-                                ReviewState::LoadError
-                            } else if self.review.files.is_empty() {
-                                ReviewState::NoChanges
-                            } else {
-                                ReviewState::Filtered
-                            };
-                        s.child(review_state_message(state, self.colors.dark))
-                    },
-                )
-                .when(!self.rows.is_empty() || self.inline_draft.is_some(), |s| {
-                    s.child(
-                        column()
-                            .relative()
-                            .overflow_hidden()
-                            .min_h_0()
-                            .flex_1()
-                            .child(
+                    s.child(review_state_message(state, self.colors.dark))
+                },
+            )
+            .when(!self.rows.is_empty() || self.inline_draft.is_some(), |s| {
+                s.child(
+                    column()
+                        .relative()
+                        .overflow_hidden()
+                        .min_h_0()
+                        .flex_1()
+                        .when(self.files.enabled, |pane| {
+                            pane.child(workspace_ui::outgoing_rows(&self.scroll, |ix| {
+                                self.diff_row(ix, w, cx)
+                            }))
+                        })
+                        .when(!self.files.enabled, |pane| {
+                            pane.child(
                                 list(
                                     self.scroll.clone(),
                                     cx.processor(move |v, ix, w, cx| {
@@ -1186,101 +1198,141 @@ impl Viewer {
                                 .min_h_0()
                                 .w_full(),
                             )
-                            .child(self.diff_overlays(cx)),
-                    )
-                })
-        };
-        let overlay_tree = w.viewport_size().width < self.state.zoom.px(660.);
+                        })
+                        .child(self.diff_overlays(cx)),
+                )
+            })
+    }
+    // Keep drag events above the moving workspace's input shield and any
+    // occluding controls the pointer crosses before the button is released.
+    fn sidebar_drag(&self, cx: &Context<Self>) -> Div {
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, w, cx| {
+                if let Some((origin, start)) = v.resize_start {
+                    if e.dragging() {
+                        let scale = v.state.zoom.factor();
+                        let width = Viewer::clamp_sidebar(
+                            (start + e.position.x - origin) / scale,
+                            w.viewport_size().width / scale,
+                        );
+                        v.state.sidebar_width = width.into();
+                    } else {
+                        v.resize_start = None;
+                        v.save();
+                    }
+                    cx.notify();
+                }
+            }))
+    }
+    fn end_drag(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selection_drag.take().is_some() {
+            cx.notify();
+        }
+        if self.resize_start.take().is_some() {
+            self.save();
+            cx.notify();
+        }
+    }
+    fn sidebar_divider(
+        &self,
+        layout: &workspace_ui::WorkspaceLayout,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let rail = layout.rail;
+        let surface = self.colors.layer;
+        div()
+            .id("sidebar-resize")
+            .debug_selector(|| "Resize sidebar".into())
+            .absolute()
+            .top_0()
+            .left(layout.sidebar_width - self.state.zoom.px(RESIZE_HANDLE))
+            .occlude()
+            .w(dp(RESIZE_HANDLE))
+            .h_full()
+            .flex_shrink_0()
+            .group("sidebar-divider")
+            .flex()
+            .justify_start()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .child(
+                div()
+                    .id("resize-indicator")
+                    .debug_selector(|| "Resize indicator".into())
+                    .w(dp(2.))
+                    .h_full()
+                    .rounded_full()
+                    .when(self.resize_start.is_some(), |line| line.bg(rgb(surface)))
+                    .group_hover("sidebar-divider", move |line| line.bg(rgb(surface))),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                    if !v.sidebar_slide.moving() && v.sidebar_slide.is_open() {
+                        v.resize_start = Some((e.position.x, rail));
+                        cx.notify();
+                    }
+                    cx.stop_propagation()
+                }),
+            )
+    }
+    fn review_page(
+        &self,
+        frame: WorkspaceFrame,
+        skeleton: Option<Hsla>,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let progress = self.panel_slide.value();
+        let panel = progress > 0.;
+        let dock = panel && self.dock_panel(w);
         let z = self.state.zoom;
-        let slide = self.sidebar_slide.value();
-        let document_left = if overlay_tree {
-            z.px(PANE_GAP)
-        } else {
-            (rail + z.px(RESIZE_HANDLE)) * slide + z.px(PANE_GAP) * (1. - slide)
-        };
         let panel_space = z.px(SUPPORT_WIDTH + PANE_GAP);
+        let layout = workspace_ui::WorkspaceLayout::new(
+            self,
+            w.viewport_size().width,
+            if dock { panel_space * progress } else { px(0.) },
+        );
+        let document_left = layout.document_left();
         let room_beside_panel = w.viewport_size().width
             - document_left
             - z.px(PANE_GAP + 2. * FLOATING_INSET)
             - panel_space;
         // Keep both Find and overlay panel actions reachable at narrow widths.
-        let find_visible =
-            self.find_open || self.find_slide.moving() || (self.find_open && self.choices.moving());
-        let find_above_panel = find_visible && !dock && room_beside_panel < z.px(244.);
+        let find_visible = self.find_open || self.find_slide.moving();
+        let find_above_panel =
+            find_visible && panel && !dock && room_beside_panel < self.minimum_find_width(w);
         let panel_top = if find_above_panel {
             z.px(HEADER_HEIGHT)
                 + (z.px(2. * FLOATING_INSET) + self.find_height.get()) * self.find_slide.value()
         } else {
             px(0.)
         };
-        let mut sidebar = (self.sidebar_slide.value() > 0.).then(|| {
-            row()
-                .when(overlay_tree, |s| {
-                    s.absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .occlude()
-                        .bg(rgb(self.colors.panel))
-                        .shadow_md()
-                })
-                .h_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .overflow_hidden()
-                .justify_end()
-                .w((rail + self.state.zoom.px(RESIZE_HANDLE)) * self.sidebar_slide.value())
-                .track_focus(&self.sidebar_focus)
-                .child(self.sidebar(rail, skeleton, w, cx))
-                .child(divider)
-        });
-        div()
-            .relative()
-            .flex()
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .overflow_hidden()
-            .pr(dp(PANE_GAP))
-            .children(sidebar.take_if(|_| !overlay_tree))
-            .child(
-                column()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex_1()
-                    .pl(dp(PANE_GAP
-                        * if overlay_tree {
-                            1.
-                        } else {
-                            1. - self.sidebar_slide.value()
-                        }))
-                    .relative()
-                    .when(skeleton.is_none(), |s| s.pb(dp(PANE_GAP)))
-                    .child(document)
-                    .when(
-                        !self.files.enabled && skeleton.is_none() && !self.rows.is_empty(),
-                        |s| {
-                            s.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom(dp(PANE_GAP))
-                                    .right(dp(-PANE_GAP))
-                                    .w(dp(PANE_GAP))
-                                    .debug_selector(|| "Diff gutter".into())
-                                    .child(scrollbar::diff_gutter(&self.scroll, self.colors)),
-                            )
-                        },
-                    ),
-            )
-            .when(dock, |s| {
-                s.child(
-                    div()
-                        .w(dp((SUPPORT_WIDTH + PANE_GAP) * progress))
-                        .flex_shrink_0(),
-                )
+        frame
+            .layers(w, |mode| {
+                self.workspace_surface(&layout, mode, skeleton, w, cx)
             })
-            .children(sidebar)
+            .when(
+                !self.files.enabled && skeleton.is_none() && !self.rows.is_empty(),
+                |s| {
+                    s.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom(dp(PANE_GAP))
+                            .right(layout.gutter_right)
+                            .w(dp(PANE_GAP))
+                            .debug_selector(|| "Diff gutter".into())
+                            .child(scrollbar::diff_gutter(&self.scroll, self.colors)),
+                    )
+                },
+            )
+            .when(layout.sidebar_width > px(0.), |s| {
+                s.child(self.sidebar_divider(&layout, cx))
+            })
             .when(panel, |s| {
                 s.child(self.right_panel(dock, progress, panel_top, w, cx))
             })
@@ -1292,7 +1344,6 @@ impl Viewer {
                 };
                 let left = document_left + z.px(FLOATING_INSET);
                 let right = right + z.px(PANE_GAP + FLOATING_INSET);
-                let compact = w.viewport_size().width - left - right < z.px(460.);
                 let progress = self.find_slide.value();
                 // Clip just the moving edge, so Find slides out from below the header.
                 s.child(
@@ -1322,7 +1373,7 @@ impl Viewer {
                                         }
                                     },
                                 ))
-                                .child(self.floating_find(compact, w, cx)),
+                                .child(self.floating_find(w, cx)),
                         ),
                 )
             })
@@ -1506,10 +1557,10 @@ impl Viewer {
                             )
                             .child(identity),
                     )
-                    .child(self.review_checkbox(fi, cx))
+                    .child(self.review_checkbox(fi, cx).tab_stop(!self.files.enabled))
                     .when_some(self.previews.pair(fi).filter(|_| !closed), |r, pair| {
                         if pair.svg() && !f.binary {
-                            r.child(self.svg_toggle(fi, cx))
+                            r.child(self.svg_toggle(fi, cx).tab_stop(!self.files.enabled))
                         } else {
                             self.playback_button(
                                 r,
@@ -1521,6 +1572,7 @@ impl Viewer {
                     })
                     .child(
                         self.editor_button(("open", fi), cx, move |v, cx| v.open_file(fi, cx))
+                            .tab_stop(!self.files.enabled)
                             .debug_selector(move || format!("open-file-{fi}")),
                     ),
             )
@@ -1613,6 +1665,7 @@ impl Viewer {
                         cx,
                         move |v, _, cx| v.expand_gap(fi, id, from, cx),
                     )
+                    .tab_stop(!self.files.enabled)
                 };
                 row()
                     .w_full()
@@ -1670,12 +1723,12 @@ impl Viewer {
                 }
                 if self.state.split && !f.whole() {
                     base.child(
-                        self.cell(fi, (a, b), Side::Base, true, cx)
+                        self.cell(WorkspaceMode::Diff, fi, (a, b), Side::Base, true, cx)
                             .id(("base-cell", ix))
                             .debug_selector(|| format!("left-{ix}")),
                     )
                     .child(
-                        self.cell(fi, (a, b), Side::Source, true, cx)
+                        self.cell(WorkspaceMode::Diff, fi, (a, b), Side::Source, true, cx)
                             .id(("source-cell", ix))
                             .debug_selector(|| format!("right-{ix}")),
                     )
@@ -1691,13 +1744,14 @@ impl Viewer {
                     } else {
                         Side::Base
                     };
-                    base.child(self.cell(fi, cells, side, false, cx))
+                    base.child(self.cell(WorkspaceMode::Diff, fi, cells, side, false, cx))
                 }
             }
         }
     }
     fn cell(
         &self,
+        mode: WorkspaceMode,
         fi: usize,
         cells: crate::whitespace::Cells,
         side: Side,
@@ -1705,7 +1759,12 @@ impl Viewer {
         cx: &Context<Self>,
     ) -> Div {
         let p = self.colors;
-        let f = self.code_file(fi);
+        let files = mode == WorkspaceMode::File;
+        let active = mode == self.mode();
+        let f = match mode {
+            WorkspaceMode::File => self.files.text().expect("loaded tab"),
+            WorkspaceMode::Diff => &self.review.files[fi],
+        };
         let base = div()
             .flex()
             .w(relative(if split { 0.5 } else { 1. }))
@@ -1714,7 +1773,7 @@ impl Viewer {
             .overflow_hidden()
             .min_h(dp(22.))
             .py(dp(2.))
-            .pr(dp(if self.files.enabled { 8. } else { 6. }))
+            .pr(dp(if files { 8. } else { 6. }))
             .when(split && side == Side::Source, |s| {
                 s.border_l_1().border_color(rgb(p.layer))
             });
@@ -1735,7 +1794,7 @@ impl Viewer {
                 .bg(rgb(p.bg));
         };
         let line = &f.lines[li];
-        let kind = (!self.files.enabled)
+        let kind = (!files)
             .then(|| self.projection(fi))
             .flatten()
             .map_or(line.kind, |diff| {
@@ -1785,12 +1844,12 @@ impl Viewer {
         } else {
             None
         };
-        let mut marks = if self.files.enabled {
+        let mut marks = if files {
             Vec::new()
         } else {
             self.note_index.ranges(fi, li, represented_side)
         };
-        if !self.files.enabled
+        if !files
             && let Some((file, first, last)) = self.inline_draft
             && file == fi
             && let Some((None, n)) = &self.draft
@@ -1800,10 +1859,11 @@ impl Viewer {
             marks.push(range);
         }
         let note = !marks.is_empty();
-        let selection = (self.selected_diff == Some(fi))
+        let (saved, hits, selected_hit) = self.row_highlights(mode);
+        let selection = (saved.whole == Some(fi))
             .then_some(0..line.text.len())
             .or_else(|| {
-                self.selection.and_then(|(a, b)| {
+                saved.range.and_then(|(a, b)| {
                     if a.file != fi || represented_side.is_some_and(|cell| cell != a.side) {
                         return None;
                     }
@@ -1821,13 +1881,14 @@ impl Viewer {
                     })
                 })
             });
-        let matches: Vec<_> = self
-            .hits
+        let matches: Vec<_> = hits
             .on_line(fi, li)
-            .filter_map(|(i, h)| Some((h.bytes(li, line, represented_side)?, i == self.hit)))
+            .filter_map(|(i, h)| Some((h.bytes(li, line, represented_side)?, i == selected_hit)))
             .collect();
-        let link = self.definition_underline(fi, li, side);
-        let tokens = if self.files.enabled {
+        let link = active
+            .then(|| self.definition_underline(fi, li, side))
+            .flatten();
+        let tokens = if files {
             self.files.tokens(li)
         } else if side == Side::Base {
             line.base_tokens.as_deref().unwrap_or(&line.tokens)
@@ -1854,51 +1915,56 @@ impl Viewer {
                 _ => p.bg,
             }
         };
-        base.on_any_mouse_down(
-            DiffLocation {
-                file: fi,
-                side,
-                line: side.number(line).unwrap(),
-            }
-            .secondary_click_at(Some((li, layout.clone())), cx),
-        )
-        .bg(rgb(bg))
-        .cursor(CursorStyle::IBeam)
-        .when(link.is_some(), |s| s.cursor_pointer())
-        .text_color(rgb(p.code_text))
-        .font_family(self.state.code_font.clone())
-        .text_size(dp(12.))
-        .line_height(dp(18.))
-        .when(!self.files.enabled && !split && !f.whole(), |r| {
-            r.child(gutter(cells.0.and_then(|i| f.lines[i].old), Side::Base))
-                .child(gutter(cells.1.and_then(|i| f.lines[i].new), Side::Source))
-        })
-        .when(self.files.enabled || split || f.whole(), |r| {
-            r.child(gutter(side.number(line), side))
-        })
-        .when(!self.files.enabled && self.state.show_line_signs, |r| {
-            let (mark, color) = match kind {
-                Kind::Add => ("+", p.plus),
-                Kind::Delete => ("−", p.minus),
-                _ => ("", p.dim),
-            };
-            r.child(
-                label(mark, color)
-                    .id(("line-sign", li))
-                    .debug_selector(move || format!("sign-{fi}-{li}-{}", side.label()))
-                    .w(dp(12.))
-                    .flex_shrink_0()
-                    .line_height(dp(18.)),
+        let base = base
+            .on_any_mouse_down(
+                DiffLocation {
+                    file: fi,
+                    side,
+                    line: side.number(line).unwrap(),
+                }
+                .secondary_click_at(Some((li, layout.clone())), cx),
             )
-        })
-        .child(
-            div()
-                .w(dp(14.))
-                .flex_shrink_0()
-                .when(note, |s| s.child(Symbol::Annotation.icon(p.accent))),
-        )
-        .child(
-            div()
+            .bg(rgb(bg))
+            .cursor(CursorStyle::IBeam)
+            .when(link.is_some(), |s| s.cursor_pointer())
+            .text_color(rgb(p.code_text))
+            .font_family(self.state.code_font.clone())
+            .text_size(dp(12.))
+            .line_height(dp(18.))
+            .when(!files && !split && !f.whole(), |r| {
+                r.child(gutter(cells.0.and_then(|i| f.lines[i].old), Side::Base))
+                    .child(gutter(cells.1.and_then(|i| f.lines[i].new), Side::Source))
+            })
+            .when(files || split || f.whole(), |r| {
+                r.child(gutter(side.number(line), side))
+            })
+            .when(!files && self.state.show_line_signs, |r| {
+                let (mark, color) = match kind {
+                    Kind::Add => ("+", p.plus),
+                    Kind::Delete => ("−", p.minus),
+                    _ => ("", p.dim),
+                };
+                r.child(
+                    label(mark, color)
+                        .id(("line-sign", li))
+                        .debug_selector(move || format!("sign-{fi}-{li}-{}", side.label()))
+                        .w(dp(12.))
+                        .flex_shrink_0()
+                        .line_height(dp(18.)),
+                )
+            })
+            .child(
+                div()
+                    .w(dp(14.))
+                    .flex_shrink_0()
+                    .when(note, |s| s.child(Symbol::Annotation.icon(p.accent))),
+            );
+        let content = div().flex_1().min_w_0().whitespace_normal();
+        if !active {
+            return base.child(content.child(text));
+        }
+        base.child(
+            content
                 .on_children_prepainted({
                     let endpoint = self.selection_point.clone();
                     let selected = self.selection.map(|(_, b)| b).filter(|b| {
@@ -1951,9 +2017,6 @@ impl Viewer {
                     "code-{fi}-{li}-{}",
                     side.label()
                 )))
-                .flex_1()
-                .min_w_0()
-                .whitespace_normal()
                 .debug_selector(|| format!("code-{fi}-{li}-{}", side.label()))
                 .on_click(cx.listener(move |v, event: &ClickEvent, _, cx| {
                     if !event.modifiers().platform
@@ -2082,51 +2145,29 @@ impl Viewer {
         )
     }
     // The root paints after Settings, so the trigger and scroll clip are from this frame.
-    fn swatch_popup(&self, setting: ColorSetting, cx: &Context<Self>) -> impl IntoElement {
+    fn swatch_popup(
+        &self,
+        setting: ColorSetting,
+        w: &mut Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let anchor = self.color_pickers[setting as usize].bounds.clone();
         let view = cx.entity();
-        let mut grid = self.swatches(setting, cx).into_any_element();
-        canvas(
-            move |viewport, w, cx| {
-                let Some(trigger) = anchor.get() else {
-                    w.defer(cx, move |_, cx| {
-                        view.update(cx, |v, cx| {
-                            if v.open_swatches == Some(setting) {
-                                v.open_swatches = None;
-                                cx.notify();
-                            }
-                        })
-                    });
-                    return None;
-                };
-                let size = grid.layout_as_root(
-                    size(AvailableSpace::MaxContent, AvailableSpace::MinContent),
-                    w,
-                    cx,
-                );
-                let gap = w.rem_size() * 0.25;
-                let margin = w.rem_size() * 0.5;
-                let below = trigger.bottom() + gap;
-                let above = trigger.top() - gap - size.height;
-                let max_y = viewport.bottom() - margin - size.height;
-                let y = if below <= max_y { below } else { above }
-                    .min(max_y)
-                    .max(viewport.top() + margin);
-                let x = trigger
-                    .left()
-                    .min(viewport.right() - margin - size.width)
-                    .max(viewport.left() + margin);
-                grid.prepaint_at(point(x, y), w, cx);
-                Some(grid)
-            },
-            |_, grid, w, cx| {
-                if let Some(mut grid) = grid {
-                    grid.paint(w, cx);
-                }
-            },
-        )
-        .absolute()
-        .inset_0()
+        let entrance = self.entrance(("color-entry", setting as usize), w, cx);
+        entrance.place(self.swatches(setting, cx), move |w, cx| {
+            if let Some(trigger) = anchor.get() {
+                return Some(Placement::Control(trigger));
+            }
+            w.defer(cx, move |_, cx| {
+                view.update(cx, |v, cx| {
+                    if v.open_swatches == Some(setting) {
+                        v.open_swatches = None;
+                        cx.notify();
+                    }
+                })
+            });
+            None
+        })
     }
     fn swatches(&self, setting: ColorSetting, cx: &Context<Self>) -> Stateful<Div> {
         use gpui_component::ColorName::*;
@@ -2384,15 +2425,16 @@ impl Viewer {
             )
             .on_click(cx.listener(move |v, _, _, cx| v.select_interface_font(face, cx)))
         });
-        let display_switch = |id: &'static str, title: &'static str, slide, last| {
+        let display_switch = |id: &'static str, title: &'static str, slide, position| {
+            let (top, bottom) = option_corners(position, 0.);
             row()
                 .id(id)
                 .w_full()
                 .h(dp(44.))
                 .px_3()
                 .gap_2()
-                .rounded_t(dp(GROUP_INNER_RADIUS))
-                .rounded_b(dp(if last { 20. } else { GROUP_INNER_RADIUS }))
+                .rounded_t(top)
+                .rounded_b(bottom)
                 .bg(rgb(p.panel))
                 .focusable()
                 .tab_stop(true)
@@ -2409,7 +2451,7 @@ impl Viewer {
             "show-whitespace",
             "Show whitespace changes",
             &self.whitespace_slide,
-            false,
+            (1, 4),
         )
         .debug_selector(|| "Show whitespace changes".into())
         .on_click(cx.listener(|v, _, _, cx| v.toggle_whitespace(cx)));
@@ -2417,7 +2459,7 @@ impl Viewer {
             "show-line-signs",
             "Show +/− beside line numbers",
             &self.signs_slide,
-            false,
+            (2, 4),
         )
         .debug_selector(|| "Show line signs".into())
         .on_click(cx.listener(|v, _, _, cx| {
@@ -2431,7 +2473,7 @@ impl Viewer {
             "show-folder-line-counts",
             "Show folder line counts",
             &self.folder_counts_slide,
-            true,
+            (3, 4),
         )
         .debug_selector(|| "Show folder line counts".into())
         .on_click(cx.listener(|v, _, _, cx| {
@@ -2440,6 +2482,13 @@ impl Viewer {
             v.save();
             cx.notify();
         }));
+        let kinds = store::Animation::ALL;
+        let animations = kinds.into_iter().enumerate().map(|(i, kind)| {
+            let title = kind.label();
+            display_switch(title, title, &self.animation_switches[i], (i, kinds.len()))
+                .debug_selector(move || title.into())
+                .on_click(cx.listener(move |v, _, _, cx| v.toggle_animation(kind, cx)))
+        });
         let path = self.state.repo.display().to_string();
         let repo = row()
             .id("repository-row")
@@ -2487,6 +2536,7 @@ impl Viewer {
                     .child(diff_signs)
                     .child(folder_counts),
             ))
+            .child(group("Animations", settings_options().children(animations)))
             .child(group("Language servers", self.language_server_settings(cx)))
             .child(group(
                 "Interface font",
@@ -2543,6 +2593,7 @@ impl Viewer {
     }
     fn note_editor(&self, input_cap: Option<Pixels>, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.colors;
+        let outgoing = input_cap.filter(|_| self.files.enabled);
         column()
             .id("note-editor-fields")
             .key_context("NoteEditor")
@@ -2568,22 +2619,31 @@ impl Viewer {
                     cx.stop_propagation();
                 }
             }))
-            .child(
+            .child(if let Some(cap) = outgoing {
+                workspace_ui::outgoing_note(&self.ui.note, cap, p).into_any_element()
+            } else {
                 Input::new(&self.ui.note)
                     .rounded(dp(12.))
-                    .when_some(input_cap, |s, cap| s.max_h(cap)),
-            )
+                    .when_some(input_cap, |s, cap| s.max_h(cap))
+                    .into_any_element()
+            })
             .child(
                 row()
                     .gap_2()
                     .id("note-form-actions")
                     .debug_selector(|| "Note editor actions".into())
-                    .child(button("save-note", "Save note", true, p, cx, |v, w, cx| {
-                        v.save_note(w, cx)
-                    }))
-                    .child(button("cancel", "Cancel", false, p, cx, |v, w, cx| {
-                        v.cancel_note(w, cx)
-                    })),
+                    .child(
+                        button("save-note", "Save note", true, p, cx, |v, w, cx| {
+                            v.save_note(w, cx)
+                        })
+                        .tab_stop(outgoing.is_none()),
+                    )
+                    .child(
+                        button("cancel", "Cancel", false, p, cx, |v, w, cx| {
+                            v.cancel_note(w, cx)
+                        })
+                        .tab_stop(outgoing.is_none()),
+                    ),
             )
     }
 }
@@ -2672,11 +2732,13 @@ impl Render for Viewer {
             .map(|elapsed| startup::ink(p, elapsed));
         self.note_transfers.retain(|_, slide| slide.moving());
         let now = cx.background_executor().now();
+        let frame = self.workspace.frame(now);
         self.previews.begin_frame(now);
         self.check_started.retain(|_, started| {
             now.saturating_duration_since(*started) < crate::motion::CHECK_DURATION
         });
-        if skeleton.is_some()
+        if frame.progress.is_some()
+            || skeleton.is_some()
             || !self.note_transfers.is_empty()
             || self.find_slide.moving()
             || (self.find_open && self.choices.moving())
@@ -2691,7 +2753,8 @@ impl Render for Viewer {
             || (self.page == Page::Settings
                 && (self.whitespace_slide.moving()
                     || self.signs_slide.moving()
-                    || self.folder_counts_slide.moving()))
+                    || self.folder_counts_slide.moving()
+                    || self.animation_switches.iter().any(|s| s.moving())))
             || (self.page == Page::Settings
                 && (self.choices.moving()
                     || self
@@ -2701,7 +2764,7 @@ impl Render for Viewer {
         {
             w.request_animation_frame();
         }
-        let page = self.review_page(skeleton, w, cx);
+        let page = self.review_page(frame, skeleton, w, cx);
         let review = self
             .edit_actions(column(), w, cx)
             .relative()
@@ -2712,44 +2775,11 @@ impl Render for Viewer {
             .on_modifiers_changed(cx.listener(|v, e: &ModifiersChangedEvent, w, cx| {
                 v.definition_modifier(e.modifiers.platform, w, cx)
             }))
-            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, w, cx| {
+            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
                 v.pointer_left_code(e.position, cx);
-                if let Some((origin, start)) = v.resize_start {
-                    if e.dragging() {
-                        let width = Viewer::clamp_sidebar(
-                            (start + e.position.x - origin) / v.state.zoom.factor(),
-                            w.viewport_size().width / v.state.zoom.factor(),
-                        );
-                        v.state.sidebar_width = width.into();
-                    } else {
-                        v.resize_start = None;
-                        v.save();
-                    }
-                    cx.notify();
-                }
             }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|v, _, _, cx| {
-                    if v.selection_drag.take().is_some() {
-                        cx.notify();
-                    }
-                    if v.resize_start.take().is_some() {
-                        v.save();
-                    }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|v, _, _, cx| {
-                    if v.selection_drag.take().is_some() {
-                        cx.notify();
-                    }
-                    if v.resize_start.take().is_some() {
-                        v.save();
-                    }
-                }),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::end_drag))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_drag))
             .track_focus(&self.focus)
             .key_context(
                 if self.files.enabled
@@ -2843,6 +2873,9 @@ impl Render for Viewer {
             .child(self.topbar(w, cx))
             .child(self.toolbar(w, cx))
             .child(page)
+            .when(self.resize_start.is_some(), |s| {
+                s.child(self.sidebar_drag(cx))
+            })
             .when_some(self.definition_choices(), |root, targets| {
                 root.child(self.definition_picker(targets, w, cx))
             })
@@ -2893,13 +2926,13 @@ impl Render for Viewer {
                 },
             )
             .when_some(self.open_swatches, |root, setting| {
-                root.child(self.swatch_popup(setting, cx))
+                root.child(self.swatch_popup(setting, w, cx))
             })
             .when(self.picker.is_some(), |root| {
                 root.child(self.quick_picker(w, cx))
             })
             .when_some(self.diff_menu.as_ref(), |root, menu| {
-                root.child(self.context_overlay(menu, cx))
+                root.child(self.context_overlay(menu, w, cx))
             });
         div()
             .relative()

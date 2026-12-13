@@ -9,17 +9,29 @@ impl Viewer {
     // wrapped text, the actual scroll offset and both file headers have final bounds.
     pub(crate) fn diff_overlays(&self, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.entity();
+        let active = !self.files.enabled;
         canvas(
             move |viewport, w, cx| {
                 let (sticky, action, endpoint, scroll, reveal, mut cards, backdrop) =
                     view.update(cx, |v, cx| {
+                        let cards = v.visible_cards(viewport);
+                        let sticky = cards.first().and_then(|card| v.pinned_header(card, w, cx));
+                        if !active {
+                            return (
+                                sticky,
+                                None,
+                                None,
+                                v.scroll.clone(),
+                                None,
+                                cards,
+                                v.colors.panel,
+                            );
+                        }
                         #[cfg(test)]
                         if let Some(frames) = &mut v.tree_frames {
                             frames.push((v.active_file, v.sidebar_scroll.offset().y));
                         }
-                        let cards = v.visible_cards(viewport);
                         v.observe_blame_files(&cards, cx);
-                        let sticky = cards.first().and_then(|card| v.pinned_header(card, w, cx));
                         let endpoint = v.selection_point.take();
                         let action = (endpoint.is_some()
                             && v.inline_draft.is_none()
@@ -102,12 +114,14 @@ impl Viewer {
                     floating = Some(action);
                 }
                 let draft = prepaint_draft(&view, viewport, w, cx);
-                view.update(cx, |v, cx| {
-                    v.center_search_result(viewport, draft.as_ref().map(|(_, b)| *b), w, cx);
-                    if let Some(card) = cards.first() {
-                        v.sync_tree_after_layout(card.file, w, cx);
-                    }
-                });
+                if active {
+                    view.update(cx, |v, cx| {
+                        v.center_search_result(viewport, draft.as_ref().map(|(_, b)| *b), w, cx);
+                        if let Some(card) = cards.first() {
+                            v.sync_tree_after_layout(card.file, w, cx);
+                        }
+                    });
+                }
                 (pinned, floating, draft, cards, backdrop)
             },
             |viewport, (pinned, floating, draft, cards, backdrop), w, cx| {
@@ -426,11 +440,11 @@ fn prepaint_draft(
     let y = anchor.clamp(frame.top(), (frame.bottom() - height).max(frame.top()));
     let bounds = Bounds::new(point(frame.left(), y), size(frame.size.width, height));
     editor.prepaint_at(bounds.origin, w, cx);
-    if view.read(cx).draft_height != height {
+    if !view.read(cx).files.enabled && view.read(cx).draft_height != height {
         let view = view.clone();
         w.defer(cx, move |_, cx| {
             view.update(cx, |v, cx| {
-                if v.inline_draft.is_some() && v.draft_height != height {
+                if !v.files.enabled && v.inline_draft.is_some() && v.draft_height != height {
                     v.draft_height = height;
                     if let Some(ix) = v.draft_row {
                         v.scroll.splice(ix..ix + 1, 1);

@@ -14,12 +14,20 @@ fn file_loader(color: u32) -> Div {
 
 impl Viewer {
     pub(crate) fn source_row(&self, line: usize, cx: &Context<Self>) -> Div {
-        self.cell(0, (None, Some(line)), Side::Source, false, cx)
+        self.cell(
+            WorkspaceMode::File,
+            0,
+            (None, Some(line)),
+            Side::Source,
+            false,
+            cx,
+        )
     }
     pub(super) fn file_document(&self, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.colors;
         #[cfg(test)]
-        let record = self.file_frames.is_some().then(|| cx.entity());
+        let record = (self.files.enabled && self.file_frames.is_some()).then(|| cx.entity());
+        let (blame, notice) = self.attribution(WorkspaceMode::File);
         column()
             .id("source-pane")
             .debug_selector(|| "File pane".into())
@@ -33,9 +41,7 @@ impl Viewer {
             .child(self.file_contents(cx))
             .when(
                 self.files.tab().and_then(|t| t.preview()).is_none()
-                    && (self.definition_notice.is_some()
-                        || self.blame.is_some()
-                        || self.review.source_worktree.is_some()),
+                    && (notice || blame.is_some() || self.review.source_worktree.is_some()),
                 |pane| pane.child(self.file_attribution(w, cx)),
             )
             .child(
@@ -86,10 +92,10 @@ impl Viewer {
     }
 
     fn file_attribution(&self, w: &Window, cx: &Context<Self>) -> Div {
-        let attribution = if self.definition_notice.is_some() {
+        let attribution = if self.attribution(WorkspaceMode::File).1 {
             self.definition_pill()
         } else {
-            self.attribution_pill(self.review_metadata(w))
+            self.attribution_pill(self.review_metadata(WorkspaceMode::File, w))
                 .debug_selector(|| "File attribution".into())
         }
         .id("file-attribution")
@@ -147,7 +153,10 @@ impl Viewer {
                     tab.image.filter(|b| !self.previews.failed(*b)),
                     |header, blob| {
                         if blob.svg() {
-                            header.child(self.file_svg_toggle(tab.show_text, cx))
+                            header.child(
+                                self.file_svg_toggle(tab.show_text, cx)
+                                    .tab_stop(self.files.enabled),
+                            )
                         } else {
                             self.playback_button(header, location, Pair::single(blob), cx)
                         }
@@ -162,6 +171,7 @@ impl Viewer {
                                     v.open_target(target, cx);
                                 }
                             })
+                            .tab_stop(self.files.enabled)
                             .debug_selector(|| "Open source file".into()),
                         )
                     },
@@ -186,6 +196,11 @@ impl Viewer {
         }
         match &tab.document {
             Some(Document::Text(..)) => {
+                if !self.files.enabled {
+                    return pane.child(div().relative().flex_1().min_h_0().child(
+                        workspace_ui::outgoing_rows(&tab.scroll, |ix| self.source_row(ix, cx)),
+                    ));
+                }
                 let view = cx.entity();
                 let preparing_definition = self
                     .center_match

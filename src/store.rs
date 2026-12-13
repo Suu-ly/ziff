@@ -113,6 +113,52 @@ impl ReviewedFiles {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Animation {
+    Workspace,
+    Floating,
+    Side,
+}
+
+impl Animation {
+    pub const ALL: [Self; 3] = [Self::Workspace, Self::Floating, Self::Side];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Workspace => "Diff / File transitions",
+            Self::Floating => "Floating panels",
+            Self::Side => "Side panels",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct Animations {
+    pub workspace: bool,
+    pub floating: bool,
+    pub side: bool,
+}
+
+impl Default for Animations {
+    fn default() -> Self {
+        Self {
+            workspace: true,
+            floating: true,
+            side: true,
+        }
+    }
+}
+
+impl Animations {
+    pub fn preference(&mut self, kind: Animation) -> &mut bool {
+        match kind {
+            Animation::Workspace => &mut self.workspace,
+            Animation::Floating => &mut self.floating,
+            Animation::Side => &mut self.side,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -122,6 +168,7 @@ pub struct State {
     pub shortcuts: crate::shortcuts::Bindings,
     #[serde(flatten)]
     pub interface_colors: crate::theme::InterfaceColors,
+    pub animations: Animations,
     pub show_line_signs: bool,
     pub show_folder_line_counts: bool,
     pub interface_font: crate::fonts::InterfaceFont,
@@ -146,6 +193,7 @@ impl Default for State {
             shortcuts: Default::default(),
             theme: crate::theme::THEMES[0].into(),
             interface_colors: Default::default(),
+            animations: Default::default(),
             show_line_signs: false,
             show_folder_line_counts: true,
             editor: "Cursor".into(),
