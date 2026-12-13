@@ -351,6 +351,14 @@ impl Palette {
             syntax: [comment, string, keyword, function, ty, constant, property],
         }
     }
+    pub fn warning(&self) -> u32 {
+        readable_ink(
+            if self.dark { 0xffa657 } else { 0xb54b00 },
+            self.dark,
+            |_| self.layer,
+        )
+    }
+
     pub fn note_bg(&self) -> u32 {
         mix(
             self.bg,
@@ -449,6 +457,7 @@ mod tests {
                             (theme.bg, theme.code_text, theme.code_dim)
                         );
                         assert_eq!(palette.syntax, theme.syntax);
+                        assert!(contrast(palette.on_accent, palette.accent) >= 4.5);
                         assert_eq!(
                             (
                                 palette.add_bg,

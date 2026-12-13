@@ -123,7 +123,7 @@ static GRAMMARS: LazyLock<Grammars> = LazyLock::new(|| {
             tree_sitter_json::HIGHLIGHTS_QUERY,
         ),
         (
-            &["html", "htm"][..],
+            &["html", "htm", "svg"][..],
             tree_sitter_html::LANGUAGE,
             tree_sitter_html::HIGHLIGHTS_QUERY,
         ),
@@ -180,7 +180,8 @@ fn language<'a>(
                 return Some(grammar);
             }
             script_language(lines.clone().next())
-                .or_else(|| is_json_container(lines).then_some("json"))?
+                .or_else(|| is_json_container(lines.clone()).then_some("json"))
+                .or_else(|| is_yaml_document(lines).then_some("yaml"))?
         }
     };
     GRAMMARS.get(key)
@@ -193,6 +194,117 @@ fn is_json_container<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> bool {
     }
     let document: String = lines.flat_map(|line| [line, "\n"]).collect();
     serde_json::from_str::<serde::de::IgnoredAny>(&document).is_ok()
+}
+
+pub(crate) fn named_nodes(
+    root: tree_sitter::Node<'_>,
+) -> impl Iterator<Item = tree_sitter::Node<'_>> {
+    let mut cursor = root.walk();
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let n = cursor.node();
+        if !cursor.goto_first_child() {
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        Some(n)
+    })
+    .filter(|node| node.is_named())
+}
+
+fn is_yaml_document<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> bool {
+    if lines
+        .clone()
+        .next()
+        .is_some_and(|line| line.starts_with("#!"))
+    {
+        return false;
+    }
+    let Some(first) = lines
+        .clone()
+        .map(str::trim)
+        .find(|s| !s.is_empty() && !s.starts_with('#'))
+    else {
+        return false;
+    };
+    let marked = first == "---" || first.starts_with("--- ");
+    if first.starts_with(['{', '['])
+        || !(marked || first.starts_with("- ") || first.contains(": ") || first.ends_with(':'))
+    {
+        return false;
+    }
+    let text: String = lines.flat_map(|line| [line, "\n"]).collect();
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_yaml::LANGUAGE.into())
+        .is_err()
+    {
+        return false;
+    }
+    let Some(tree) = parser.parse(&text, None) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return false;
+    }
+    // Empty values are legal YAML, but too easy to confuse with unfinished text.
+    let mut entries = 0;
+    let mut structured = marked;
+    for node in named_nodes(root) {
+        match node.kind() {
+            "document"
+                if !node
+                    .named_children(&mut node.walk())
+                    .any(|n| n.kind() == "block_node") =>
+            {
+                return false;
+            }
+            "block_mapping_pair" => {
+                let (Some(key), Some(value)) = (
+                    node.child_by_field_name("key"),
+                    node.child_by_field_name("value"),
+                ) else {
+                    return false;
+                };
+                let key = &text[key.byte_range()];
+                let value = &text[value.byte_range()];
+                structured |= key.starts_with(char::is_lowercase)
+                    && key
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    && !value.contains(char::is_whitespace);
+                entries += 1;
+            }
+            "block_sequence_item" => {
+                if !node
+                    .named_children(&mut node.walk())
+                    .any(|n| n.kind() != "comment")
+                {
+                    return false;
+                }
+                entries += 1;
+            }
+            "boolean_scalar"
+            | "integer_scalar"
+            | "float_scalar"
+            | "null_scalar"
+            | "flow_sequence"
+            | "flow_mapping"
+            | "block_scalar"
+            | "double_quote_scalar"
+            | "single_quote_scalar" => structured = true,
+            _ => {}
+        }
+    }
+    entries > 1 || (entries == 1 && structured)
 }
 
 fn script_language(first_line: Option<&str>) -> Option<&'static str> {
@@ -208,6 +320,14 @@ fn script_language(first_line: Option<&str>) -> Option<&'static str> {
         interpreter = basename(words.find(|s| !s.starts_with('-') && !s.contains('='))?)?;
     }
     matches!(interpreter.as_str(), "sh" | "bash").then_some("bash")
+}
+
+pub fn highlight_source(file: &File) -> Vec<Tokens> {
+    let Some(config) = language(&file.path, file.lines.iter().map(|line| line.text.as_str()))
+    else {
+        return Vec::new();
+    };
+    highlight_side(Some(config.as_ref()), &file.lines, Side::Source)
 }
 
 pub fn highlight(file: &mut File) {
@@ -548,6 +668,40 @@ mod coverage {
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn unknown_yaml_requires_a_complete_structured_document() {
+        for text in [
+            "# config\n---\nname: app\n...",
+            "a:\n  - b\n  - c",
+            "- one\n- two",
+            "enabled: true",
+            "name: app",
+            "a: [x, y]",
+        ] {
+            assert!(is_yaml_document(text.lines()), "{text}");
+            assert!(Arc::ptr_eq(
+                language(Path::new("data.unusual"), text.lines()).unwrap(),
+                &GRAMMARS["yaml"]
+            ));
+        }
+        for text in [
+            "Note: some prose",
+            "#!/usr/bin/env python\nx: int",
+            "plain text",
+            "a:\n  b:",
+            "a: [x",
+            "a: x\nb: [",
+            "---\nword",
+            "-",
+        ] {
+            assert!(!is_yaml_document(text.lines()), "{text}");
+        }
+        assert!(Arc::ptr_eq(
+            language(Path::new("a.py"), ["a: true"].into_iter()).unwrap(),
+            &GRAMMARS["py"]
+        ));
     }
 
     #[test]

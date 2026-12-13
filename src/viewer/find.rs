@@ -20,13 +20,13 @@ impl Viewer {
             return;
         }
         let (shown, index) = if self.files.enabled {
-            let Some(crate::snapshot::Document::Text(_, index)) =
+            let Some(crate::snapshot::Document::Text(_, data)) =
                 self.files.tab().and_then(|t| t.document.as_ref())
             else {
                 cx.notify();
                 return;
             };
-            (vec![0], index.clone())
+            (vec![0], data.index.clone())
         } else {
             (self.shown.clone(), self.search_index.clone())
         };
@@ -104,11 +104,13 @@ impl Viewer {
         cx.notify();
     }
     fn reveal_hit(&mut self, keep_visible: bool, cx: &mut Context<Self>) {
+        self.cancel_definition();
         let Some(hit) = self.hits.get(self.hit) else {
             return;
         };
         let (file, first, last, side) = (hit.file, hit.first, hit.last, hit.side);
         if self.files.enabled {
+            self.set_file_svg_text(true, cx);
             self.measure_search_hit(first, last, keep_visible);
             cx.notify();
             return;
@@ -187,6 +189,7 @@ impl Viewer {
         self.dismiss_picker(w, cx);
         self.open_swatches = None;
         self.diff_menu = None;
+        self.cancel_definition();
         self.find_open = true;
         self.find_slide.set(true);
         if let Some(text) = &seed {

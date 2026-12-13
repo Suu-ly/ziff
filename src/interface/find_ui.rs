@@ -20,7 +20,7 @@ impl Viewer {
             .enumerate()
             .map(|(index, (title, glyph, flag))| {
                 let selected = self.search_options.enabled(flag);
-                let inner = dp(5. + 9. * self.choices.progress(title, selected));
+                let inner = group_corner(14., self.choices.progress(title, selected));
                 control(title, selected, p)
                     .size(dp(28.))
                     .rounded_l(if index == 0 { dp(14.) } else { inner })

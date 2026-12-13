@@ -1,8 +1,9 @@
 //! A read-only view of one Git tree. Paths come from Git, including symlinks and gitlinks.
 use crate::{
     git::{self, File, Kind, Line},
+    image_preview::Blob,
     motion::ScrollEdge,
-    navigation::FileTree,
+    navigation::{FileTree, PreparedTree},
     search::Index,
     store::Pos,
 };
@@ -10,30 +11,93 @@ use anyhow::{Context, Result};
 use gpui::{FocusHandle, ListAlignment, ListState, px};
 use gpui_component::VirtualListScrollHandle;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
+
+pub const FIRST_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(16);
 
 #[derive(Clone)]
 pub struct Entry {
     pub path: PathBuf,
     oid: String,
-    submodule: bool,
+    kind: EntryKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Regular,
+    Link,
+    Submodule,
+}
+
+// One thread-safe object database per reviewed tree reuses libgit2's pack
+// indexes across file opens. Resolve through commondir for linked worktrees.
+#[derive(Default)]
+struct BlobStore(OnceLock<Option<git2::Odb<'static>>>);
+
+impl BlobStore {
+    fn get(&self, root: &Path) -> Option<&git2::Odb<'static>> {
+        self.0
+            .get_or_init(|| {
+                let repo = git2::Repository::open(root).ok()?;
+                let db = git2::Odb::new().ok()?;
+                db.add_disk_alternate(repo.commondir().join("objects").to_str()?)
+                    .ok()?;
+                Some(db)
+            })
+            .as_ref()
+    }
 }
 
 impl Entry {
+    pub(crate) fn image(&self) -> Option<Blob> {
+        if self.kind != EntryKind::Regular {
+            return None;
+        }
+        Blob::regular(&self.path, &self.oid)
+    }
+
     pub fn name(&self) -> std::borrow::Cow<'_, str> {
         self.path.file_name().unwrap_or_default().to_string_lossy()
     }
+    #[cfg(test)]
     pub fn load(&self, root: &Path) -> Result<Document> {
-        if self.submodule {
-            return Ok(Document::Message(format!("Submodule at {}", self.oid)));
+        let doc = self.read(root, &BlobStore::default())?;
+        doc.highlight();
+        Ok(doc)
+    }
+
+    // Keep the blob borrowed while splitting the source into lines. A fallback
+    // lets Git handle object stores or object formats unsupported by libgit2.
+    fn with_blob<T>(
+        &self,
+        root: &Path,
+        store: &BlobStore,
+        consume: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T> {
+        if let Ok(id) = git2::Oid::from_str(&self.oid)
+            && let Some(db) = store.get(root)
+            && let Ok(blob) = db.read(id)
+            && blob.kind() == git2::ObjectType::Blob
+        {
+            return Ok(consume(blob.data()));
         }
         let bytes = git::git(root, &["cat-file", "blob", &self.oid])?;
-        Ok(Document::from_blob(&self.path, &bytes))
+        Ok(consume(&bytes))
+    }
+    fn read(&self, root: &Path, store: &BlobStore) -> Result<Document> {
+        if self.kind == EntryKind::Submodule {
+            return Ok(Document::Message(format!("Submodule at {}", self.oid)));
+        }
+        // The shared preview cache owns the only read of a raster blob.
+        if self.image().is_some_and(|blob| !blob.svg()) {
+            return Ok(Document::Binary);
+        }
+        self.with_blob(root, store, |bytes| Document::from_blob(&self.path, bytes))
     }
 }
 
@@ -46,7 +110,7 @@ impl Document {
         let Some(text) = text else {
             return Self::Binary;
         };
-        let mut file = File {
+        let file = File {
             path: path.to_owned(),
             before: PathBuf::new(),
             status: ' ',
@@ -70,9 +134,37 @@ impl Document {
                 })
                 .collect(),
         };
-        crate::syntax::highlight(&mut file);
-        let index = Index::new(std::slice::from_ref(&file));
-        Self::Text(file, Arc::new(index))
+        let data = SourceData {
+            index: Arc::new(Index::source(&file)),
+            tokens: OnceLock::new(),
+        };
+        Self::Text(Arc::new(file), Arc::new(data))
+    }
+
+    pub fn needs_highlight(&self) -> bool {
+        matches!(self, Self::Text(_, data) if data.tokens.get().is_none())
+    }
+
+    // Only background workers initialize this cell. Readers never wait on it.
+    pub fn highlight(&self) {
+        if let Self::Text(file, data) = self {
+            data.tokens
+                .get_or_init(|| crate::syntax::highlight_source(file));
+        }
+    }
+}
+
+pub struct SourceData {
+    pub index: Arc<Index>,
+    tokens: OnceLock<Vec<git::Tokens>>,
+}
+
+impl SourceData {
+    pub fn tokens(&self, line: usize) -> &[(std::ops::Range<usize>, usize)] {
+        self.tokens
+            .get()
+            .and_then(|lines| lines.get(line))
+            .map_or(&[], Vec::as_slice)
     }
 }
 
@@ -92,10 +184,35 @@ pub fn entries(root: &Path, commit: &str) -> Result<Vec<Entry>> {
             Ok(Entry {
                 path: OsStr::from_bytes(&record[split + 1..]).into(),
                 oid,
-                submodule: mode == "160000",
+                kind: match mode {
+                    "160000" => EntryKind::Submodule,
+                    "100644" | "100755" => EntryKind::Regular,
+                    _ => EntryKind::Link,
+                },
             })
         })
         .collect()
+}
+
+// Requesting an index is cheap on the UI thread. Only background workers call
+// load, sharing one Git read even if Files opens while a hover is preparing.
+#[derive(Clone, Default)]
+pub struct ListingRequest {
+    revision: (PathBuf, String),
+    expanded: Arc<HashSet<PathBuf>>,
+    result: Arc<OnceLock<Result<Arc<Listing>, String>>>,
+}
+
+impl ListingRequest {
+    pub fn load(&self) -> Result<Arc<Listing>, String> {
+        self.result
+            .get_or_init(|| {
+                entries(&self.revision.0, &self.revision.1)
+                    .map(|entries| Arc::new(Listing::prepare(entries, &self.expanded)))
+                    .map_err(|err| err.to_string())
+            })
+            .clone()
+    }
 }
 
 /// The paths and their indices always belong to the same Git listing.
@@ -103,22 +220,58 @@ pub fn entries(root: &Path, commit: &str) -> Result<Vec<Entry>> {
 pub struct Listing {
     entries: Vec<Entry>,
     by_path: HashMap<PathBuf, usize>,
+    // A definition and Files can both finish the same request. Only the
+    // first installation transfers the tree into the mutable sidebar.
+    tree: Mutex<Option<PreparedTree>>,
+    requests: Mutex<HashMap<usize, Weak<OnceLock<Document>>>>,
+    store: Arc<BlobStore>,
 }
 
-impl From<Vec<Entry>> for Listing {
-    fn from(entries: Vec<Entry>) -> Self {
+impl Listing {
+    fn prepare(entries: Vec<Entry>, expanded: &HashSet<PathBuf>) -> Self {
+        let tree =
+            PreparedTree::from_paths(entries.iter().map(|entry| entry.path.as_path()), expanded);
         let by_path = entries
             .iter()
             .enumerate()
             .map(|(i, entry)| (entry.path.clone(), i))
             .collect();
-        Self { entries, by_path }
+        Self {
+            entries,
+            by_path,
+            tree: Mutex::new(Some(tree)),
+            ..Default::default()
+        }
+    }
+
+    pub fn entry(&self, path: &Path) -> Option<&Entry> {
+        self.entries.get(*self.by_path.get(path)?)
+    }
+
+    // The listing belongs to a single repository and revision. Hold its lock
+    // only while finding the shared cell, never while reading or parsing.
+    pub fn request(&self, path: &Path) -> Option<DocumentRequest> {
+        let i = *self.by_path.get(path)?;
+        let mut requests = self.requests.lock().unwrap();
+        requests.retain(|_, slot| slot.strong_count() > 0);
+        let slot = requests.entry(i).or_default();
+        let result = slot.upgrade().unwrap_or_else(|| {
+            let result = Arc::new(OnceLock::new());
+            *slot = Arc::downgrade(&result);
+            result
+        });
+        Some(DocumentRequest {
+            store: self.store.clone(),
+            entry: self.entries[i].clone(),
+            result,
+        })
     }
 }
 
+#[derive(Clone)]
 pub enum Document {
     Binary,
-    Text(File, Arc<Index>),
+    Text(Arc<File>, Arc<SourceData>),
     Message(String),
 }
 
@@ -131,6 +284,33 @@ pub struct Selection {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TabId(pub usize);
 
+// A definition can point to a tab that Files is still loading. Share the
+// background read, highlighted file and search index for the lifetime of that load.
+#[derive(Clone)]
+pub struct DocumentRequest {
+    store: Arc<BlobStore>,
+    entry: Entry,
+    result: Arc<OnceLock<Document>>,
+}
+
+impl DocumentRequest {
+    pub fn read(&self, root: &Path) -> Document {
+        self.result
+            .get_or_init(|| {
+                self.entry
+                    .read(root, &self.store)
+                    .unwrap_or_else(|e| Document::Message(format!("Could not read file: {e}")))
+            })
+            .clone()
+    }
+    pub fn load(&self, root: &Path) -> Document {
+        let doc = self.read(root);
+        doc.highlight();
+        doc
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct TabLoad {
     generation: u64,
     id: TabId,
@@ -139,21 +319,40 @@ pub struct TabLoad {
 pub struct Tab {
     pub id: TabId,
     pub path: PathBuf,
+    pub image: Option<Blob>,
+    pub show_text: bool,
     pub document: Option<Document>,
-    loading: bool,
+    loading: Option<DocumentRequest>,
     pub scroll: ListState,
     pub selection: Selection,
     pub focus: FocusHandle,
 }
 
 impl Tab {
-    fn new(id: TabId, path: PathBuf, focus: FocusHandle) -> Self {
+    pub fn preview(&self) -> Option<Blob> {
+        self.image.filter(|blob| !blob.svg() || !self.show_text)
+    }
+
+    pub fn set_document(&mut self, document: Document) {
+        let offset = self.scroll.logical_scroll_top();
+        self.scroll.reset(match &document {
+            Document::Text(file, _) => file.lines.len(),
+            _ => 0,
+        });
+        self.scroll.scroll_to(offset);
+        self.document = Some(document);
+        self.loading = None;
+    }
+
+    fn new(id: TabId, entry: &Entry, focus: FocusHandle) -> Self {
         Self {
             id,
-            path,
+            path: entry.path.clone(),
+            image: entry.image(),
+            show_text: false,
             focus,
             document: None,
-            loading: false,
+            loading: None,
             selection: Default::default(),
             scroll: ListState::new(0, ListAlignment::Top, px(128.)),
         }
@@ -166,7 +365,8 @@ pub struct Workspace {
     pub listing: bool,
     pub generation: u64,
     pub error: Option<String>,
-    listing_data: Listing,
+    listing_data: Arc<Listing>,
+    request: ListingRequest,
     pub tree: FileTree,
     pub sidebar: VirtualListScrollHandle,
     pub tree_edge: ScrollEdge,
@@ -174,6 +374,7 @@ pub struct Workspace {
     pub active: Option<usize>,
     next_tab_id: usize,
     tab_indices: HashMap<TabId, usize>,
+    tab_paths: HashMap<PathBuf, TabId>,
     pub diff_selection: Selection,
 }
 
@@ -185,7 +386,8 @@ impl Default for Workspace {
             listing: false,
             generation: 0,
             error: None,
-            listing_data: Listing::default(),
+            listing_data: Default::default(),
+            request: Default::default(),
             tree: Default::default(),
             sidebar: VirtualListScrollHandle::new(),
             tree_edge: Default::default(),
@@ -193,12 +395,16 @@ impl Default for Workspace {
             active: None,
             next_tab_id: 0,
             tab_indices: HashMap::new(),
+            tab_paths: HashMap::new(),
             diff_selection: Default::default(),
         }
     }
 }
 
 impl Workspace {
+    pub fn entry(&self, path: &Path) -> Option<&Entry> {
+        self.listing_data.entry(path)
+    }
     pub fn entries(&self) -> &[Entry] {
         &self.listing_data.entries
     }
@@ -212,10 +418,15 @@ impl Workspace {
     pub fn tab_index(&self, id: TabId) -> Option<usize> {
         self.tab_indices.get(&id).copied()
     }
+    pub fn tab_for_path(&self, path: &Path) -> Option<usize> {
+        self.tab_index(*self.tab_paths.get(path)?)
+    }
     fn reindex_tabs(&mut self) {
         self.tab_indices.clear();
         self.tab_indices
             .extend(self.tabs.iter().enumerate().map(|(ix, t)| (t.id, ix)));
+        self.tab_paths
+            .retain(|_, id| self.tab_indices.contains_key(id));
     }
     pub fn tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active?)
@@ -224,9 +435,19 @@ impl Workspace {
         self.tabs.get_mut(self.active?)
     }
     pub fn text(&self) -> Option<&File> {
-        match self.tab()?.document.as_ref()? {
+        let tab = self.tab()?;
+        if tab.preview().is_some() {
+            return None;
+        }
+        match tab.document.as_ref()? {
             Document::Text(file, _) => Some(file),
             Document::Binary | Document::Message(_) => None,
+        }
+    }
+    pub fn tokens(&self, line: usize) -> &[(std::ops::Range<usize>, usize)] {
+        match self.tab().and_then(|t| t.document.as_ref()) {
+            Some(Document::Text(_, data)) => data.tokens(line),
+            _ => &[],
         }
     }
     pub fn activate(&mut self, index: usize) {
@@ -235,11 +456,19 @@ impl Workspace {
         }
     }
     pub fn open_new(&mut self, path: &Path, append: bool, focus: FocusHandle) {
+        if let Some(i) = self.tab_for_path(path) {
+            self.activate(i);
+            return;
+        }
         let id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
-        let tab = Tab::new(id, path.to_owned(), focus);
+        let Some(entry) = self.entry(path) else {
+            return;
+        };
+        let tab = Tab::new(id, entry, focus);
         let index = if let Some(i) = self.active.filter(|_| !append) {
             self.tab_indices.remove(&self.tabs[i].id);
+            self.tab_paths.remove(&self.tabs[i].path);
             self.tabs[i] = tab;
             i
         } else {
@@ -247,20 +476,25 @@ impl Workspace {
             self.tabs.len() - 1
         };
         self.tab_indices.insert(id, index);
+        self.tab_paths.insert(path.to_owned(), id);
         self.activate(index);
     }
-    pub fn start_load(&mut self) -> Option<(TabLoad, Entry)> {
+    pub fn request_document(&self, path: &Path) -> Option<DocumentRequest> {
+        self.listing_data.request(path)
+    }
+
+    pub fn start_load(&mut self) -> Option<(TabLoad, DocumentRequest)> {
         let tab = self.tab()?;
-        if self.listing || tab.loading || tab.document.is_some() {
+        if self.listing || tab.loading.is_some() || tab.document.is_some() {
             return None;
         }
         let request = TabLoad {
             generation: self.generation,
             id: tab.id,
         };
-        let entry = self.listing_data.entries[self.active_entry_index()?].clone();
-        self.tab_mut()?.loading = true;
-        Some((request, entry))
+        let document = self.request_document(&tab.path)?;
+        self.tab_mut()?.loading = Some(document.clone());
+        Some((request, document))
     }
     pub fn finish_load(&mut self, request: TabLoad, document: Document) -> Option<usize> {
         if self.generation != request.generation {
@@ -268,15 +502,14 @@ impl Workspace {
         }
         let index = self.tab_index(request.id)?;
         let tab = &mut self.tabs[index];
-        let offset = tab.scroll.logical_scroll_top();
-        tab.scroll.reset(match &document {
-            Document::Text(file, _) => file.lines.len(),
-            _ => 0,
-        });
-        tab.scroll.scroll_to(offset);
-        tab.document = Some(document);
-        tab.loading = false;
+        tab.loading.as_ref()?;
+        tab.set_document(document);
         Some(index)
+    }
+    pub fn active_load(&self, request: TabLoad) -> bool {
+        self.enabled
+            && self.generation == request.generation
+            && self.tab().is_some_and(|t| t.id == request.id)
     }
     pub fn close(&mut self, index: usize) {
         self.tabs.remove(index);
@@ -291,6 +524,27 @@ impl Workspace {
             })
         });
     }
+    pub fn request_listing(&mut self, revision: &(PathBuf, String)) -> ListingRequest {
+        if &self.request.revision != revision
+            || self.request.result.get().is_some_and(Result::is_err)
+        {
+            self.request = ListingRequest {
+                revision: revision.clone(),
+                expanded: if self
+                    .revision
+                    .as_ref()
+                    .is_some_and(|(root, _)| root == &revision.0)
+                {
+                    self.tree.expanded_folders()
+                } else {
+                    Default::default()
+                },
+                ..Default::default()
+            };
+        }
+        self.request.clone()
+    }
+
     pub fn begin_listing(&mut self, revision: (PathBuf, String)) {
         if self
             .revision
@@ -299,6 +553,7 @@ impl Workspace {
         {
             self.tabs.clear();
             self.tab_indices.clear();
+            self.tab_paths.clear();
             self.active = None;
             self.tree = FileTree::default();
         }
@@ -306,26 +561,34 @@ impl Workspace {
         self.revision = Some(revision);
         self.listing = true;
         self.error = None;
-        self.listing_data = Listing::default();
-        self.tree.update_paths(std::iter::empty());
+        self.listing_data = Default::default();
+        self.tree.install(PreparedTree::default());
         for tab in &mut self.tabs {
             tab.document = None;
-            tab.loading = false;
+            tab.image = None;
+            tab.loading = None;
             tab.selection = Default::default();
         }
     }
-    pub fn accept(&mut self, listing: Listing) {
+    pub fn accept(&mut self, listing: impl Into<Arc<Listing>>) {
+        let listing = listing.into();
+        let Some(tree) = listing.tree.lock().unwrap().take() else {
+            return;
+        };
         self.listing = false;
+        self.error = None;
         let active = self.tab().map(|t| t.id);
         self.tabs.retain(|t| listing.by_path.contains_key(&t.path));
+        for tab in &mut self.tabs {
+            tab.image = listing.entry(&tab.path).and_then(Entry::image);
+        }
         self.reindex_tabs();
         self.active = active.and_then(|id| self.tab_index(id)).or_else(|| {
             self.active
                 .filter(|_| !self.tabs.is_empty())
                 .map(|i| i.min(self.tabs.len() - 1))
         });
-        self.tree
-            .update_paths(listing.entries.iter().map(|e| e.path.as_path()));
+        self.tree.install(tree);
         self.listing_data = listing;
     }
 }
@@ -335,15 +598,15 @@ mod tests {
     use super::*;
 
     fn listing(paths: &[&str]) -> Listing {
-        paths
+        let entries = paths
             .iter()
             .map(|path| Entry {
                 path: PathBuf::from(path),
                 oid: String::new(),
-                submodule: false,
+                kind: EntryKind::Regular,
             })
-            .collect::<Vec<_>>()
-            .into()
+            .collect();
+        Listing::prepare(entries, &Default::default())
     }
 
     #[gpui::test]
@@ -355,18 +618,24 @@ mod tests {
         let (first, _) = files.start_load().unwrap();
         files.open_new(Path::new("b/same.rs"), true, focus());
         let (second, entry) = files.start_load().unwrap();
-        assert_eq!(entry.path, Path::new("b/same.rs"));
+        let for_definition = files.request_document(Path::new("b/same.rs")).unwrap();
+        assert!(Arc::ptr_eq(&entry.result, &for_definition.result));
+        assert_eq!(entry.entry.path, Path::new("b/same.rs"));
 
         files.activate(0);
         assert_eq!(files.tab().unwrap().id, first.id);
         files.open_new(Path::new("c.rs"), false, focus());
         assert_eq!(files.tabs.len(), 2);
+        assert_eq!(files.tab_for_path(Path::new("a/same.rs")), None);
+        assert_eq!(files.tab_for_path(Path::new("c.rs")), Some(0));
         assert_eq!(files.tab_index(first.id), None);
         assert_eq!(files.finish_load(first, Document::Binary), None);
         let (replaced, _) = files.start_load().unwrap();
         files.close(0);
         assert_eq!(files.active, Some(0));
         assert_eq!(files.tab_index(second.id), Some(0));
+        assert_eq!(files.tab_for_path(Path::new("b/same.rs")), Some(0));
+        assert_eq!(files.tab_for_path(Path::new("c.rs")), None);
         assert_eq!(files.finish_load(second, Document::Binary), Some(0));
 
         files.open_new(Path::new("c.rs"), true, focus());
@@ -383,18 +652,28 @@ mod tests {
         for path in ["a/same.rs", "b/same.rs"] {
             files.open_new(Path::new(path), true, cx.update(|cx| cx.focus_handle()));
         }
-        let (old, _) = files.start_load().unwrap();
+        let (old, prior) = files.start_load().unwrap();
         files.begin_listing(("repo".into(), "new".into()));
         assert!(files.start_load().is_none());
         files.accept(listing(&["b/same.rs", "c.rs"]));
         assert_eq!(files.active, Some(0));
         assert_eq!(files.tabs.len(), 1);
+        let path = Path::new("b/same.rs");
+        assert_eq!(files.tab_for_path(Path::new("a/same.rs")), None);
+        assert_eq!(files.tab_for_path(path), Some(0));
+        let prefetched = files.request_document(path).unwrap();
+        assert!(!Arc::ptr_eq(&prior.result, &prefetched.result));
         let (current, entry) = files.start_load().unwrap();
+        assert!(Arc::ptr_eq(&entry.result, &prefetched.result));
         assert_eq!(old.id, current.id);
-        assert_eq!(entry.path, Path::new("b/same.rs"));
+        assert_eq!(entry.entry.path, Path::new("b/same.rs"));
         assert_eq!(files.finish_load(old, Document::Binary), None);
-        assert!(files.tab().unwrap().loading);
+        assert!(files.tab().unwrap().loading.is_some());
         assert_eq!(files.finish_load(current, Document::Binary), Some(0));
+        let weak = Arc::downgrade(&entry.result);
+        drop(entry);
+        drop(prefetched);
+        assert!(weak.upgrade().is_none());
 
         files.begin_listing(("another-repo".into(), "new".into()));
         assert!(files.tabs.is_empty());

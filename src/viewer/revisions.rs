@@ -2,6 +2,95 @@ use super::*;
 use crate::history;
 use std::ops::Range;
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct HistoryKey {
+    repo: PathBuf,
+    branch: String,
+    tip: String,
+    default: Option<git::DefaultBranch>,
+}
+
+impl HistoryKey {
+    fn new(review: &Review, side: RefSide) -> Self {
+        let branch = side.name(review);
+        let tip = review
+            .refs
+            .iter()
+            .find(|r| r.name == branch)
+            .map_or(branch, |r| r.tip.as_str());
+        Self {
+            repo: review.root.clone(),
+            branch: branch.into(),
+            tip: tip.into(),
+            default: review.default_branch.clone(),
+        }
+    }
+    fn prepare(&self) -> anyhow::Result<PreparedHistory> {
+        let history =
+            history::history_at(&self.repo, &self.branch, &self.tip, self.default.as_ref())?;
+        let count = history.commits.len();
+        Ok(PreparedHistory {
+            order: std::iter::once(count).chain(0..count).collect(),
+            commits: history.commits.into(),
+            tip: history.tip,
+            notice: history.notice,
+        })
+    }
+}
+
+struct PreparedHistory {
+    commits: Arc<[history::Commit]>,
+    tip: history::Commit,
+    notice: Option<String>,
+    order: Arc<[usize]>,
+}
+
+struct CachedHistory {
+    history: PreparedHistory,
+    sizes: Rc<Vec<Size<Pixels>>>,
+    counts: Rc<HashMap<usize, Option<(usize, usize)>>>,
+    loading_counts: bool,
+}
+
+impl CachedHistory {
+    fn apply(&self, picker: &mut FilePicker, query: &str, pin: Option<&str>) {
+        picker.loading_history = false;
+        picker.commits = self.history.commits.clone();
+        picker.branch_tip = Some(self.history.tip.clone());
+        picker.default_results = self.history.order.clone();
+        picker.history_message = self.history.notice.clone();
+        picker.row_sizes = self.sizes.clone();
+        picker.counts.clone_from(&self.counts);
+        picker.loading_counts = self.loading_counts;
+        picker.search_commits(query);
+        if query.is_empty()
+            && let Some(sha) = pin
+            && let Some(i) = picker.commits.iter().position(|commit| commit.sha == sha)
+        {
+            picker.selected = i + 1;
+            picker.scroll.scroll_to_item(i + 1, ScrollStrategy::Center);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Histories {
+    generation: usize,
+    pending: HashSet<HistoryKey>,
+    ready: std::collections::VecDeque<(HistoryKey, CachedHistory)>,
+}
+
+impl Histories {
+    fn get(&mut self, key: &HistoryKey) -> Option<&mut CachedHistory> {
+        let index = self.ready.iter().position(|(k, _)| k == key)?;
+        if index != 0 {
+            let entry = self.ready.remove(index)?;
+            self.ready.push_front(entry);
+        }
+        Some(&mut self.ready[0].1)
+    }
+}
+
 impl Viewer {
     pub fn pick_revision(&mut self, kind: PickerKind, w: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_diff_menu(w, cx);
@@ -20,7 +109,6 @@ impl Viewer {
             return;
         }
         self.open_swatches = None;
-        self.picker_generation += 1;
         let mut picker = FilePicker::new(Some(self.segment_focus[segment].clone()));
         picker.zoom = self.state.zoom;
         picker.kind = kind;
@@ -30,8 +118,13 @@ impl Viewer {
                 &self.ui.branches
             }
             PickerKind::Commit(side) => {
-                picker.loading_history = true;
-                self.load_history(side, cx);
+                let key = HistoryKey::new(&self.review, side);
+                if let Some(cached) = self.histories.get(&key) {
+                    cached.apply(&mut picker, "", side.pin(&self.review.pins));
+                } else {
+                    picker.loading_history = true;
+                    self.load_history(key, cx);
+                }
                 &self.ui.commits
             }
             PickerKind::Files => unreachable!(),
@@ -46,45 +139,105 @@ impl Viewer {
         cx.notify();
     }
 
-    fn load_history(&mut self, side: RefSide, cx: &mut Context<Self>) {
-        let root = self.review.root.clone();
-        let branch = side.name(&self.review).to_owned();
-        let generation = self.picker_generation;
-        let default = self.review.default_branch.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { history::branch_history(&root, &branch, default.as_ref()) });
+    #[cfg(test)]
+    pub(crate) fn prepared_histories(&self) -> usize {
+        self.histories.ready.len()
+    }
+
+    pub(super) fn schedule_histories(&mut self, cx: &mut Context<Self>) {
+        self.histories.generation += 1;
+        let generation = self.histories.generation;
+        let keys =
+            [RefSide::Source, RefSide::Target].map(|side| HistoryKey::new(&self.review, side));
+        self.histories.ready.retain(|(k, _)| {
+            k.repo == self.review.root
+                && k.default == self.review.default_branch
+                && self
+                    .review
+                    .refs
+                    .iter()
+                    .any(|r| r.name == k.branch && r.tip == k.tip)
+        });
+        let delay = cx.background_executor().timer(Duration::from_millis(200));
+        cx.spawn(async move |this, cx| {
+            delay.await;
+            let _ = this.update(cx, |v, cx| {
+                if generation == v.histories.generation {
+                    for key in keys {
+                        v.load_history(key, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn active_history(&self, key: &HistoryKey) -> Option<RefSide> {
+        let PickerKind::Commit(side) = self.picker.as_ref()?.kind else {
+            return None;
+        };
+        (HistoryKey::new(&self.review, side) == *key).then_some(side)
+    }
+
+    fn load_history(&mut self, key: HistoryKey, cx: &mut Context<Self>) {
+        if self.histories.get(&key).is_some() || !self.histories.pending.insert(key.clone()) {
+            return;
+        }
+        let request = key.clone();
+        let zoom = self.state.zoom;
+        let work = cx.background_executor().spawn(async move {
+            request.prepare().map(|history| {
+                let sizes = FilePicker::sizes(
+                    PickerKind::Commit(RefSide::Source),
+                    zoom,
+                    history.order.len(),
+                );
+                (history, sizes)
+            })
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |v, cx| {
-                let Some(picker) = &mut v.picker else {
-                    return;
-                };
-                if generation != v.picker_generation || picker.kind != PickerKind::Commit(side) {
+                v.histories.pending.remove(&key);
+                if ![RefSide::Source, RefSide::Target]
+                    .iter()
+                    .any(|&s| HistoryKey::new(&v.review, s) == key)
+                {
                     return;
                 }
-                picker.loading_history = false;
+                let side = v.active_history(&key);
                 match result {
-                    Ok(history) => {
-                        picker.commits = history.commits;
-                        picker.branch_tip = Some(history.tip);
-                        picker.history_message = history.notice;
-                        let query = v.ui.commits.read(cx).value();
-                        picker.search_commits(&query);
-                        if query.is_empty()
-                            && let Some(sha) = side.pin(&v.review.pins)
-                            && let Some(i) = picker
-                                .results
-                                .iter()
-                                .position(|&id| picker.commit_choice(id).pinned_sha == Some(sha))
+                    Ok((history, sizes)) => {
+                        let cached = CachedHistory {
+                            history,
+                            sizes: sizes.into(),
+                            counts: Default::default(),
+                            loading_counts: false,
+                        };
+                        if let Some(side) = side
+                            && let Some(picker) = &mut v.picker
                         {
-                            picker.selected = i;
-                            picker.scroll.scroll_to_item(i, ScrollStrategy::Center);
+                            cached.apply(
+                                picker,
+                                &v.ui.commits.read(cx).value(),
+                                side.pin(&v.review.pins),
+                            );
+                        }
+                        v.histories.ready.push_front((key, cached));
+                        v.histories.ready.truncate(4);
+                    }
+                    Err(e) => {
+                        if side.is_some()
+                            && let Some(picker) = &mut v.picker
+                        {
+                            picker.loading_history = false;
+                            picker.history_message = Some(format!("Could not load history: {e}"));
                         }
                     }
-                    Err(e) => picker.history_message = Some(format!("Could not load history: {e}")),
                 }
-                cx.notify();
+                if side.is_some() {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -94,8 +247,10 @@ impl Viewer {
         let Some(picker) = &mut self.picker else {
             return;
         };
-        let kind = picker.kind;
-        if !matches!(kind, PickerKind::Commit(_)) || picker.loading_counts {
+        let PickerKind::Commit(side) = picker.kind else {
+            return;
+        };
+        if picker.loading_counts {
             return;
         }
         let mut requested = HashSet::new();
@@ -112,7 +267,10 @@ impl Viewer {
             return;
         }
         picker.loading_counts = true;
-        let generation = self.picker_generation;
+        let key = HistoryKey::new(&self.review, side);
+        if let Some(cached) = self.histories.get(&key) {
+            cached.loading_counts = true;
+        }
         let root = self.review.root.clone();
         let counts = cx.background_executor().spawn(async move {
             workset
@@ -123,12 +281,18 @@ impl Viewer {
         cx.spawn(async move |this, cx| {
             let counts = counts.await;
             let _ = this.update(cx, |v, cx| {
-                if let Some(picker) = &mut v.picker
-                    && generation == v.picker_generation
-                    && picker.kind == kind
-                {
+                let visible = v.active_history(&key).is_some();
+                let Some(cached) = v.histories.get(&key) else {
+                    return;
+                };
+                cached.loading_counts = false;
+                if visible && let Some(picker) = &mut v.picker {
+                    picker.counts = Default::default();
+                }
+                Rc::make_mut(&mut cached.counts).extend(counts);
+                if visible && let Some(picker) = &mut v.picker {
                     picker.loading_counts = false;
-                    picker.counts.extend(counts);
+                    picker.counts = cached.counts.clone();
                     cx.notify();
                 }
             });

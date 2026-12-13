@@ -14,6 +14,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
 pub const TREE_ROW_HEIGHT: f32 = 32.;
@@ -60,66 +61,33 @@ pub struct TreeRow {
     pub entry: Entry,
 }
 
+/// Transferable tree contents. The GPUI list handle is created only at installation.
 #[derive(Default)]
-pub struct FileTree {
-    pub show_whitespace: bool,
-    zoom: crate::zoom::Zoom,
-    pub matches: Vec<usize>,
-    pub rows: Vec<TreeRow>,
+pub struct PreparedTree {
+    matches: Vec<usize>,
+    rows: Vec<TreeRow>,
     visible_files: HashMap<usize, usize>,
-    pub row_sizes: Rc<Vec<Size<Pixels>>>,
-    pub matching_count: usize,
     root: Directory,
-    toggled_folders: HashSet<PathBuf>,
-    initially_closed: bool,
 }
 
-impl FileTree {
-    pub fn set_zoom(&mut self, zoom: crate::zoom::Zoom) {
-        if self.zoom != zoom {
-            self.zoom = zoom;
-            self.row_sizes = Default::default();
-            self.flatten();
-        }
-    }
-    pub fn update(&mut self, files: &[File], shown: &[usize], note_file: Option<usize>) {
-        self.root = Directory::default();
-        self.matching_count = shown.len();
-        self.matches = displayed_files(shown, note_file).into_owned();
-        for &id in &self.matches {
-            let f = &files[id];
-            let temporarily_revealed = Some(id) == note_file && shown.binary_search(&id).is_err();
-            let contribution = if !temporarily_revealed && !f.binary {
-                let (added, removed) = f.counts(self.show_whitespace);
-                LineCounts { added, removed }
-            } else {
-                LineCounts::default()
-            };
-            self.root.insert(id, &f.path, contribution);
-        }
-        self.flatten();
-    }
-    pub fn update_paths<'a>(&mut self, paths: impl Iterator<Item = &'a Path>) {
-        self.initially_closed = true;
-        self.root = Directory::default();
-        self.matches.clear();
+impl PreparedTree {
+    pub fn from_paths<'a>(
+        paths: impl Iterator<Item = &'a Path>,
+        expanded: &HashSet<PathBuf>,
+    ) -> Self {
+        let mut tree = Self::default();
         for (i, path) in paths.enumerate() {
-            self.root.insert(i, path, LineCounts::default());
-            self.matches.push(i);
+            tree.root.insert(i, path, LineCounts::default());
+            tree.matches.push(i);
         }
-        self.matching_count = self.matches.len();
-        self.flatten();
+        tree.flatten(expanded, true);
+        tree
     }
 
-    fn flatten(&mut self) {
+    fn flatten(&mut self, toggled: &HashSet<PathBuf>, initially_closed: bool) {
         self.rows.clear();
-        self.root.flatten(
-            Path::new(""),
-            0,
-            &self.toggled_folders,
-            self.initially_closed,
-            &mut self.rows,
-        );
+        self.root
+            .flatten(Path::new(""), 0, toggled, initially_closed, &mut self.rows);
         self.visible_files.clear();
         self.visible_files
             .extend(
@@ -131,8 +99,68 @@ impl FileTree {
                         Entry::Directory { .. } => None,
                     }),
             );
-        if self.row_sizes.len() != self.rows.len() {
-            let mut sizes = vec![size(px(0.), self.zoom.px(TREE_ROW_HEIGHT)); self.rows.len()];
+    }
+}
+
+#[derive(Default)]
+pub struct FileTree {
+    pub show_whitespace: bool,
+    zoom: crate::zoom::Zoom,
+    pub row_sizes: Rc<Vec<Size<Pixels>>>,
+    pub matching_count: usize,
+    contents: PreparedTree,
+    toggled_folders: Arc<HashSet<PathBuf>>,
+    initially_closed: bool,
+}
+
+impl FileTree {
+    pub fn rows(&self) -> &[TreeRow] {
+        &self.contents.rows
+    }
+    pub fn matches(&self) -> &[usize] {
+        &self.contents.matches
+    }
+    pub fn expanded_folders(&self) -> Arc<HashSet<PathBuf>> {
+        self.toggled_folders.clone()
+    }
+    pub fn set_zoom(&mut self, zoom: crate::zoom::Zoom) {
+        if self.zoom != zoom {
+            self.zoom = zoom;
+            self.row_sizes = Default::default();
+            self.update_sizes();
+        }
+    }
+    pub fn update(&mut self, files: &[File], shown: &[usize], note_file: Option<usize>) {
+        self.contents.root = Directory::default();
+        self.matching_count = shown.len();
+        self.contents.matches = displayed_files(shown, note_file).into_owned();
+        for &id in &self.contents.matches {
+            let f = &files[id];
+            let temporarily_revealed = Some(id) == note_file && shown.binary_search(&id).is_err();
+            let contribution = if !temporarily_revealed && !f.binary {
+                let (added, removed) = f.counts(self.show_whitespace);
+                LineCounts { added, removed }
+            } else {
+                LineCounts::default()
+            };
+            self.contents.root.insert(id, &f.path, contribution);
+        }
+        self.flatten();
+    }
+    pub fn install(&mut self, contents: PreparedTree) {
+        self.initially_closed = true;
+        self.matching_count = contents.matches.len();
+        self.contents = contents;
+        self.update_sizes();
+    }
+    fn flatten(&mut self) {
+        self.contents
+            .flatten(&self.toggled_folders, self.initially_closed);
+        self.update_sizes();
+    }
+    fn update_sizes(&mut self) {
+        if self.row_sizes.len() != self.rows().len() {
+            let mut sizes = vec![size(px(0.), self.zoom.px(TREE_ROW_HEIGHT)); self.rows().len()];
             if let Some(last) = sizes.last_mut() {
                 last.height += self.zoom.px(TREE_BOTTOM_GAP);
             }
@@ -141,29 +169,31 @@ impl FileTree {
     }
 
     pub fn toggle(&mut self, dir: &Path) {
-        if !self.toggled_folders.remove(dir) {
-            self.toggled_folders.insert(dir.to_owned());
+        let toggled = Arc::make_mut(&mut self.toggled_folders);
+        if !toggled.remove(dir) {
+            toggled.insert(dir.to_owned());
         }
         self.flatten();
     }
 
     pub fn visible_row(&self, id: usize) -> Option<usize> {
-        self.visible_files.get(&id).copied()
+        self.contents.visible_files.get(&id).copied()
     }
 
     pub fn reveal(&mut self, id: usize, path: &Path) -> Option<usize> {
         if let Some(row) = self.visible_row(id) {
             return Some(row);
         }
-        if self.matches.binary_search(&id).is_err() {
+        if self.matches().binary_search(&id).is_err() {
             return None;
         }
         let mut changed = false;
+        let toggled = Arc::make_mut(&mut self.toggled_folders);
         for parent in path.ancestors().skip(1) {
             changed |= if self.initially_closed {
-                self.toggled_folders.insert(parent.to_owned())
+                toggled.insert(parent.to_owned())
             } else {
-                self.toggled_folders.remove(parent)
+                toggled.remove(parent)
             };
         }
         if changed {
@@ -293,13 +323,14 @@ pub struct FilePicker {
     pub zoom: crate::zoom::Zoom,
     pub edge: crate::motion::ScrollEdge,
     pub kind: PickerKind,
-    pub commits: Vec<Commit>,
+    pub commits: Arc<[Commit]>,
+    pub default_results: Arc<[usize]>,
     pub branch_tip: Option<Commit>,
     pub loading_history: bool,
     pub history_message: Option<String>,
-    pub counts: HashMap<usize, Option<(usize, usize)>>,
+    pub counts: Rc<HashMap<usize, Option<(usize, usize)>>>,
     pub loading_counts: bool,
-    pub results: Vec<usize>,
+    pub results: Arc<[usize]>,
     pub selected: usize,
     pub return_focus: Option<FocusHandle>,
     pub scroll: gpui_component::VirtualListScrollHandle,
@@ -311,13 +342,14 @@ impl FilePicker {
         Self {
             zoom: Default::default(),
             kind: PickerKind::Files,
-            commits: Vec::new(),
+            commits: Default::default(),
+            default_results: Default::default(),
             branch_tip: None,
             loading_history: false,
             history_message: None,
-            counts: HashMap::new(),
+            counts: Default::default(),
             loading_counts: false,
-            results: vec![],
+            results: Default::default(),
             selected: 0,
             edge: Default::default(),
             return_focus,
@@ -373,15 +405,7 @@ impl FilePicker {
     pub fn search_commits(&mut self, query: &str) {
         let query = query.trim();
         if query.is_empty() {
-            let count = self.commits.len();
-            self.set_results(
-                self.branch_tip
-                    .is_some()
-                    .then_some(count)
-                    .into_iter()
-                    .chain(0..count)
-                    .collect(),
-            );
+            self.reset_results(self.default_results.clone());
             return;
         }
         let pattern = Pattern::new(
@@ -428,6 +452,9 @@ impl FilePicker {
         }));
     }
     fn set_results(&mut self, results: Vec<usize>) {
+        self.reset_results(results.into());
+    }
+    fn reset_results(&mut self, results: Arc<[usize]>) {
         self.results = results;
         self.selected = 0;
         self.measure();
@@ -437,14 +464,25 @@ impl FilePicker {
     pub fn measure(&mut self) {
         let length = self.results.len();
         let height = self.zoom.px(self.kind.row_height());
-        let mut sizes = vec![gpui::size(px(0.), height); length];
+        if self.row_sizes.len() == length
+            && self.row_sizes.first().is_none_or(|s| {
+                s.height == height + self.zoom.px(if length == 1 { 16. } else { 8. })
+            })
+        {
+            return;
+        }
+        self.row_sizes = Self::sizes(self.kind, self.zoom, length).into();
+    }
+
+    pub fn sizes(kind: PickerKind, zoom: crate::zoom::Zoom, length: usize) -> Vec<Size<Pixels>> {
+        let mut sizes = vec![gpui::size(px(0.), zoom.px(kind.row_height())); length];
         if let Some(first) = sizes.first_mut() {
-            first.height += self.zoom.px(8.);
+            first.height += zoom.px(8.);
         }
         if let Some(last) = sizes.last_mut() {
-            last.height += self.zoom.px(8.);
+            last.height += zoom.px(8.);
         }
-        self.row_sizes = sizes.into();
+        sizes
     }
     pub fn step(&mut self, delta: isize) {
         self.selected = self

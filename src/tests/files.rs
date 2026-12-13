@@ -24,7 +24,10 @@ fn click(cx: &mut VisualTestContext, id: &'static str, shift: bool) {
 fn sidebar_reveal_tracks_visible_rows_through_collapses() {
     let mut tree = crate::navigation::FileTree::default();
     let path = Path::new("a/b/same.rs");
-    tree.update_paths([path, Path::new("a/other.rs"), Path::new("root.rs")].into_iter());
+    tree.install(crate::navigation::PreparedTree::from_paths(
+        [path, Path::new("a/other.rs"), Path::new("root.rs")].into_iter(),
+        &Default::default(),
+    ));
     assert_eq!(tree.visible_row(0), None);
     assert_eq!(tree.visible_row(2), Some(1));
     assert_eq!(tree.reveal(0, path), Some(2));
@@ -34,8 +37,190 @@ fn sidebar_reveal_tracks_visible_rows_through_collapses() {
     assert_eq!(tree.visible_row(2), Some(3));
     assert_eq!(tree.reveal(0, path), Some(2));
     assert_eq!(tree.reveal(0, path), Some(2));
-    tree.update_paths(std::iter::empty());
+    tree.install(Default::default());
     assert_eq!(tree.reveal(0, path), None);
+}
+
+#[gpui::test]
+fn diff_guides_skip_the_selected_and_hovered_files(cx: &mut gpui::TestAppContext) {
+    check_indent_guides(cx, false);
+}
+
+#[gpui::test]
+fn files_guides_skip_the_selected_file_and_hovered_folder(cx: &mut gpui::TestAppContext) {
+    check_indent_guides(cx, true);
+}
+
+fn check_indent_guides(cx: &mut gpui::TestAppContext, files: bool) {
+    let repo = repository();
+    let root = repo.path();
+    fs::write(root.join("base.txt"), "base").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "topic"]);
+    fs::create_dir_all(root.join("src/nested")).unwrap();
+    for name in ["a", "b", "nested/c", "nested/d"] {
+        fs::write(root.join(format!("src/{name}.rs")), "fn sample() {}").unwrap();
+    }
+    commit(root, "nested files");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            if files {
+                v.switch_view(true, w, cx);
+                v.open_snapshot_file(Path::new("src/a.rs"), true, cx);
+                v.files.tree.toggle(Path::new("src/nested"));
+            } else {
+                v.jump(0, None, cx);
+            }
+        })
+    });
+    cx.run_until_parked();
+    // Directories are sorted first. The nested children occupy rows 2 and 3,
+    // followed by the selected a.rs at row 4 and b.rs at row 5.
+    let hovered = if files {
+        "folder-src/nested"
+    } else {
+        "sidebar-1"
+    };
+    let point = cx.debug_bounds(hovered).unwrap().center();
+    cx.simulate_mouse_move(point, None, Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tree-guide-4-0").is_none());
+    assert_eq!(cx.debug_bounds("tree-guide-1-0").is_none(), files);
+    assert_eq!(cx.debug_bounds("tree-guide-5-0").is_some(), files);
+    let first = cx.debug_bounds("tree-guide-2-1").unwrap();
+    let next = cx.debug_bounds("tree-guide-3-1").unwrap();
+    assert_eq!(first.left(), next.left());
+    assert_eq!(first.bottom(), next.top());
+    assert_eq!(
+        first.left() - cx.debug_bounds("tree-guide-2-0").unwrap().left(),
+        px(8.)
+    );
+}
+
+#[gpui::test]
+fn hidden_tree_prepares_once_per_source_and_preserves_expansion(cx: &mut gpui::TestAppContext) {
+    let repo = repository();
+    let root = repo.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "fn a() {}").unwrap();
+    commit(root, "base");
+    run(root, &["branch", "alternate"]);
+    run(root, &["switch", "-qc", "topic"]);
+    fs::write(root.join("src/b.rs"), "fn b() {}").unwrap();
+    commit(root, "source");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let (generation, sizes) = cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(!v.files.enabled && !v.files.listing && v.files.tabs.is_empty());
+            assert_eq!(v.files.tree.matching_count, 2);
+            assert_eq!(v.files.tree.visible_row(1), None);
+            v.files.tree.toggle(Path::new("src"));
+            let sizes = v.files.tree.row_sizes.clone();
+            v.reload("topic".into(), "alternate".into(), cx);
+            (v.files.generation, sizes)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.review.target, "alternate");
+        assert_eq!(v.files.generation, generation);
+        assert!(std::rc::Rc::ptr_eq(&sizes, &v.files.tree.row_sizes));
+    });
+    fs::write(root.join("src/c.rs"), "fn c() {}").unwrap();
+    commit(root, "next source");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.reload("topic".into(), "main".into(), cx)));
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            assert!(!v.files.enabled && v.files.tabs.is_empty());
+            assert_eq!(v.files.generation, generation + 1);
+            assert_eq!(v.files.tree.visible_row(2), Some(3));
+            let ready = v.files.tree.row_sizes.clone();
+            v.switch_view(true, w, cx);
+            assert!(!v.files.listing && std::rc::Rc::ptr_eq(&ready, &v.files.tree.row_sizes));
+        })
+    });
+}
+
+#[gpui::test]
+fn slow_highlighting_keeps_the_same_readable_document(cx: &mut gpui::TestAppContext) {
+    use std::{sync::Arc, time::Duration};
+    let repo = repository();
+    let path = Path::new("slow.rs");
+    fs::write(repo.path().join(path), "fn old() {}").unwrap();
+    commit(repo.path(), "base");
+    run(repo.path(), &["switch", "-qc", "topic"]);
+    let content: String = (0..200).map(|i| format!("fn item_{i}() {{}}\n")).collect();
+    fs::write(repo.path().join(path), content).unwrap();
+    commit(repo.path(), "source");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| view.update(cx, |v, cx| v.switch_view(true, w, cx)));
+    cx.run_until_parked();
+
+    let (resume, gate) = async_channel::bounded(1);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.highlight_gate = Some(gate);
+            v.open_snapshot_file(path, true, cx);
+        })
+    });
+    cx.run_until_parked();
+    let pane = cx.debug_bounds("File pane").unwrap();
+    let spinner = cx.debug_bounds("File spinner").unwrap();
+    assert_eq!(pane.center().x, spinner.center().x);
+    assert_eq!(
+        pane.center().y + px(crate::cards::HEADER_HEIGHT / 2.),
+        spinner.center().y
+    );
+
+    cx.executor().advance_clock(Duration::from_millis(15));
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).files.text().is_none()));
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    let file = cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.files.tokens(0).is_empty());
+            assert_eq!(v.files.text().unwrap().lines[0].text, "fn item_0() {}");
+            v.search("item_99()", false, cx);
+            let Some(Document::Text(file, _)) = &v.files.tab().unwrap().document else {
+                panic!()
+            };
+            file.clone()
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert_eq!(v.hits.len(), 1);
+            v.document_scroll().scroll_to(ListOffset {
+                item_ix: 90,
+                offset_in_item: px(0.),
+            });
+            let at = Pos {
+                file: 0,
+                line: 99,
+                side: Side::Source,
+                byte: 3,
+            };
+            v.selection = Some((at, Pos { byte: 10, ..at }));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    resume.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(std::ptr::eq(Arc::as_ptr(&file), v.files.text().unwrap()));
+        assert!(!v.files.tokens(0).is_empty());
+        assert_eq!(v.document_scroll().logical_scroll_top().item_ix, 90);
+        assert_eq!(v.hits.len(), 1);
+        let (a, b) = v.selection.unwrap();
+        assert_eq!(&file.lines[a.line].text[a.byte..b.byte], "item_99");
+    });
 }
 
 #[gpui::test]
@@ -166,7 +351,7 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
         assert!(
             v.files
                 .tree
-                .rows
+                .rows()
                 .iter()
                 .all(|r| !matches!(r.entry, Entry::Directory { expanded: true, .. }))
         );
@@ -304,7 +489,7 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
         let file = v.files.text().unwrap();
         assert_eq!(file.path, Path::new("a/same.rs"));
         assert_eq!(file.lines[1].text, "fn stable() {}");
-        assert!(!file.lines[1].tokens.is_empty());
+        assert!(!v.files.tokens(1).is_empty());
     });
     check_cached_file_tabs(cx, &view);
     check_file_tab_keys(cx, &view);
@@ -847,4 +1032,275 @@ fn source_tree_reads_links_and_submodules_without_following_them() {
     assert!(
         matches!(entries[1].load(root).unwrap(),Document::Message(msg) if msg == format!("Submodule at {oid}"))
     );
+}
+
+#[gpui::test]
+fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
+    use crate::lsp::{LanguageAdapter, install::Status};
+    use std::time::{Duration, Instant};
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    run(root, &["init", "-qb", "main"]);
+    run(root, &["config", "user.name", "Reviewer"]);
+    run(root, &["config", "user.email", "review@example.invalid"]);
+    run(root, &["config", "commit.gpgsign", "false"]);
+    fs::write(root.join("target.ts"), "const answer = 42;").unwrap();
+    let mut far = vec![String::from("const value = 1;"); 180];
+    far[110] = format!("{}answer", "wrapped ".repeat(50));
+    fs::write(root.join("far.ts"), far.join("\n")).unwrap();
+    fs::write(root.join("other.ts"), "const answer = 43;").unwrap();
+    fs::write(root.join("main.ts"), "answer;\nconst other = 1;\n").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "topic"]);
+    fs::write(root.join("main.ts"), "answer;\nconst other = 2;\n").unwrap();
+    commit(root, "source");
+    fs::write(root.join("target.ts"), "local edit").unwrap();
+
+    let data = tempfile::tempdir().unwrap();
+    let tools = crate::lsp::tests::mock_server(data.path());
+    let log = data.path().join("mock-server.log");
+    State {
+        repo: root.into(),
+        ..Default::default()
+    }
+    .save(data.path())
+    .unwrap();
+    cx.update(|cx| {
+        crate::fonts::register(cx).unwrap();
+        gpui_component::init(cx);
+        crate::bind_review_keys(cx);
+    });
+    let mut view = None;
+    let (_, cx) = cx.add_window_view(|w, cx| {
+        let v = cx.new(|cx| Viewer::new(data.path().into(), w, cx));
+        v.read(cx).language_servers[&LanguageAdapter::TypeScript]
+            .clone()
+            .update(cx, |s, _| s.status = Status::Ready(tools));
+        view = Some(v.clone());
+        gpui_component::Root::new(v, w, cx)
+    });
+    let view = view.unwrap();
+    cx.simulate_resize(size(px(1220.), px(700.)));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert!(!log.exists(), "starting a server before the warmup delay");
+    let command = Modifiers {
+        platform: true,
+        ..Default::default()
+    };
+    let point = |cx: &mut VisualTestContext, id| {
+        let b = cx.debug_bounds(id).unwrap();
+        gpui::point(b.left() + px(3.), b.center().y)
+    };
+    let base = point(cx, "code-0-1-base");
+    let right_click = |cx: &mut VisualTestContext, point| {
+        cx.simulate_mouse_down(point, gpui::MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(point, gpui::MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+    };
+    right_click(cx, base);
+    assert!(cx.debug_bounds("Context Go to Definition").is_none());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.simulate_mouse_move(base, None, command);
+    cx.simulate_click(base, command);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.definition_underline(0, 1, Side::Base).is_none());
+        assert!(!v.files.enabled && v.selection.is_none() && v.blame.is_none());
+    });
+    assert!(
+        !fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("textDocument/definition")
+    );
+    let source = point(cx, "code-0-1-source");
+    right_click(cx, source);
+    assert!(cx.debug_bounds("Context Go to Definition").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.simulate_mouse_move(source, None, command);
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if cx.update(|_, cx| view.read(cx).definition_underline(0, 1, Side::Source)) == Some(0..6) {
+            break;
+        }
+        assert!(Instant::now() < until, "No definition preview");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.executor().advance_clock(Duration::from_millis(40));
+    cx.simulate_mouse_move(source + gpui::point(px(9.), px(0.)), None, command);
+    cx.executor().advance_clock(Duration::from_millis(34));
+    cx.run_until_parked();
+    assert!(!cx.update(|_, cx| view.read(cx).has_prefetched_definition()));
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.has_prefetched_definition());
+        assert!(!v.definition_pending() && v.definition_notice.is_none());
+        assert!(!v.files.enabled && v.files.tabs.is_empty());
+        assert!(!v.files.listing && !v.files.entries().is_empty());
+        assert!(v.selection.is_none());
+    });
+    cx.simulate_click(source, command);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.files.enabled);
+        assert_eq!(v.files.tabs.len(), 1);
+        assert_eq!(v.files.text().unwrap().lines[0].text, "const answer = 42;");
+        let (start, end) = v.selection.unwrap();
+        assert_eq!((start.line, start.byte, end.byte), (0, 6, 12));
+    });
+    assert_eq!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .matches("textDocument/definition")
+            .count(),
+        1
+    );
+
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.switch_view(false, w, cx);
+            v.switch_layout(false, cx);
+        })
+    });
+    cx.run_until_parked();
+    let deleted = point(cx, "code-0-2-base");
+    cx.simulate_click(deleted, command);
+    cx.run_until_parked();
+    assert!(!cx.update(|_, cx| view.read(cx).files.enabled));
+    let added = point(cx, "code-0-3-source");
+    cx.simulate_click(added, command);
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if cx.debug_bounds("Definition choices").is_some() {
+            break;
+        }
+        assert!(Instant::now() < until, "No definition picker");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.update(|_, cx| {
+        assert!(!view.read(cx).has_prefetched_definition());
+        let choices = view.read(cx).definition_choices().unwrap();
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].path, Path::new("target.ts"));
+        assert_eq!(choices[1].path, Path::new("other.ts"));
+    });
+    let picker = cx.debug_bounds("Definition choices").unwrap();
+    let choice = cx.debug_bounds("definition-choice-0").unwrap();
+    assert_eq!(picker.right() - choice.right(), px(8.));
+    click(cx, "definition-choice-0", false);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.files.enabled);
+        assert_eq!(v.files.tabs.len(), 1);
+        assert_eq!(v.files.tab().unwrap().path, Path::new("target.ts"));
+        assert!(v.definition_choices().is_none());
+    });
+    assert_eq!(
+        fs::read_to_string(log)
+            .unwrap()
+            .matches("textDocument/definition")
+            .count(),
+        2
+    );
+
+    // A context action must use the pointer over this file, even with a selection.
+    let at = point(cx, "code-0-0-source");
+    right_click(cx, at);
+    click(cx, "Context Go to Definition", false);
+    let until = Instant::now() + Duration::from_secs(4);
+    while !cx.update(|_, cx| view.read(cx).definition_notice.is_some()) {
+        assert!(Instant::now() < until, "missing no-definition feedback");
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.review.source_worktree = Some(root.into());
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("Definition notice").is_some());
+    cx.executor().advance_clock(Duration::from_millis(4100));
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).definition_notice.is_none()));
+    assert!(cx.debug_bounds("File attribution").is_some());
+
+    use crate::lsp::{Definition, Position};
+    let jump = |path: &str| Definition {
+        path: path.into(),
+        range: Position {
+            line: 110,
+            utf16: 400,
+        }..Position {
+            line: 110,
+            utf16: 406,
+        },
+    };
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.switch_view(false, w, cx);
+            v.open_definition(jump("missing.ts"), w, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            assert!(!v.files.enabled && v.definition_notice.is_some());
+            v.open_definition(jump("far.ts"), w, cx);
+            assert!(v.definition_pending() && !v.files.enabled);
+            v.jump(0, None, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.files.enabled && !v.definition_pending());
+        assert_eq!(v.files.tabs.len(), 1);
+    });
+    for width in [1000., 850.] {
+        cx.simulate_resize(size(px(width), px(630.)));
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.change_zoom(1, w, cx);
+                v.file_frames = Some(vec![]);
+                v.open_definition(jump("far.ts"), w, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| w.draw(cx).clear());
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.files.enabled);
+                assert_eq!(v.files.tabs.len(), 2);
+                assert_eq!(v.files.tab().unwrap().path, Path::new("far.ts"));
+                assert_eq!(v.selected_code().as_deref(), Some("answer"));
+                let offset = v.document_scroll().logical_scroll_top();
+                assert!(offset.item_ix > 90 && offset.item_ix <= 110, "{offset:?}");
+                let frames = v.file_frames.take().unwrap();
+                assert!(!frames.is_empty());
+                for frame in &frames {
+                    let (id, frame) = frame.expect("showed a loading frame before the destination");
+                    assert_eq!(id, v.files.tab().unwrap().id);
+                    assert!(
+                        frame.item_ix == offset.item_ix
+                            && (frame.offset_in_item - offset.offset_in_item).abs() < px(1.),
+                        "unexpected jump {frames:?} to {offset:?}"
+                    );
+                }
+                v.switch_view(false, w, cx);
+            })
+        });
+        cx.run_until_parked();
+    }
 }

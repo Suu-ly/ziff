@@ -1,4 +1,5 @@
 mod files;
+mod svg;
 use super::{
     git::{self, Kind},
     store::*,
@@ -25,6 +26,50 @@ fn commit(root: &Path, message: &str) {
     run(root, &["add", "--all"]);
     run(root, &["commit", "--quiet", "-m", message]);
 }
+fn repository() -> tempfile::TempDir {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    run(root, &["init", "-qb", "main"]);
+    run(root, &["config", "user.name", "Reviewer"]);
+    run(root, &["config", "user.email", "review@example.invalid"]);
+    run(root, &["config", "commit.gpgsign", "false"]);
+    repo
+}
+
+fn open_view<'a>(
+    repo: &impl AsRef<Path>,
+    cx: &'a mut gpui::TestAppContext,
+) -> (
+    tempfile::TempDir,
+    gpui::Entity<crate::viewer::Viewer>,
+    &'a mut gpui::VisualTestContext,
+) {
+    use crate::viewer::Viewer;
+    use gpui::{prelude::*, px, size};
+    let data = tempfile::tempdir().unwrap();
+    State {
+        repo: repo.as_ref().into(),
+        ..Default::default()
+    }
+    .save(data.path())
+    .unwrap();
+    cx.update(|cx| {
+        crate::fonts::register(cx).unwrap();
+        gpui_component::init(cx);
+        crate::bind_review_keys(cx);
+    });
+    let mut view = None;
+    let (_, cx) = cx.add_window_view(|w, cx| {
+        let v = cx.new(|cx| Viewer::new(data.path().into(), w, cx));
+        view = Some(v.clone());
+        gpui_component::Root::new(v, w, cx)
+    });
+    let view = view.unwrap();
+    cx.simulate_resize(size(px(1220.), px(900.)));
+    cx.run_until_parked();
+    (data, view, cx)
+}
+
 #[test]
 fn branch_picker_keeps_local_and_remote_groups_in_recency_order() {
     use crate::navigation::FilePicker;
@@ -666,7 +711,7 @@ fn folder_line_counts_follow_review_filters_and_note_reveals() {
         changed("src/hidden.spec.ts", 109, 8),
     ];
     let folders = |tree: &FileTree| {
-        tree.rows
+        tree.rows()
             .iter()
             .filter_map(|row| match &row.entry {
                 Entry::Directory { path, counts, .. } => {
@@ -684,15 +729,15 @@ fn folder_line_counts_follow_review_filters_and_note_reveals() {
         [("src".into(), 8, 10), ("src/nested/api".into(), 5, 9)]
     );
     tree.toggle(Path::new("src"));
-    assert_eq!(tree.rows[0].depth, 0);
+    assert_eq!(tree.rows()[0].depth, 0);
     assert_eq!(folders(&tree), [("src".into(), 8, 10)]);
     tree.toggle(Path::new("src"));
     assert_eq!(tree.matching_count, 4);
-    assert!(tree.matches.contains(&4));
+    assert!(tree.matches().contains(&4));
 
     tree.update(&files, &[0], Some(3));
     assert_eq!(tree.matching_count, 1);
-    assert_eq!(tree.matches, [0, 3]);
+    assert_eq!(tree.matches(), [0, 3]);
     assert_eq!(
         folders(&tree),
         [("src".into(), 5, 2), ("src/nested/api".into(), 5, 2)]
@@ -820,9 +865,27 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     assert!(cx.update(|_, cx| !view.read(cx).collapsed.contains(&0)));
     click(cx, "Filters");
     finish_transition(cx, crate::motion::FILTER_DURATION);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.reviewed_slide.is_open());
+        for (i, slide) in v.preset_slides.iter().enumerate() {
+            assert_eq!(slide.is_open(), !v.state.presets[i]);
+            assert!(!slide.moving());
+        }
+    });
+    for visible in [true, false] {
+        click(cx, PRESETS[0].0);
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.preset_slides[0].is_open(), visible);
+            assert_eq!(!v.state.presets[0], visible);
+            assert_eq!(State::load(data.path()).unwrap().presets, v.state.presets);
+        });
+    }
     click(cx, "Reviewed files");
     cx.update(|_, cx| {
         let v = view.read(cx);
+        assert!(!v.reviewed_slide.is_open());
         assert_eq!(v.shown, [1, 2]);
         assert_eq!(v.tree.matching_count, 2);
         assert!(!v.rows.iter().any(|row| row.file() == 0));
@@ -852,7 +915,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
             v.anchors();
             v.go_to_note(0, w, cx);
             assert!(v.rows.contains(&crate::viewer::Row::Header(0)));
-            assert!(v.tree.matches.contains(&0));
+            assert!(v.tree.matches().contains(&0));
             assert!(!v.shown.contains(&0));
             assert_eq!(v.tree.matching_count, 2);
             v.delete_note(0, cx);
@@ -981,6 +1044,8 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
             cx.dispatch_action(edit::ShowShortcuts);
             cx.run_until_parked();
             let row = cx.debug_bounds("Bind Toggle Review Notes").unwrap();
+            let shortcuts = cx.debug_bounds("Shortcut panel").unwrap();
+            assert_eq!(shortcuts.right() - row.right(), px(8. * factor));
             let keycap = cx
                 .debug_bounds("Shortcut keys Toggle Review Notes")
                 .unwrap();
@@ -1322,7 +1387,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     click(cx, "Source commit");
     cx.update(|_, cx| {
         let picker = view.read(cx).picker.as_ref().unwrap();
-        assert_eq!(picker.results, [0]);
+        assert_eq!(&*picker.results, &[0]);
         assert!(picker.history_message.is_some());
         assert!(picker.commit_choice(0).pinned_sha.is_none());
     });
@@ -1523,7 +1588,17 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     let pane = cx.debug_bounds("Diff pane").unwrap();
     let last_line = cx.debug_bounds("code-2-79-source").unwrap();
-    assert!(last_line.bottom() <= pane.bottom() - px(20.));
+    assert!(last_line.bottom() <= pane.bottom() - px(crate::cards::CARD_BOTTOM));
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        let end = v.scroll.bounds_for_item(v.rows.len() - 1).unwrap();
+        assert_eq!(end.size.height, px(crate::cards::CARD_BOTTOM));
+        assert_eq!(
+            v.visible_cards(pane).last().unwrap().bounds.bottom(),
+            pane.bottom()
+        );
+        assert_eq!(crate::cards::CARD_RADIUS, 20.);
+    });
     assert_eq!(
         cx.update(|_, cx| {
             let v = view.read(cx);
@@ -1992,8 +2067,10 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         cx.debug_bounds("Repository row").unwrap(),
         cx.debug_bounds("Change").unwrap(),
     );
-    click(cx, "macOS System");
+    let servers = cx.debug_bounds("Language server group-kotlin-lsp").unwrap();
+    assert!(servers.bottom() < cx.debug_bounds("Google Sans").unwrap().top());
     for name in [
+        "macOS System",
         "JetBrains Mono",
         "Monokai",
         "Accent color Follow code theme",
@@ -2277,7 +2354,17 @@ fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
         (heading.left(), heading.right())
     );
     assert_eq!(last.left() - panel.left(), px(12.));
+    let filter_track = cx.debug_bounds("filters-bar").unwrap();
+    let tree_track = cx.debug_bounds("tree-bar").unwrap();
+    assert_eq!(filter_track.left(), tree_track.left());
+    assert_eq!(filter_track.right(), tree_track.right());
+    assert_eq!(filter_track.size.width, px(8.));
     assert_eq!(panel.right() - last.right(), px(12.));
+    assert_eq!(filter_track.left(), panel.right());
+    assert_eq!(
+        filter_track.right(),
+        cx.debug_bounds("Resize sidebar").unwrap().left()
+    );
     cx.simulate_resize(size(px(850.), px(540.)));
     cx.run_until_parked();
     let position = cx.debug_bounds("Filter options").unwrap().center();
@@ -2289,10 +2376,29 @@ fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
         });
         cx.run_until_parked();
         assert_eq!(
-            cx.update(|_, cx| view.read(cx).filter_edge.scrolled()),
+            cx.update(|_, cx| view.read(cx).filter_scroll.offset().y < px(0.)),
             scrolled
         );
     }
+    let track = cx.debug_bounds("filters-bar").unwrap();
+    // Grab the part of the hitbox inside the filter panel's empty padding.
+    let grab = point(track.left() - px(3.), track.top() + px(12.));
+    cx.simulate_mouse_move(grab, None, Default::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_down(grab, MouseButton::Left, Default::default());
+    let end = point(grab.x, track.bottom() - px(2.));
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.resize_start.is_none());
+        assert!(v.filter_scroll.max_offset().height > px(0.));
+        assert_eq!(
+            -v.filter_scroll.offset().y,
+            v.filter_scroll.max_offset().height
+        );
+    });
+    cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
     cx.simulate_resize(size(px(1220.), px(800.)));
     cx.run_until_parked();
     click(cx, "Filters");
@@ -2383,7 +2489,7 @@ fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
     });
     let handle = cx.debug_bounds("Resize sidebar").unwrap();
     let indicator = cx.debug_bounds("Resize indicator").unwrap();
-    assert_eq!(indicator.center(), handle.center());
+    assert_eq!(indicator.origin, handle.origin);
     assert_eq!(indicator.size, size(px(2.), handle.size.height));
     let resize = handle.center();
     let target = point(resize.x + px(48.), resize.y);
@@ -2439,7 +2545,12 @@ fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
         assert_eq!(panel.top(), document.top());
         assert_eq!(px(width) - panel.right(), px(12.));
         assert_eq!(panel.bottom(), document.bottom());
+        let gutter = cx.debug_bounds("Diff gutter").unwrap();
+        assert_eq!(gutter.size.width, px(12.));
+        assert_eq!(gutter.left(), document.right());
+        assert_eq!(gutter.bottom(), document.bottom());
         if name == "Docked panel" {
+            assert_eq!(gutter.right(), panel.left());
             assert_eq!(panel.left() - document.right(), px(12.));
         }
         assert_eq!(
@@ -2474,7 +2585,7 @@ fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
     cx.simulate_input("odzn");
     cx.run_until_parked();
     assert_eq!(
-        cx.update(|_, cx| view.read(cx).picker.as_ref().unwrap().results.clone()),
+        cx.update(|_, cx| view.read(cx).picker.as_ref().unwrap().results.to_vec()),
         vec![1]
     );
     cx.simulate_keystrokes("escape");
@@ -2489,7 +2600,7 @@ fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
         let v = view.read(cx);
         assert!(v.picker.is_none());
         assert_eq!(v.active_file, Some(0));
-        assert!(v.tree.matches.contains(&0));
+        assert!(v.tree.matches().contains(&0));
     });
     let original = cx.update(|_, cx| {
         view.update(cx, |v, cx| {
@@ -2547,7 +2658,7 @@ fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
     assert!(cx.update(|_, cx| {
         view.read(cx)
             .tree
-            .rows
+            .rows()
             .iter()
             .all(|r| !matches!(r.entry, crate::navigation::Entry::File(0)))
     }));
@@ -2567,7 +2678,7 @@ fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
     assert!(cx.update(|_, cx| {
         view.read(cx)
             .tree
-            .rows
+            .rows()
             .iter()
             .any(|r| matches!(r.entry, crate::navigation::Entry::File(0)))
     }));
@@ -2974,7 +3085,7 @@ fn check_tree_bottom_edge(
             assert!((bounds.bottom() - w.viewport_size().height).abs() <= px(0.5));
             let index = v
                 .tree
-                .rows
+                .rows()
                 .iter()
                 .position(|r| matches!(r.entry, Entry::File(28)))
                 .unwrap();
@@ -3007,7 +3118,8 @@ fn check_tree_bottom_edge(
         let last = cx.debug_bounds(selector).unwrap();
         assert_eq!(last.size.height, px(TREE_ROW_HEIGHT));
         assert_eq!(bounds.bottom() - last.bottom(), px(8.));
-        let before = cx.update(|_, cx| (view.read(cx).active_file, view.read(cx).tree.rows.len()));
+        let before =
+            cx.update(|_, cx| (view.read(cx).active_file, view.read(cx).tree.rows().len()));
         cx.simulate_click(
             point(last.center().x, last.bottom() + px(4.)),
             Default::default(),
@@ -3015,7 +3127,7 @@ fn check_tree_bottom_edge(
         cx.run_until_parked();
         assert_eq!(
             before,
-            cx.update(|_, cx| (view.read(cx).active_file, view.read(cx).tree.rows.len()))
+            cx.update(|_, cx| (view.read(cx).active_file, view.read(cx).tree.rows().len()))
         );
     };
     check_last(cx, "sidebar-39");
@@ -3061,7 +3173,7 @@ fn an_existing_shortcut_keeps_command_d_after_upgrade() {
 #[gpui::test]
 fn narrow_file_trees_scroll_only_vertically(cx: &mut gpui::TestAppContext) {
     use crate::viewer::Viewer;
-    use gpui::{ScrollDelta, ScrollWheelEvent, point, prelude::*, px, size};
+    use gpui::{MouseButton, ScrollDelta, ScrollWheelEvent, point, prelude::*, px, size};
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
     run(root, &["init", "-qb", "main"]);
@@ -3135,6 +3247,10 @@ fn narrow_file_trees_scroll_only_vertically(cx: &mut gpui::TestAppContext) {
         let bounds = cx.update(|_, cx| view.read(cx).tree_scroll().bounds());
         let before = cx.debug_bounds(row).unwrap();
         assert_eq!(before.size.width, bounds.size.width);
+        let track = cx.debug_bounds("tree-bar").unwrap();
+        let content = if files { "tracked-name-0" } else { "counts-0" };
+        let label = cx.debug_bounds(content).unwrap();
+        assert!(label.right() < track.left());
         for (dx, dy) in [(-120., 0.), (-120., -12.)] {
             let old = cx.update(|_, cx| view.read(cx).tree_scroll().offset());
             cx.simulate_event(ScrollWheelEvent {
@@ -3146,6 +3262,106 @@ fn narrow_file_trees_scroll_only_vertically(cx: &mut gpui::TestAppContext) {
             let new = cx.update(|_, cx| view.read(cx).tree_scroll().offset());
             assert_eq!(new, point(px(0.), old.y + px(dy)));
             assert_eq!(cx.debug_bounds(row).unwrap().left(), before.left());
+            assert_eq!(cx.debug_bounds(content).unwrap().right(), label.right());
+        }
+    }
+    // Check the shared scrollbar alignment at every zoom and both sidebar width limits.
+    cx.simulate_resize(size(px(2200.), px(950.)));
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            while v.state.zoom.stepped(-1) != v.state.zoom {
+                v.change_zoom(-1, w, cx);
+            }
+            v.switch_view(false, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    let scale = cx.update(|w, _| w.scale_factor());
+    let filters = cx.debug_bounds("Filters").unwrap();
+    cx.simulate_click(filters.center(), Default::default());
+    finish_transition(cx, crate::motion::FILTER_DURATION);
+    loop {
+        for width in [220., 540.] {
+            for files in [true, false] {
+                let zoom = cx.update(|w, cx| {
+                    view.update(cx, |v, cx| {
+                        v.state.sidebar_width = width;
+                        v.switch_view(files, w, cx);
+                        v.tree_scroll()
+                            .base_handle()
+                            .set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                        v.state.zoom
+                    })
+                });
+                cx.run_until_parked();
+                let track = cx.debug_bounds("tree-bar").unwrap();
+                let divider = cx.debug_bounds("Resize sidebar").unwrap();
+                let indicator = cx.debug_bounds("Resize indicator").unwrap();
+                let pane = cx
+                    .debug_bounds(if files { "File pane" } else { "Diff pane" })
+                    .unwrap();
+                let row = cx
+                    .debug_bounds(if files { "tracked-0" } else { "sidebar-0" })
+                    .unwrap();
+                let label = cx
+                    .debug_bounds(if files { "tracked-name-0" } else { "counts-0" })
+                    .unwrap();
+                // GPUI rounds layout edges to physical pixels at fractional zoom.
+                let snapped = |points| (zoom.px(points) * scale).round() / scale;
+                assert!(label.right() <= track.right() - zoom.px(12.));
+                assert_eq!(track.size.width, snapped(8.));
+                assert_eq!(track.right(), divider.left());
+                assert_eq!(indicator.origin, divider.origin);
+                assert_eq!(indicator.size, size(snapped(2.), divider.size.height));
+                assert_eq!(row.right(), track.left());
+                if !files {
+                    assert_eq!(row.right() - label.right(), snapped(8.));
+                    let filter = cx.debug_bounds("Filter options").unwrap();
+                    let filter_track = cx.debug_bounds("filters-bar").unwrap();
+                    assert_eq!(filter.right(), row.right());
+                    assert_eq!(filter_track.left(), track.left());
+                    assert_eq!(filter_track.right(), track.right());
+                }
+                assert_eq!(divider.size.width, snapped(12.));
+                assert_eq!(divider.right(), pane.left());
+                if width == 220. {
+                    let drag = |cx: &mut gpui::VisualTestContext, from, to| {
+                        cx.simulate_mouse_move(from, None, Default::default());
+                        cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+                        cx.simulate_mouse_move(to, Some(MouseButton::Left), Default::default());
+                        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+                        cx.run_until_parked();
+                    };
+                    cx.simulate_event(ScrollWheelEvent {
+                        position: row.center(),
+                        delta: ScrollDelta::Pixels(point(px(0.), -zoom.px(4.))),
+                        ..Default::default()
+                    });
+                    cx.run_until_parked();
+                    let thumb = point(track.center().x, track.top() + zoom.px(12.));
+                    drag(cx, thumb, point(thumb.x, track.bottom() - px(2.)));
+                    let offset = cx.update(|_, cx| view.read(cx).tree_scroll().offset());
+                    assert!(offset.y < -zoom.px(4.));
+                    let grip = point(indicator.center().x, thumb.y);
+                    drag(cx, grip, point(grip.x + zoom.px(20.), grip.y));
+                    cx.update(|_, cx| {
+                        let v = view.read(cx);
+                        assert!((v.state.sidebar_width - 240.).abs() < 0.001);
+                        assert_eq!(v.tree_scroll().offset(), offset);
+                    });
+                }
+            }
+        }
+        let changed = cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                let before = v.state.zoom;
+                v.change_zoom(1, w, cx);
+                v.state.zoom != before
+            })
+        });
+        if !changed {
+            break;
         }
     }
 }
@@ -3202,6 +3418,14 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
     let view = view.unwrap();
     cx.simulate_resize(size(px(850.), px(540.)));
     cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(199));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).prepared_histories()), 0);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).prepared_histories()), 2);
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.tree.toggle(Path::new("src/module39"));
@@ -3224,7 +3448,7 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
         assert_eq!(v.active_file, Some(39));
         assert!(
             v.tree
-                .rows
+                .rows()
                 .iter()
                 .any(|r| matches!(r.entry, Entry::File(39)))
         );
@@ -3303,6 +3527,31 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
         px(0.)
     );
     assert!(!cx.update(|_, cx| view.read(cx).tree_edge.scrolled()));
+    let tree = cx.update(|_, cx| view.read(cx).sidebar_scroll.bounds());
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: tree.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-12.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let track = cx.debug_bounds("tree-bar").unwrap();
+    let start = gpui::point(track.left() - px(3.), tree.top() + px(12.));
+    let end = gpui::point(start.x, tree.bottom() - px(2.));
+    cx.simulate_mouse_move(start, None, Default::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(end, Some(gpui::MouseButton::Left), Default::default());
+    cx.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(tree, v.sidebar_scroll.bounds());
+        assert_eq!(
+            -v.sidebar_scroll.offset().y,
+            v.sidebar_scroll.max_offset().height
+        );
+        assert_eq!(v.active_file, Some(39));
+    });
     for (width, height) in [(850., 540.), (1440., 900.)] {
         cx.simulate_resize(size(px(width), px(height)));
         cx.run_until_parked();
@@ -3405,6 +3654,7 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
                 let bounds = cx
                     .debug_bounds(Box::leak(id.clone().into_boxed_str()))
                     .expect("last result is painted");
+                assert_eq!(popup.right() - bounds.right(), px(8.));
                 assert!(
                     (bounds.bottom() + px(8.) - popup.bottom()).abs() <= px(1.),
                     "{id} {bounds:?} {popup:?}"
@@ -3438,6 +3688,8 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
         for keyboard in [true, false] {
             click(cx, "Source");
             click(cx, "Source commit");
+            let cached_history =
+                cx.update(|_, cx| view.read(cx).picker.as_ref().unwrap().commits.clone());
             // Hold the initial history state for a frame independently of Git's speed.
             cx.update(|_, cx| {
                 view.update(cx, |v, cx| {
@@ -3512,6 +3764,7 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
             }
             cx.run_until_parked();
             let last = cx.debug_bounds("commit-10").unwrap();
+            assert_eq!(popup.right() - last.right(), px(8.));
             assert!((last.bottom() + px(8.) - popup.bottom()).abs() <= px(1.));
             let search = cx.debug_bounds("Picker search").unwrap();
             cx.update(|_, cx| {
@@ -3531,6 +3784,19 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
                 let review = &view.read(cx).review;
                 assert_eq!(review.pins.source.as_ref(), Some(&sha));
                 assert_eq!(review.head, sha);
+            });
+            cx.update(|w, cx| {
+                view.update(cx, |v, cx| {
+                    let kind =
+                        crate::navigation::PickerKind::Commit(crate::navigation::RefSide::Source);
+                    v.pick_revision(kind, w, cx);
+                    let p = v.picker.as_ref().unwrap();
+                    assert!(!p.loading_history);
+                    assert!(std::sync::Arc::ptr_eq(&p.commits, &cached_history));
+                    assert_eq!(p.selected, 11);
+                    assert_eq!(p.counts.get(&10), Some(&Some((40 * 42, 0))));
+                    v.pick_revision(kind, w, cx);
+                })
             });
             click(cx, "Source");
             cx.simulate_keystrokes("enter");
@@ -3569,6 +3835,13 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
         assert_ne!(review.head, previous);
         assert_eq!(review.pins.target.as_ref(), Some(&pinned));
         assert_eq!(review.base, pinned);
+    });
+    click(cx, "Source commit");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        let p = v.picker.as_ref().unwrap();
+        assert_eq!(p.branch_tip.as_ref().unwrap().sha, v.review.head);
+        assert_eq!(p.commits[0].subject, "new tip");
     });
 }
 
@@ -3961,7 +4234,7 @@ fn folded_context_and_persisted_annotation(cx: &mut gpui::TestAppContext) {
         cx.update(|_, cx| {
             let v = view.read(cx);
             assert_eq!(v.note_file, Some(0));
-            assert_eq!(v.tree.matches, [0]);
+            assert_eq!(v.tree.matches(), [0]);
             assert_eq!(v.tree.matching_count, 0);
             assert_eq!(v.active_file, Some(0));
             assert!(!v.shown.contains(&0));
@@ -4028,7 +4301,7 @@ fn folded_context_and_persisted_annotation(cx: &mut gpui::TestAppContext) {
         cx.update(|w, cx| {
             view.update(cx, |v, cx| {
                 v.go_to_note(1, w, cx);
-                assert_eq!(v.tree.matches, [1]);
+                assert_eq!(v.tree.matches(), [1]);
                 assert!(!v.rows.contains(&Row::Header(0)));
                 assert!(v.anchors[2].is_none());
                 let loc = v.state.notes[2].location(&v.review, v.anchors[2]);
@@ -4226,7 +4499,7 @@ fn whitespace_changes_in_both_layouts(cx: &mut gpui::TestAppContext) {
             assert!(v.shown.contains(&index(name)), "{name}");
         }
         let only = index("only.ts");
-        assert!(!v.shown.contains(&only) && !v.tree.matches.contains(&only));
+        assert!(!v.shown.contains(&only) && !v.tree.matches().contains(&only));
         let mixed = index("mixed.ts");
         let f = &v.review.files[mixed];
         let d = f.compact.as_ref().unwrap();
@@ -4281,7 +4554,7 @@ fn whitespace_changes_in_both_layouts(cx: &mut gpui::TestAppContext) {
         cx.simulate_click(toggle.center(), Default::default());
         cx.run_until_parked();
         assert!(State::load(data.path()).unwrap().show_whitespace);
-        assert!(cx.update(|_, cx| view.read(cx).tree.matches.contains(&only)));
+        assert!(cx.update(|_, cx| view.read(cx).tree.matches().contains(&only)));
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse("space").unwrap(),
         });
@@ -4299,11 +4572,11 @@ fn whitespace_changes_in_both_layouts(cx: &mut gpui::TestAppContext) {
             v.anchors();
             v.go_to_note(v.state.notes.len()-1,w,cx);
             assert!(v.rows.iter().any(|r|matches!(r, Row::Code(f,a,b) if *f==only && (a==&Some(first)||b==&Some(first)))));
-            assert!(v.tree.matches.contains(&only) && !v.shown.contains(&only));
+            assert!(v.tree.matches().contains(&only) && !v.shown.contains(&only));
             let other = v.review.files[only].lines.iter().position(|l|l.new==Some(3)).unwrap();
             assert!(!v.projection(only).unwrap().material(Side::Source,other));
             v.refilter(cx);
-            assert!(!v.tree.matches.contains(&only));
+            assert!(!v.tree.matches().contains(&only));
             assert!(v.rows.iter().any(|r|matches!(r,Row::Code(f,_,_) if *f==mixed)));
         }));
     }
@@ -5142,7 +5415,10 @@ fn tree_follows_only_the_final_find_viewport(cx: &mut gpui::TestAppContext) {
 #[test]
 #[ignore = "requires DIFFUSE_TEST_TSGO_ARCHIVE pointing at the pinned macOS package"]
 fn real_typescript_hovers_use_the_reviewed_imports() {
-    use crate::hover::{Block, Position, Request, Revision, Sessions, blocks};
+    use crate::{
+        hover::Block,
+        lsp::{DocumentKey, HoverService, Position, Revision, ServerRegistry, Symbol},
+    };
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     run(root, &["init", "-qb", "main"]);
@@ -5174,44 +5450,49 @@ fn real_typescript_hovers_use_the_reviewed_imports() {
     commit(root, "renamed with a string import");
     let head = sha();
     let data = tempfile::tempdir().unwrap();
-    let tools = crate::hover::install::test_install(data.path());
-    let mut sessions = Sessions::default();
-    let mut inspect = |commit: &str, name: &str, column: usize| {
-        let line = source.lines().nth(1).unwrap();
-        let position = Position {
-            line: 1,
-            utf16: line[..line.find("inspected").unwrap() + column]
-                .encode_utf16()
-                .count(),
+    let tools = crate::lsp::install::test_install(data.path());
+    let mut sessions = ServerRegistry::default();
+    let mut inspect =
+        |commit: &str, name: &str, column: usize| {
+            let line = source.lines().nth(1).unwrap();
+            let position = Position {
+                line: 1,
+                utf16: line[..line.find("inspected").unwrap() + column]
+                    .encode_utf16()
+                    .count(),
+            };
+            let symbol = Symbol {
+                document: DocumentKey {
+                    revision: Revision {
+                        repo: root.into(),
+                        commit: commit.into(),
+                    },
+                    path: name.into(),
+                },
+                position,
+                range: position..position,
+            };
+            let start = std::time::Instant::now();
+            let contents = sessions
+                .hover(&tools, symbol)
+                .recv_blocking()
+                .unwrap()
+                .unwrap();
+            eprintln!("Hover {name}: {:?}", start.elapsed());
+            assert!(contents.iter().any(
+                |b| matches!(b,Block::Code(lines) if lines.iter().any(|l|!l.tokens.is_empty()))
+            ));
+            contents
+                .iter()
+                .filter_map(|b| {
+                    if let Block::Code(lines) = b {
+                        Some(lines.iter().map(|l| l.text.as_str()).collect::<String>())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<String>()
         };
-        let request = Request {
-            path: name.into(),
-            position: Some(position),
-            symbol: None,
-        };
-        let start = std::time::Instant::now();
-        let rx = sessions.request(
-            Revision {
-                repo: root.into(),
-                commit: commit.into(),
-            },
-            &tools,
-            request,
-        );
-        let contents = rx
-            .recv_blocking()
-            .unwrap()
-            .unwrap()
-            .expect("TypeScript hover");
-        eprintln!("Hover {name}: {:?}", start.elapsed());
-        assert!(
-            blocks(&contents).iter().any(
-                |b| matches!(b, Block::Code(lines) if lines.iter().any(|l| !l.tokens.is_empty()))
-            ),
-            "{contents}"
-        );
-        contents
-    };
     let base_tip = inspect(&base, "before.ts", 1);
     assert!(base_tip.contains("12"), "{base_tip}");
     assert_eq!(inspect(&base, "before.ts", 5), base_tip);
@@ -5274,11 +5555,15 @@ fn symbol_hover_follows_the_pointer_and_revision(cx: &mut gpui::TestAppContext) 
     let view = view.unwrap();
     cx.simulate_resize(size(px(1200.), px(680.)));
     cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(301));
+    cx.run_until_parked();
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
             assert!(matches!(
-                v.language_server.read(cx).status,
-                crate::hover::install::Status::Ready(_)
+                v.language_servers[&crate::lsp::LanguageAdapter::TypeScript]
+                    .read(cx)
+                    .status,
+                crate::lsp::install::Status::Ready(_)
             ));
             v.state.theme = "GitHub Dark".into();
             v.set_theme(w, cx);
@@ -5335,6 +5620,7 @@ fn symbol_hover_follows_the_pointer_and_revision(cx: &mut gpui::TestAppContext) 
         let first = cx.debug_bounds("Hover fragment 0").unwrap();
         let code = cx.debug_bounds("Hover fragment 13").unwrap();
         let following = cx.debug_bounds("Hover fragment 19").unwrap();
+        assert_eq!(first.size.height, px(18.));
         assert!(code.size.height >= first.size.height + px(2.));
         assert!(following.left() >= code.right());
         let start = point(first.left() + px(0.1), first.center().y);
@@ -5356,8 +5642,7 @@ fn symbol_hover_follows_the_pointer_and_revision(cx: &mut gpui::TestAppContext) 
         assert!(cx.update(|_, cx| !view.read(cx).hover.content.is_empty()));
     };
     cx.update(|_, cx| {
-        view.read(cx)
-            .language_server
+        view.read(cx).language_servers[&crate::lsp::LanguageAdapter::TypeScript]
             .clone()
             .update(cx, |s, cx| s.remove(cx))
     });
@@ -5366,8 +5651,7 @@ fn symbol_hover_follows_the_pointer_and_revision(cx: &mut gpui::TestAppContext) 
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).hover.content.is_empty()));
     cx.update(|_, cx| {
-        view.read(cx)
-            .language_server
+        view.read(cx).language_servers[&crate::lsp::LanguageAdapter::TypeScript]
             .clone()
             .update(cx, |s, cx| s.install(cx))
     });

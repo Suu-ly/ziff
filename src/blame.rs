@@ -235,7 +235,9 @@ impl Viewer {
         let visible = cards
             .iter()
             .filter(|c| {
-                !self.collapsed.contains(&c.file) && !self.review.files[c.file].lines.is_empty()
+                !self.collapsed.contains(&c.file)
+                    && !self.previews.showing(c.file)
+                    && !self.review.files[c.file].lines.is_empty()
             })
             .map(|c| c.file)
             .collect::<Vec<_>>();

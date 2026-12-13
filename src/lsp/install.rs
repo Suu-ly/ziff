@@ -1,17 +1,21 @@
-//! The application owns one native server installation for all of its review windows.
-use super::Tools;
-use anyhow::{Context as _, Result, ensure};
+//! The application owns one installation per adapter for all of its review windows.
+use super::{
+    LanguageAdapter as Adapter, Tools,
+    packages::{self, Prepared},
+};
+#[cfg(not(test))]
+use anyhow::ensure;
+use anyhow::{Context as _, Result};
 use gpui::{App, AppContext, Context, Entity, Global};
-use sha2::{Digest, Sha512};
+
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
-use tempfile::TempDir;
 
-pub const VERSION: &str = "7.0.2";
+#[cfg(not(test))]
+use std::process::Command;
 
 pub enum Status {
     Available,
@@ -22,11 +26,12 @@ pub enum Status {
 }
 
 #[derive(Default)]
-struct Installations(HashMap<PathBuf, Entity<Installation>>);
+struct Installations(HashMap<(PathBuf, Adapter), Entity<Installation>>);
 impl Global for Installations {}
 
 pub struct Installation {
     root: PathBuf,
+    pub adapter: Adapter,
     pub status: Status,
     pub cleanup_error: Option<String>,
     generation: u64,
@@ -34,21 +39,26 @@ pub struct Installation {
 }
 
 impl Installation {
-    pub fn shared(data: &Path, cx: &mut App) -> Entity<Self> {
-        if let Some(existing) = cx.default_global::<Installations>().0.get(data) {
+    pub fn shared(data: &Path, adapter: Adapter, cx: &mut App) -> Entity<Self> {
+        if let Some(existing) = cx
+            .default_global::<Installations>()
+            .0
+            .get(&(data.to_owned(), adapter))
+        {
             return existing.clone();
         }
         let root = data.join("language-servers");
-        let server = executable(&root);
-        let status = if marker(&root).exists() {
+        let server = adapter.executable(&root);
+        let status = if marker(&root, adapter).exists() {
             Status::Removed
         } else if server.is_file() {
-            Status::Ready(Tools::new(server))
+            Status::Ready(Tools::at(adapter, server, adapter.version().into(), true))
         } else {
             Status::Available
         };
         let new = cx.new(|_| Self {
             root,
+            adapter,
             status,
             cleanup_error: None,
             generation: 0,
@@ -56,7 +66,7 @@ impl Installation {
         });
         cx.default_global::<Installations>()
             .0
-            .insert(data.to_owned(), new.clone());
+            .insert((data.to_owned(), adapter), new.clone());
         new
     }
 
@@ -96,12 +106,13 @@ impl Installation {
         }
         self.generation += 1;
         let generation = self.generation;
-        self.status = Status::Installing("Downloading");
+        self.status = Status::Installing("Checking");
+        let adapter = self.adapter;
         self.cleanup_error = None;
         let root = self.root.clone();
         let (tx, rx) = async_channel::unbounded();
         let work = cx.background_spawn(async move {
-            prepare(&root, fetch, |stage| {
+            packages::prepare(adapter, &root, fetch, |stage| {
                 let _ = tx.try_send(stage);
             })
         });
@@ -117,11 +128,16 @@ impl Installation {
             let result = work.await;
             let _ = entity.update(cx, |s, cx| {
                 if s.generation != generation {
+                    // An abandoned staging directory can contain an entire JVM.
+                    cx.background_spawn(async move { drop(result) }).detach();
                     return;
                 }
-                s.status = match result.and_then(|stage| publish(stage, &s.root)) {
+                s.status = match result.and_then(|stage| publish(stage, &s.root, adapter)) {
                     Ok(tools) => {
-                        s.cleanup_error = retire_legacy(&s.root, cx).err().map(|e| e.to_string());
+                        if adapter == Adapter::TypeScript {
+                            s.cleanup_error =
+                                retire_legacy(&s.root, cx).err().map(|e| e.to_string());
+                        }
                         Status::Ready(tools)
                     }
                     Err(error) => Status::Failed(format!("{error:#}")),
@@ -141,31 +157,27 @@ impl Installation {
     pub fn remove(&mut self, cx: &mut Context<Self>) {
         let mut remove = || -> Result<()> {
             fs::create_dir_all(&self.root)?;
-            fs::write(marker(&self.root), [])?;
+            fs::write(marker(&self.root, self.adapter), [])?;
             self.generation += 1;
             if let Status::Ready(tools) = &self.status {
                 tools.stop();
             }
             self.status = Status::Removed;
             self.waiting.clear();
-            retire(&self.root, &destination(&self.root), cx)?;
-            retire_legacy(&self.root, cx)
+            retire(&self.root, &self.adapter.destination(&self.root), cx)?;
+            if self.adapter == Adapter::TypeScript {
+                retire_legacy(&self.root, cx)?;
+            }
+            Ok(())
         };
         self.cleanup_error = remove().err().map(|e| e.to_string());
         cx.notify();
     }
 }
 
-fn marker(root: &Path) -> PathBuf {
-    root.join("tsgo.disabled")
+fn marker(root: &Path, adapter: Adapter) -> PathBuf {
+    root.join(format!("{}.disabled", adapter.id()))
 }
-fn destination(root: &Path) -> PathBuf {
-    root.join(format!("tsgo-{VERSION}"))
-}
-fn executable(root: &Path) -> PathBuf {
-    destination(root).join("lib/tsc")
-}
-
 fn retire_legacy(root: &Path, cx: &mut Context<Installation>) -> Result<()> {
     let old = root.join("typescript");
     if old
@@ -190,75 +202,23 @@ fn retire(root: &Path, path: &Path, cx: &mut Context<Installation>) -> Result<()
     Ok(())
 }
 
-fn publish(stage: TempDir, root: &Path) -> Result<Tools> {
-    let binary = executable(root);
-    if !binary.is_file() {
-        fs::rename(stage.path().join("package"), destination(root))?;
-    }
-    match fs::remove_file(marker(root)) {
+fn publish(stage: Prepared, root: &Path, adapter: Adapter) -> Result<Tools> {
+    let tools = match stage {
+        Prepared::System(tools) => tools,
+        Prepared::Managed(stage) => {
+            let binary = adapter.executable(root);
+            if !binary.is_file() {
+                fs::rename(adapter.destination(stage.path()), adapter.destination(root))?;
+            }
+            Tools::at(adapter, binary, adapter.version().into(), true)
+        }
+    };
+    match fs::remove_file(marker(root, adapter)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    Ok(Tools::new(binary))
+    Ok(tools)
 }
-
-fn package(arch: &str) -> Result<(&'static str, &'static str)> {
-    match arch {
-        "aarch64" => Ok((
-            "arm64",
-            "828c336abf4cc12fda456a7a7f76b8294ab34630198ceb2618d08ce8b713817ba6f9d05f82c05530df8082f38209b82e5f289c93a2c986906ccf131e6c9f2cc8",
-        )),
-        "x86_64" => Ok((
-            "x64",
-            "499f716489ea02936534673db345b5552b24b5848e7bd705a8d388aa63751acf129a48ca65816dd35ec6e15c0fc404889ce0ee01d6d35bbb1788551ff3ddd180",
-        )),
-        _ => anyhow::bail!("Unsupported macOS architecture {arch}"),
-    }
-}
-
-fn prepare(
-    root: &Path,
-    fetch: impl FnOnce(&str, &Path) -> Result<()>,
-    progress: impl Fn(&'static str),
-) -> Result<TempDir> {
-    let (arch, expected) = package(std::env::consts::ARCH)?;
-    fs::create_dir_all(root)?;
-    let stage = tempfile::tempdir_in(root)?;
-    let archive = stage.path().join("server.tgz");
-    let package = format!("typescript-darwin-{arch}");
-    fetch(
-        &format!("https://registry.npmjs.org/@typescript/{package}/-/{package}-{VERSION}.tgz"),
-        &archive,
-    )?;
-    progress("Verifying");
-    let mut hash = Sha512::new();
-    std::io::copy(&mut fs::File::open(&archive)?, &mut hash)?;
-    ensure!(
-        format!("{:x}", hash.finalize()) == expected,
-        "TypeScript package checksum mismatch"
-    );
-    progress("Installing");
-    let unpack = Command::new("/usr/bin/tar")
-        .arg("-xzf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(stage.path())
-        .output()?;
-    ensure!(unpack.status.success(), "Could not unpack TypeScript");
-    let version = Command::new(stage.path().join("package/lib/tsc"))
-        .arg("--version")
-        .output()?;
-    ensure!(
-        version.status.success()
-            && String::from_utf8_lossy(&version.stdout)
-                .split_whitespace()
-                .last()
-                == Some(VERSION),
-        "Unexpected native TypeScript version"
-    );
-    Ok(stage)
-}
-
 #[cfg(not(test))]
 fn download(url: &str, archive: &Path) -> Result<()> {
     let result = Command::new("/usr/bin/curl")
@@ -273,13 +233,13 @@ fn download(url: &str, archive: &Path) -> Result<()> {
             "--proto-redir",
             "=https",
             "--max-time",
-            "120",
+            "300",
             "--output",
         ])
         .arg(archive)
         .arg(url)
         .output()
-        .context("Start TypeScript download")?;
+        .context("Start language server download")?;
     ensure!(
         result.status.success(),
         "Download failed: {}",
@@ -297,8 +257,8 @@ fn download(_: &str, archive: &Path) -> Result<()> {
 
 #[cfg(test)]
 pub fn test_install(data: &Path) -> Tools {
-    let stage = prepare(data, download, |_| {}).unwrap();
-    publish(stage, data).unwrap()
+    let stage = packages::prepare(Adapter::TypeScript, data, download, |_| {}).unwrap();
+    publish(stage, data, Adapter::TypeScript).unwrap()
 }
 
 #[cfg(test)]
@@ -306,11 +266,39 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn disabling_a_system_tool_is_local_to_its_language(cx: &mut gpui::TestAppContext) {
+        let data = tempfile::tempdir().unwrap();
+        let server = data.path().join("ty");
+        fs::write(&server, b"system tool").unwrap();
+        cx.update(|cx| {
+            Installation::shared(data.path(), Adapter::Python, cx).update(cx, |s, cx| {
+                s.status = Status::Ready(Tools::at(
+                    Adapter::Python,
+                    server.clone(),
+                    "system".into(),
+                    false,
+                ));
+                s.remove(cx);
+            });
+            cx.default_global::<Installations>().0.clear();
+            let python = Installation::shared(data.path(), Adapter::Python, cx);
+            let rust = Installation::shared(data.path(), Adapter::Rust, cx);
+            assert!(matches!(python.read(cx).status, Status::Removed));
+            assert!(matches!(rust.read(cx).status, Status::Available));
+        });
+        assert_eq!(fs::read(server).unwrap(), b"system tool");
+    }
+
+    #[gpui::test]
     fn removal_survives_pending_downloads_and_relaunch(cx: &mut gpui::TestAppContext) {
         let data = tempfile::tempdir().unwrap();
-        let installation = cx.update(|cx| Installation::shared(data.path(), cx));
+        let installation =
+            cx.update(|cx| Installation::shared(data.path(), Adapter::TypeScript, cx));
         cx.update(|cx| {
-            assert_eq!(installation, Installation::shared(data.path(), cx));
+            assert_eq!(
+                installation,
+                Installation::shared(data.path(), Adapter::TypeScript, cx)
+            );
             installation.update(cx, |s, cx| {
                 s.install_from(|_, _| anyhow::bail!("offline"), cx);
                 s.on_first_use(cx);
@@ -347,7 +335,7 @@ mod tests {
         cx.update(|cx| {
             assert!(matches!(installation.read(cx).status, Status::Removed));
             cx.default_global::<Installations>().0.clear();
-            Installation::shared(data.path(), cx).update(cx, |s, cx| {
+            Installation::shared(data.path(), Adapter::TypeScript, cx).update(cx, |s, cx| {
                 s.on_first_use(cx);
                 assert!(matches!(s.status, Status::Removed));
                 assert_eq!(s.generation, 0);
@@ -364,9 +352,9 @@ mod tests {
         fs::create_dir_all(&legacy).unwrap();
         fs::write(legacy.join("package.json"), "{}").unwrap();
         fs::write(root.join("other-server"), "keep").unwrap();
-        let first = cx.update(|cx| Installation::shared(data.path(), cx));
+        let first = cx.update(|cx| Installation::shared(data.path(), Adapter::TypeScript, cx));
         let waiters = cx.update(|cx| {
-            let second = Installation::shared(data.path(), cx);
+            let second = Installation::shared(data.path(), Adapter::TypeScript, cx);
             [first.clone(), second].map(|s| s.update(cx, |s, cx| s.ready(cx).unwrap()))
         });
         cx.run_until_parked();
@@ -378,7 +366,7 @@ mod tests {
                 assert_eq!(s.generation, 1);
                 assert!(!legacy.exists());
                 s.remove(cx);
-                assert!(!executable(&root).exists());
+                assert!(!Adapter::TypeScript.executable(&root).exists());
                 assert!(root.join("other-server").is_file());
                 s.on_first_use(cx);
                 assert!(matches!(s.status, Status::Removed));
@@ -388,7 +376,7 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| {
             cx.default_global::<Installations>().0.clear();
-            let restored = Installation::shared(data.path(), cx);
+            let restored = Installation::shared(data.path(), Adapter::TypeScript, cx);
             assert!(matches!(restored.read(cx).status, Status::Ready(_)));
         });
     }

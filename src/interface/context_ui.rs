@@ -25,13 +25,37 @@ impl DiffLocation {
         self,
         cx: &Context<Viewer>,
     ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        self.secondary_click_at(None, cx)
+    }
+
+    pub(super) fn secondary_click_at(
+        self,
+        code: Option<(usize, TextLayout)>,
+        cx: &Context<Viewer>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
         cx.listener(move |viewer, event: &MouseDownEvent, w, cx| {
             if event.button == MouseButton::Right
                 || (event.button == MouseButton::Left && event.modifiers.control)
             {
                 w.prevent_default();
                 cx.stop_propagation();
-                viewer.open_diff_menu(self, event.position, w, cx);
+                let word = code
+                    .as_ref()
+                    .filter(|_| self.side == Side::Source)
+                    .and_then(|(line, layout)| {
+                        viewer.code_word_at(
+                            Pos {
+                                file: self.file,
+                                side: self.side,
+                                line: *line,
+                                byte: 0,
+                            },
+                            layout,
+                            event.position,
+                        )
+                    })
+                    .filter(|word| viewer.can_define(*word, cx));
+                viewer.open_diff_menu(self, word, event.position, w, cx);
             }
         })
     }
@@ -39,6 +63,7 @@ impl DiffLocation {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Item {
+    Definition,
     Open,
     Path,
     Find,
@@ -48,7 +73,8 @@ enum Item {
 
 pub(crate) struct DiffMenu {
     pub(crate) target: EditorTarget,
-    source_file: bool,
+    word: Option<CodeWord>,
+    items: Vec<Item>,
     position: Point<Pixels>,
     text: Option<String>,
     note_range: Option<(Pos, Pos)>,
@@ -58,22 +84,12 @@ pub(crate) struct DiffMenu {
 }
 
 impl DiffMenu {
-    fn items(&self) -> &'static [Item] {
-        if self.text.is_some() && self.source_file {
-            &[Item::Find, Item::Copy]
-        } else if self.text.is_some() {
-            &[Item::Find, Item::Note, Item::Copy]
-        } else {
-            &[Item::Open, Item::Path]
-        }
-    }
-
     fn enabled(&self, item: Item) -> bool {
         item != Item::Note || self.note_range.is_some()
     }
 
     fn navigate(&mut self, delta: isize) {
-        let items = self.items();
+        let items = &self.items;
         loop {
             self.selected =
                 (self.selected as isize + delta).rem_euclid(items.len() as isize) as usize;
@@ -88,6 +104,7 @@ impl Viewer {
     fn open_diff_menu(
         &mut self,
         location: DiffLocation,
+        word: Option<CodeWord>,
         position: Point<Pixels>,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -101,17 +118,33 @@ impl Viewer {
         } else {
             self.selection
         };
+        let mut items = if text.is_none() {
+            vec![Item::Open, Item::Path]
+        } else if self.files.enabled {
+            vec![Item::Find]
+        } else {
+            vec![Item::Find, Item::Note]
+        };
+        if word.is_some() {
+            items.push(Item::Definition);
+        }
+        if text.is_some() {
+            items.push(Item::Copy);
+        }
         let focus = cx.focus_handle();
         let return_focus = w.focused(cx);
         self.selection_drag = None;
+        self.cancel_definition();
+        self.hover.reset();
         self.diff_menu = Some(DiffMenu {
+            word,
             target: EditorTarget::from_review(
                 &self.review,
                 self.code_file(location.file),
                 location.side == Side::Base,
                 location.line,
             ),
-            source_file: self.files.enabled,
+            items,
             position,
             text,
             note_range,
@@ -139,6 +172,11 @@ impl Viewer {
             return;
         };
         match item {
+            Item::Definition => {
+                if let Some(word) = menu.word {
+                    self.go_to_word(word, menu.position, w, cx);
+                }
+            }
             Item::Open => self.open_target(menu.target, cx),
             Item::Path => {
                 cx.write_to_clipboard(ClipboardItem::new_string(
@@ -178,7 +216,7 @@ impl Viewer {
                     "down" => menu.navigate(1),
                     "up" => menu.navigate(-1),
                     "enter" | "space" => {
-                        let item = menu.items()[menu.selected];
+                        let item = menu.items[menu.selected];
                         v.perform_menu_item(item, w, cx);
                     }
                     "escape" => {
@@ -190,8 +228,9 @@ impl Viewer {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .children(menu.items().iter().copied().enumerate().map(|(i, item)| {
+            .children(menu.items.iter().copied().enumerate().map(|(i, item)| {
                 let (title, symbol) = match item {
+                    Item::Definition => ("Go to Definition", Symbol::SourceCode),
                     Item::Open => ("Open in Editor", Symbol::Open),
                     Item::Path => ("Copy File Path", Symbol::Copy),
                     Item::Find => ("Find", Symbol::Find),

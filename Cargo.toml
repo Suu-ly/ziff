@@ -5,8 +5,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
+resvg = { version = "=0.45.1", default-features = false }
+image = { version = "=0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 url = "2"
-notify = "7"
 sha2 = "0.10"
 async-channel = "2"
 anyhow = "1"
@@ -15,9 +16,12 @@ gpui = "=0.2.2"
 gpui-component = "=0.5.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
 markdown = "1"
 regex = "1"
 rust-embed = "8"
+tree-sitter = "0.25"
+toml = "0.8"
 tree-sitter-highlight = "0.25"
 tree-sitter-typescript = "0.23"
 tree-sitter-javascript = "0.23"
@@ -50,7 +54,6 @@ debug = 0
 incremental = false
 
 [dev-dependencies]
-resvg = { version = "=0.45.1", default-features = false }
 gpui = { version = "=0.2.2", features = ["test-support"] }
 
 [[test]]

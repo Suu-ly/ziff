@@ -9,12 +9,14 @@ mod files_ui;
 mod find_ui;
 mod hover_docs;
 mod hover_ui;
+mod image_ui;
 mod navigation_ui;
 mod notes_ui;
+mod scrollbar;
 mod shortcuts_ui;
 mod startup;
 use crate::{
-    cards::{CARD_GAP, CARD_RADIUS, HEADER_HEIGHT},
+    cards::{CARD_BOTTOM, CARD_RADIUS, HEADER_HEIGHT, gap_after},
     fonts::InterfaceFont,
     git::Kind,
     icons::Symbol,
@@ -32,6 +34,60 @@ use std::ops::Range;
 
 fn row() -> Div {
     div().flex().items_center()
+}
+
+// The Tabler check path has two strokes in a 1:2 length ratio.
+fn review_tick(color: u32, started: Option<std::time::Instant>) -> impl IntoElement {
+    let Some(started) = started else {
+        return Symbol::Check.icon_at(color, 12).into_any_element();
+    };
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, w, cx| {
+            let progress = crate::motion::check_progress(
+                cx.background_executor()
+                    .now()
+                    .saturating_duration_since(started),
+            );
+            if progress < 1. {
+                w.request_animation_frame();
+            }
+            if progress == 0. {
+                return;
+            }
+            let unit = bounds.size.width / 24.;
+            let at = |x: f32, y: f32| bounds.origin + point(unit * x, unit * y);
+            let first = (progress * 3.).min(1.) * 5.;
+            let second = (progress * 3. - 1.).max(0.) * 5.;
+            let start = at(5., 12.);
+            let elbow = at(5. + first, 12. + first);
+            let end = at(10. + second, 17. - second);
+            let width = unit * 3.;
+            let mut path = PathBuilder::stroke(width);
+            path.move_to(start);
+            path.line_to(elbow);
+            if second > 0. {
+                // Separate subpaths let the round end caps form a round join.
+                path.move_to(elbow);
+                path.line_to(end);
+            }
+            if let Ok(path) = path.build() {
+                w.paint_path(path, rgb(color));
+            }
+            for center in [start, elbow]
+                .into_iter()
+                .chain((second > 0.).then_some(end))
+            {
+                w.paint_quad(
+                    fill(Bounds::centered_at(center, size(width, width)), rgb(color))
+                        .corner_radii(width * 0.5),
+                );
+            }
+        },
+    )
+    .size(dp(12.))
+    .flex_shrink_0()
+    .into_any_element()
 }
 #[derive(Clone, Copy)]
 enum ViewSelector {
@@ -202,6 +258,37 @@ fn counter(name: &str, (files, adds, dels): (usize, usize, usize), p: Palette) -
         .child(label(format!("+{adds}"), p.plus))
         .child(label(format!("−{dels}"), p.minus))
 }
+const GROUP_INNER_RADIUS: f32 = 8.;
+
+fn group_corner(selected_radius: f32, progress: f32) -> Rems {
+    dp(GROUP_INNER_RADIUS + (selected_radius - GROUP_INNER_RADIUS) * progress)
+}
+
+fn option_corners((index, count): (usize, usize), progress: f32) -> (Rems, Rems) {
+    let radius = |outer| {
+        if outer {
+            dp(20. + 2. * progress)
+        } else {
+            group_corner(22., progress)
+        }
+    };
+    (radius(index == 0), radius(index + 1 == count))
+}
+
+#[cfg(test)]
+mod corner_tests {
+    use super::{dp, group_corner, option_corners};
+    #[test]
+    fn grouped_corners_keep_outer_and_selected_radii() {
+        assert_eq!(option_corners((0, 3), 0.), (dp(20.), dp(8.)));
+        assert_eq!(option_corners((1, 3), 0.), (dp(8.), dp(8.)));
+        assert_eq!(option_corners((2, 3), 0.), (dp(8.), dp(20.)));
+        for end in [14., 17., 22.] {
+            assert_eq!(group_corner(end, 0.), dp(8.));
+            assert_eq!(group_corner(end, 1.), dp(end));
+        }
+    }
+}
 fn choice_row(
     id: impl Into<ElementId>,
     name: &'static str,
@@ -212,16 +299,13 @@ fn choice_row(
     p: Palette,
 ) -> Stateful<Div> {
     let progress = motion.progress(name, selected);
-    let radius = |outer| {
-        let base = if outer { 20. } else { 5. };
-        dp(base + (22. - base) * progress)
-    };
+    let (top, bottom) = option_corners(position, progress);
     control(id, selected, p)
         .debug_selector(|| name.to_owned())
         .w_full()
         .h(dp(44.))
-        .rounded_t(radius(position.0 == 0))
-        .rounded_b(radius(position.0 + 1 == position.1))
+        .rounded_t(top)
+        .rounded_b(bottom)
         .px_3()
         .gap_2()
         .bg(rgb(if selected { p.tint } else { p.panel }))
@@ -265,10 +349,8 @@ fn scroll_separator(
     .w_full()
     .h(dp(1.))
 }
-fn visibility_switch(enabled: bool, p: Palette) -> Div {
-    switch_at(if enabled { 1. } else { 0. }, p)
-}
-fn switch_at(progress: f32, p: Palette) -> Div {
+fn animated_switch(slide: &crate::motion::Slide, p: Palette) -> Div {
+    let progress = slide.value();
     let blend = |off, on| rgb(crate::theme::mix(off, on, (progress * 100.).round() as u32));
     row()
         .w(dp(26.))
@@ -371,7 +453,7 @@ impl Viewer {
                 let leading = matches!(kind, PickerKind::Branch(_));
                 let index = kind.segment().unwrap();
                 let loading = self.is_loading(LoadTrigger::Picker(kind));
-                let radius = dp(5. + 12. * self.segment_motion[index].value());
+                let radius = group_corner(17., self.segment_motion[index].value());
                 let title = if leading {
                     selected_branch
                 } else {
@@ -632,14 +714,13 @@ impl Viewer {
     ) -> Div {
         let p = self.colors;
         let progress = self.filters_slide.value();
-        let cap = w.viewport_size().height * 0.44;
-        let height = self.filter_content_height.unwrap_or(cap).min(cap);
         column()
             .w(width)
             .h_full()
             .min_h_0()
             .flex_shrink_0()
             .pl_3()
+            .pr(dp(scrollbar::SIDEBAR_GUTTER))
             .bg(rgb(p.panel))
             .child(
                 row()
@@ -684,45 +765,7 @@ impl Viewer {
                     }),
             )
             .when(!self.files.enabled && progress > 0., |s| {
-                s.child(
-                    div()
-                        .relative()
-                        .h(height * progress)
-                        .mb(dp(8. * progress))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .rounded(dp(16.))
-                        .bg(rgb(p.layer))
-                        .opacity(progress)
-                        .child(
-                            div()
-                                .id("filter-scroll")
-                                .track_scroll(&self.filter_scroll)
-                                .debug_selector(|| "Filter options".into())
-                                .h(height)
-                                .overflow_y_scroll()
-                                .child(
-                                    div()
-                                        .on_children_prepainted(cx.processor(
-                                            |v, bounds: Vec<Bounds<Pixels>>, _, cx| {
-                                                if let Some(content) = bounds.first()
-                                                    && v.filter_content_height
-                                                        != Some(content.size.height)
-                                                {
-                                                    v.filter_content_height =
-                                                        Some(content.size.height);
-                                                    cx.notify();
-                                                }
-                                            },
-                                        ))
-                                        .child(self.filters(w, cx)),
-                                ),
-                        )
-                        .child(
-                            scroll_separator(&self.filter_edge, self.filter_scroll.clone(), p)
-                                .top_0(),
-                        ),
-                )
+                s.child(self.filter_panel(progress, w, cx))
             })
             .child(match skeleton {
                 Some(ink) => startup::tree(ink),
@@ -733,6 +776,11 @@ impl Viewer {
                     .min_h_0()
                     .flex_1()
                     .child(self.file_tree(cx))
+                    .child(scrollbar::sidebar(
+                        "tree-bar",
+                        self.tree_scroll().base_handle(),
+                        p,
+                    ))
                     .child(
                         scroll_separator(
                             if self.files.enabled {
@@ -747,6 +795,46 @@ impl Viewer {
                     ),
             })
     }
+    fn filter_panel(&self, progress: f32, w: &Window, cx: &Context<Self>) -> Div {
+        let p = self.colors;
+        let cap = w.viewport_size().height * 0.44;
+        let height = self.filter_content_height.unwrap_or(cap).min(cap);
+        let content = div()
+            .on_children_prepainted(cx.processor(|v, bounds: Vec<Bounds<Pixels>>, _, cx| {
+                if let Some(content) = bounds.first()
+                    && v.filter_content_height != Some(content.size.height)
+                {
+                    v.filter_content_height = Some(content.size.height);
+                    cx.notify();
+                }
+            }))
+            .child(self.filters(w, cx));
+        let scroll = div()
+            .id("filter-scroll")
+            .track_scroll(&self.filter_scroll)
+            .debug_selector(|| "Filter options".into())
+            .h(height)
+            .overflow_y_scroll()
+            .child(content);
+
+        // Clip the animated surface independently of the adjacent scrollbar.
+        div()
+            .relative()
+            .h(height * progress)
+            .mb(dp(8. * progress))
+            .flex_shrink_0()
+            .opacity(progress)
+            .child(
+                div()
+                    .h_full()
+                    .overflow_hidden()
+                    .rounded(dp(16.))
+                    .bg(rgb(p.layer))
+                    .child(scroll),
+            )
+            .child(scrollbar::sidebar("filters-bar", &self.filter_scroll, p))
+    }
+
     fn filters(&self, w: &Window, cx: &Context<Self>) -> Div {
         let p = self.colors;
         let pattern_field = |title: &'static str, field: &Entity<InputState>| {
@@ -769,7 +857,7 @@ impl Viewer {
             .enumerate()
             .map(|(i, entry)| (Some(i), entry));
         for (preset, (name, patterns)) in std::iter::once(reviewed).chain(patterns_by_type) {
-            let enabled = preset.map_or(self.state.show_reviewed, |i| !self.state.presets[i]);
+            let slide = preset.map_or(&self.reviewed_slide, |i| &self.preset_slides[i]);
             let toggle = row()
                 .id(name)
                 .debug_selector(move || name.into())
@@ -785,13 +873,15 @@ impl Viewer {
                 .on_click(cx.listener(move |v, _, _, cx| {
                     if let Some(i) = preset {
                         v.state.presets[i] = !v.state.presets[i];
+                        v.preset_slides[i].set(!v.state.presets[i]);
                     } else {
                         v.state.show_reviewed = !v.state.show_reviewed;
+                        v.reviewed_slide.set(v.state.show_reviewed);
                     }
                     v.refilter(cx);
                     v.save()
                 }))
-                .child(visibility_switch(enabled, p))
+                .child(animated_switch(slide, p))
                 .child(label(name, p.text))
                 .tooltip({
                     move |w, cx| gpui_component::tooltip::Tooltip::new(patterns).build(w, cx)
@@ -872,7 +962,11 @@ impl Viewer {
                 "diff-layout",
                 [("Inline", Symbol::Inline), ("Side by side", Symbol::Split)],
                 self.state.split,
-                group.w_full().p_1().rounded_t(dp(20.)).rounded_b(dp(5.)),
+                group
+                    .w_full()
+                    .p_1()
+                    .rounded_t(dp(20.))
+                    .rounded_b(dp(GROUP_INNER_RADIUS)),
             ),
         };
         group.children(
@@ -999,7 +1093,7 @@ impl Viewer {
             .flex_shrink_0()
             .group("sidebar-divider")
             .flex()
-            .justify_center()
+            .justify_start()
             .cursor(CursorStyle::ResizeLeftRight)
             .child(
                 div()
@@ -1160,8 +1254,24 @@ impl Viewer {
                         } else {
                             1. - self.sidebar_slide.value()
                         }))
+                    .relative()
                     .when(skeleton.is_none(), |s| s.pb(dp(PANE_GAP)))
-                    .child(document),
+                    .child(document)
+                    .when(
+                        !self.files.enabled && skeleton.is_none() && !self.rows.is_empty(),
+                        |s| {
+                            s.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom(dp(PANE_GAP))
+                                    .right(dp(-PANE_GAP))
+                                    .w(dp(PANE_GAP))
+                                    .debug_selector(|| "Diff gutter".into())
+                                    .child(scrollbar::diff_gutter(&self.scroll, self.colors)),
+                            )
+                        },
+                    ),
             )
             .when(dock, |s| {
                 s.child(
@@ -1243,7 +1353,7 @@ impl Viewer {
             .w(dp(SUPPORT_WIDTH))
             .occlude()
             .overflow_hidden()
-            .rounded(dp(20.))
+            .rounded(dp(CARD_RADIUS))
             .bg(rgb(p.layer))
             .when(!dock, |s| s.shadow_lg())
             .track_focus(&self.panel_focus)
@@ -1273,6 +1383,11 @@ impl Viewer {
                         self.settings(w, cx)
                     } else {
                         self.notes(cx)
+                    })
+                    .child(if settings {
+                        scrollbar::area("settings-bar", &self.settings_scroll, p)
+                    } else {
+                        scrollbar::area("notes-bar", &self.notes_scroll, p)
                     })
                     .child(if settings {
                         scroll_separator(&self.settings_edge, self.settings_scroll.clone(), p)
@@ -1392,6 +1507,18 @@ impl Viewer {
                             .child(identity),
                     )
                     .child(self.review_checkbox(fi, cx))
+                    .when_some(self.previews.pair(fi).filter(|_| !closed), |r, pair| {
+                        if pair.svg() && !f.binary {
+                            r.child(self.svg_toggle(fi, cx))
+                        } else {
+                            self.playback_button(
+                                r,
+                                crate::image_preview::Location::Diff(fi),
+                                pair,
+                                cx,
+                            )
+                        }
+                    })
                     .child(
                         self.editor_button(("open", fi), cx, move |v, cx| v.open_file(fi, cx))
                             .debug_selector(move || format!("open-file-{fi}")),
@@ -1435,8 +1562,10 @@ impl Viewer {
                     .border_1()
                     .border_color(rgb(if checked { p.accent } else { p.dim }))
                     .when(checked, |s| {
-                        s.bg(rgb(p.accent))
-                            .child(Symbol::Check.icon_at(p.on_accent, 12))
+                        s.bg(rgb(p.accent)).child(review_tick(
+                            p.on_accent,
+                            self.check_started.get(&file).copied(),
+                        ))
                     }),
             )
             .on_click(cx.listener(move |v, _, _, cx| {
@@ -1454,8 +1583,11 @@ impl Viewer {
         match r {
             Row::Header(_) => div()
                 .w_full()
-                .when(self.collapsed.contains(&fi), |r| r.pb(dp(CARD_GAP)))
+                .when(self.collapsed.contains(&fi), |r| {
+                    r.pb(dp(gap_after(ix + 1, self.rows.len())))
+                })
                 .child(self.file_header(fi, w, cx)),
+            Row::Image(_) => self.image_comparison(fi, cx),
             Row::Gap(_, id) => {
                 use crate::git::RevealFrom;
                 let gap = &self
@@ -1523,13 +1655,10 @@ impl Viewer {
             Row::Draft(_) => base
                 .h(self.draft_height + self.state.zoom.px(2. * FLOATING_INSET))
                 .bg(rgb(p.bg)),
-            Row::End(_) => div().w_full().pb(dp(CARD_GAP)).child(
-                div()
-                    .w_full()
-                    .h(dp(CARD_RADIUS))
-                    .bg(rgb(p.bg))
-                    .rounded_b(dp(CARD_RADIUS)),
-            ),
+            Row::End(_) => div()
+                .w_full()
+                .pb(dp(gap_after(ix + 1, self.rows.len())))
+                .child(div().w_full().h(dp(CARD_BOTTOM)).bg(rgb(p.bg))),
             Row::Code(_, a, b) => {
                 if let Some(i) = a.or(b)
                     && f.lines[i].kind == Kind::Hunk
@@ -1585,7 +1714,7 @@ impl Viewer {
             .overflow_hidden()
             .min_h(dp(22.))
             .py(dp(2.))
-            .pr(dp(6.))
+            .pr(dp(if self.files.enabled { 8. } else { 6. }))
             .when(split && side == Side::Source, |s| {
                 s.border_l_1().border_color(rgb(p.layer))
             });
@@ -1641,7 +1770,8 @@ impl Viewer {
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |v, e: &MouseUpEvent, _, cx| {
-                        if e.click_count == 1
+                        if !e.modifiers.platform
+                            && e.click_count == 1
                             && let Some(n) = side.number(&v.code_file(fi).lines[li])
                         {
                             v.blame_line(fi, side, n, cx);
@@ -1696,8 +1826,23 @@ impl Viewer {
             .on_line(fi, li)
             .filter_map(|(i, h)| Some((h.bytes(li, line, represented_side)?, i == self.hit)))
             .collect();
-        let text = StyledText::new(line.text.clone())
-            .with_highlights(styles(line, side, p, selection, &matches, &marks));
+        let link = self.definition_underline(fi, li, side);
+        let tokens = if self.files.enabled {
+            self.files.tokens(li)
+        } else if side == Side::Base {
+            line.base_tokens.as_deref().unwrap_or(&line.tokens)
+        } else {
+            &line.tokens
+        };
+        let text = StyledText::new(line.text.clone()).with_highlights(styles(
+            line,
+            tokens,
+            p,
+            selection,
+            &matches,
+            &marks,
+            link.as_ref(),
+        ));
         let layout = text.layout().clone();
         let drag = layout.clone();
         let bg = if f.whole() {
@@ -1715,10 +1860,11 @@ impl Viewer {
                 side,
                 line: side.number(line).unwrap(),
             }
-            .secondary_click(cx),
+            .secondary_click_at(Some((li, layout.clone())), cx),
         )
         .bg(rgb(bg))
         .cursor(CursorStyle::IBeam)
+        .when(link.is_some(), |s| s.cursor_pointer())
         .text_color(rgb(p.code_text))
         .font_family(self.state.code_font.clone())
         .text_size(dp(12.))
@@ -1775,7 +1921,19 @@ impl Viewer {
                         if let Some(b) = selected {
                             endpoint.set(layout.position_for_index(b.byte));
                         }
-                        if let (Some(g), Some(h)) = (&geometry, &active) {
+                        if let Some(g) = &geometry
+                            && g.row == li
+                            && let Some(range) = &g.definition
+                        {
+                            g.start.set(layout.position_for_index(range.start));
+                            g.bottom.set(
+                                layout
+                                    .position_for_index(range.end)
+                                    .map(|p| p.y + layout.line_height()),
+                            );
+                        } else if let (Some(g), Some(h)) = (&geometry, &active)
+                            && g.definition.is_none()
+                        {
                             if h.first == li {
                                 g.start.set(layout.position_for_index(h.start));
                             }
@@ -1798,7 +1956,8 @@ impl Viewer {
                 .whitespace_normal()
                 .debug_selector(|| format!("code-{fi}-{li}-{}", side.label()))
                 .on_click(cx.listener(move |v, event: &ClickEvent, _, cx| {
-                    if event.standard_click()
+                    if !event.modifiers().platform
+                        && event.standard_click()
                         && event.click_count() == 1
                         && v.selection.is_some_and(|(a, b)| a == b)
                         && let Some(n) = side.number(&v.code_file(fi).lines[li])
@@ -1809,9 +1968,33 @@ impl Viewer {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v, e: &MouseDownEvent, w, cx| {
+                        if e.modifiers.platform {
+                            cx.stop_propagation();
+                            w.prevent_default();
+                            if side == Side::Source {
+                                v.hover_code(
+                                    CodePointer {
+                                        pos: Pos {
+                                            file: fi,
+                                            side,
+                                            line: li,
+                                            byte: 0,
+                                        },
+                                        point: e.position,
+                                        command: true,
+                                        click: true,
+                                    },
+                                    &layout,
+                                    w,
+                                    cx,
+                                );
+                            }
+                            return;
+                        }
                         if e.modifiers.control {
                             return;
                         }
+                        v.cancel_definition();
                         v.dismiss_hover(cx);
                         let unit = if e.click_count == 2 {
                             SelectionUnit::Word
@@ -1843,17 +2026,22 @@ impl Viewer {
                         cx.notify()
                     }),
                 )
-                .on_mouse_move(cx.listener(move |v, e: &MouseMoveEvent, _, cx| {
+                .on_mouse_move(cx.listener(move |v, e: &MouseMoveEvent, w, cx| {
                     if e.pressed_button.is_none() {
                         v.hover_code(
-                            Pos {
-                                file: fi,
-                                side,
-                                line: li,
-                                byte: 0,
+                            CodePointer {
+                                pos: Pos {
+                                    file: fi,
+                                    side,
+                                    line: li,
+                                    byte: 0,
+                                },
+                                point: e.position,
+                                command: e.modifiers.platform,
+                                click: false,
                             },
                             &drag,
-                            e.position,
+                            w,
                             cx,
                         );
                     }
@@ -2100,11 +2288,12 @@ impl Viewer {
                 div().min_h(dp(18.)).whitespace_normal().child(
                     StyledText::new(line.text.clone()).with_highlights(styles(
                         line,
-                        Side::Source,
+                        &line.tokens,
                         p,
                         None,
                         &[],
                         &[],
+                        None,
                     )),
                 )
             }));
@@ -2195,15 +2384,15 @@ impl Viewer {
             )
             .on_click(cx.listener(move |v, _, _, cx| v.select_interface_font(face, cx)))
         });
-        let display_switch = |id: &'static str, title: &'static str, progress, last| {
+        let display_switch = |id: &'static str, title: &'static str, slide, last| {
             row()
                 .id(id)
                 .w_full()
                 .h(dp(44.))
                 .px_3()
                 .gap_2()
-                .rounded_t(dp(5.))
-                .rounded_b(dp(if last { 20. } else { 5. }))
+                .rounded_t(dp(GROUP_INNER_RADIUS))
+                .rounded_b(dp(if last { 20. } else { GROUP_INNER_RADIUS }))
                 .bg(rgb(p.panel))
                 .focusable()
                 .tab_stop(true)
@@ -2213,13 +2402,13 @@ impl Viewer {
                 .focus(move |s| s.border_color(rgb(p.accent)))
                 .child(label(title, p.text))
                 .child(div().flex_1())
-                .child(switch_at(progress, p))
+                .child(animated_switch(slide, p))
         };
         let layouts = self.view_selector(ViewSelector::DiffLayout, cx);
         let whitespace = display_switch(
             "show-whitespace",
             "Show whitespace changes",
-            self.whitespace_slide.value(),
+            &self.whitespace_slide,
             false,
         )
         .debug_selector(|| "Show whitespace changes".into())
@@ -2227,7 +2416,7 @@ impl Viewer {
         let diff_signs = display_switch(
             "show-line-signs",
             "Show +/− beside line numbers",
-            self.signs_slide.value(),
+            &self.signs_slide,
             false,
         )
         .debug_selector(|| "Show line signs".into())
@@ -2241,7 +2430,7 @@ impl Viewer {
         let folder_counts = display_switch(
             "show-folder-line-counts",
             "Show folder line counts",
-            self.folder_counts_slide.value(),
+            &self.folder_counts_slide,
             true,
         )
         .debug_selector(|| "Show folder line counts".into())
@@ -2298,6 +2487,7 @@ impl Viewer {
                     .child(diff_signs)
                     .child(folder_counts),
             ))
+            .child(group("Language servers", self.language_server_settings(cx)))
             .child(group(
                 "Interface font",
                 settings_options().children(face_rows),
@@ -2309,7 +2499,6 @@ impl Viewer {
                     .child(sample)
                     .child(settings_options().children(font_rows)),
             ))
-            .child(group("Language server", self.language_server_settings(cx)))
             .child(group("Code theme", settings_options().children(theme_rows)))
             .children(
                 [ColorSetting::Accent, ColorSetting::Background]
@@ -2400,23 +2589,21 @@ impl Viewer {
 }
 fn styles(
     line: &crate::git::Line,
-    side: Side,
+    tokens: &[(Range<usize>, usize)],
     p: Palette,
     selection: Option<Range<usize>>,
     hits: &[(Range<usize>, bool)],
     notes: &[Range<usize>],
+    link: Option<&Range<usize>>,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let mut cuts = vec![0, line.text.len()];
-    let tokens = match side {
-        Side::Base => line.base_tokens.as_deref().unwrap_or(&line.tokens),
-        Side::Source => &line.tokens,
-    };
     for r in tokens
         .iter()
         .map(|(r, _)| r)
         .chain(selection.iter())
         .chain(hits.iter().map(|(range, _)| range))
         .chain(notes.iter())
+        .chain(link)
     {
         cuts.extend([r.start, r.end])
     }
@@ -2458,10 +2645,18 @@ fn styles(
             } else {
                 None
             };
-            (color.is_some() || bg.is_some()).then_some((
+            let underline = link
+                .filter(|range| range.contains(&left))
+                .map(|_| UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(rgb(p.accent).into()),
+                    wavy: false,
+                });
+            (color.is_some() || bg.is_some() || underline.is_some()).then_some((
                 left..right,
                 HighlightStyle {
                     color,
+                    underline,
                     background_color: bg.map(|c| rgb(c).into()),
                     ..Default::default()
                 },
@@ -2476,11 +2671,19 @@ impl Render for Viewer {
             .startup_elapsed()
             .map(|elapsed| startup::ink(p, elapsed));
         self.note_transfers.retain(|_, slide| slide.moving());
+        let now = cx.background_executor().now();
+        self.previews.begin_frame(now);
+        self.check_started.retain(|_, started| {
+            now.saturating_duration_since(*started) < crate::motion::CHECK_DURATION
+        });
         if skeleton.is_some()
             || !self.note_transfers.is_empty()
             || self.find_slide.moving()
             || (self.find_open && self.choices.moving())
             || self.filters_slide.moving()
+            || (!self.files.enabled
+                && self.filters_open
+                && (self.reviewed_slide.moving() || self.preset_slides.iter().any(|s| s.moving())))
             || self.resolved_slide.moving()
             || self.segment_motion.iter().any(|s| s.moving())
             || self.panel_slide.moving()
@@ -2506,6 +2709,9 @@ impl Render for Viewer {
             .font_weight(FontWeight::NORMAL)
             .line_height(relative(1.35))
             .size_full()
+            .on_modifiers_changed(cx.listener(|v, e: &ModifiersChangedEvent, w, cx| {
+                v.definition_modifier(e.modifiers.platform, w, cx)
+            }))
             .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, w, cx| {
                 v.pointer_left_code(e.position, cx);
                 if let Some((origin, start)) = v.resize_start {
@@ -2572,6 +2778,11 @@ impl Render for Viewer {
                 v.invoke_find(w, cx);
             }))
             .on_action(cx.listener(|v, _: &DismissPanel, w, cx| {
+                if v.definition_pending() {
+                    v.cancel_definition();
+                    cx.notify();
+                    return;
+                }
                 if v.dismiss_hover(cx) {
                     return;
                 }
@@ -2632,6 +2843,9 @@ impl Render for Viewer {
             .child(self.topbar(w, cx))
             .child(self.toolbar(w, cx))
             .child(page)
+            .when_some(self.definition_choices(), |root, targets| {
+                root.child(self.definition_picker(targets, w, cx))
+            })
             .when(
                 !self.hover.content.is_empty()
                     && self.picker.is_none()
@@ -2664,6 +2878,17 @@ impl Render for Viewer {
                             .when(!self.status.is_empty(), |s| {
                                 s.child(label(self.status.clone(), p.text))
                             }),
+                    )
+                },
+            )
+            .when(
+                !self.files.enabled && self.definition_notice.is_some(),
+                |root| {
+                    root.child(
+                        self.definition_pill()
+                            .absolute()
+                            .bottom(dp(16.))
+                            .right(dp(16.)),
                     )
                 },
             )

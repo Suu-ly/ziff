@@ -1,6 +1,22 @@
 use std::time::{Duration, Instant};
 
 pub const FILTER_DURATION: Duration = Duration::from_millis(300);
+pub const CHECK_DURATION: Duration = Duration::from_millis(300);
+
+pub fn check_progress(elapsed: Duration) -> f32 {
+    const EASING: Curve = Curve::Cubic {
+        x: [0.33, 0.68],
+        y: [1., 1.],
+    };
+    EASING.value((elapsed.as_secs_f64() / CHECK_DURATION.as_secs_f64()).min(1.)) as f32
+}
+
+#[test]
+fn checkmark_uses_eased_path_length() {
+    assert_eq!(check_progress(Duration::ZERO), 0.);
+    assert!((check_progress(CHECK_DURATION / 2) - 0.8722).abs() < 0.0001);
+    assert_eq!(check_progress(CHECK_DURATION), 1.);
+}
 pub const NOTE_TRANSFER_DURATION: Duration = Duration::from_millis(300);
 pub const PANEL_DURATION: Duration = Duration::from_millis(450);
 
@@ -10,6 +26,10 @@ enum Curve {
     Panel,
 }
 
+#[expect(
+    clippy::approx_constant,
+    reason = "These are sampled animation keyframes, including the value 0.3183"
+)]
 const PANEL_STOPS: [(f64, f64); 22] = [
     (0., 0.),
     (0.03, 0.0072),
@@ -353,9 +373,13 @@ struct EdgeFade {
     from: f32,
     scrolled: bool,
 }
+pub(crate) fn fade_progress(started: Instant, now: Instant) -> f32 {
+    (now.saturating_duration_since(started).as_secs_f32() / 0.150).min(1.)
+}
+
 impl EdgeFade {
     fn opacity(self, now: Instant) -> f32 {
-        let t = (now.saturating_duration_since(self.started).as_secs_f32() / 0.150).min(1.);
+        let t = fade_progress(self.started, now);
         let to = if self.scrolled { 1. } else { 0. };
         self.from + (to - self.from) * t
     }

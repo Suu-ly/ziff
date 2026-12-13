@@ -1,6 +1,34 @@
 use super::*;
 use crate::navigation::{Entry, TREE_ROW_HEIGHT};
 
+const INDENT: f32 = 8.;
+
+// Each virtual row owns just its segments. Skip the parts covered by the
+// row highlight while keeping the other branches visible on tree hover.
+fn indent_guides(ix: usize, depth: usize, color: u32) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .invisible()
+        .group_hover("file-tree", |s| s.visible())
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .group_hover("tree-row", |s| s.invisible())
+                .children((0..depth).map(|level| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(dp((level as f32 + 0.5) * INDENT))
+                        .w(dp(1.))
+                        .bg(rgb(color))
+                        .debug_selector(|| format!("tree-guide-{ix}-{level}"))
+                })),
+        )
+}
+
 impl Viewer {
     pub(super) fn file_tree(&self, cx: &Context<Self>) -> impl IntoElement {
         let mut list = gpui_component::v_virtual_list(
@@ -54,6 +82,49 @@ impl Viewer {
         shape(text, run)
     }
 
+    pub(crate) fn fit_definition(
+        full: &ShapedLine,
+        mut run: TextRun,
+        width: Pixels,
+        w: &Window,
+    ) -> ShapedLine {
+        use unicode_segmentation::UnicodeSegmentation;
+        if full.width <= width {
+            return full.clone();
+        }
+        let mut shape = |text: SharedString| {
+            run.len = text.len();
+            w.text_system()
+                .shape_line(text, full.font_size, std::slice::from_ref(&run), None)
+        };
+        let ellipsis = shape("…".into());
+        if width < ellipsis.width {
+            return shape("".into());
+        }
+        let start = full
+            .index_for_x(full.width - width + ellipsis.width)
+            .unwrap_or(0);
+        for (i, _) in full
+            .text
+            .grapheme_indices(true)
+            .filter(|(i, _)| *i >= start)
+        {
+            let line = shape(format!("…{}", &full.text[i..]).into());
+            if line.width <= width {
+                return line;
+            }
+        }
+        ellipsis
+    }
+
+    pub(super) fn definition_label(&self, title: &str, w: &Window) -> Div {
+        let style = TextStyle {
+            color: rgb(self.colors.text).into(),
+            ..w.text_style()
+        };
+        self.measured_label(title, px(12.), style, Self::fit_definition, w)
+    }
+
     pub(super) fn fitted_label(&self, name: &str, size: Pixels, w: &Window) -> Div {
         let style = TextStyle {
             color: rgb(self.colors.text).into(),
@@ -67,6 +138,17 @@ impl Viewer {
         name: &str,
         size: Pixels,
         style: TextStyle,
+        w: &Window,
+    ) -> Div {
+        self.measured_label(name, size, style, Self::fit_filename, w)
+    }
+
+    fn measured_label(
+        &self,
+        name: &str,
+        size: Pixels,
+        style: TextStyle,
+        fit: fn(&ShapedLine, TextRun, Pixels, &Window) -> ShapedLine,
         w: &Window,
     ) -> Div {
         let size = size * self.state.zoom.factor();
@@ -84,9 +166,7 @@ impl Viewer {
             .overflow_hidden()
             .child(
                 canvas(
-                    move |bounds, w, _| {
-                        Self::fit_filename(&full, run.clone(), bounds.size.width, w)
-                    },
+                    move |bounds, w, _| fit(&full, run.clone(), bounds.size.width, w),
                     |bounds, line, w, cx| {
                         let _ = line.paint(bounds.origin, bounds.size.height, w, cx);
                     },
@@ -97,9 +177,18 @@ impl Viewer {
             )
     }
     fn tree_item(&self, ix: usize, w: &Window, cx: &Context<Self>) -> AnyElement {
-        let tree_row = &self.displayed_tree().rows[ix];
+        let tree_row = &self.displayed_tree().rows()[ix];
         let p = self.colors;
+        let active = match &tree_row.entry {
+            Entry::Directory { .. } => false,
+            Entry::File(i) if self.files.enabled => self
+                .files
+                .tab()
+                .is_some_and(|t| t.path == self.files.entries()[*i].path),
+            Entry::File(i) => self.active_file == Some(*i),
+        };
         let base = row()
+            .group("tree-row")
             .w_full()
             .min_w_0()
             .h(dp(TREE_ROW_HEIGHT))
@@ -107,25 +196,20 @@ impl Viewer {
             .pl(dp(10.))
             .pr_2()
             .gap_2()
+            .when(active, |s| s.bg(rgb(p.tint)))
+            .hover(move |s| s.bg(rgb(if active { p.tint } else { p.layer })))
             .cursor_pointer();
         // Only the name column clips. Counters are independent of depth and sidebar width.
         let name_column = div().flex_1().min_w_0().h_full().overflow_hidden();
-        const INDENT: f32 = 8.;
         let branch = row()
             .relative()
             .w_full()
             .h_full()
             .gap_2()
             .pl(dp(tree_row.depth as f32 * INDENT))
-            .children((0..tree_row.depth).map(|depth| {
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(dp((depth as f32 + 0.5) * INDENT))
-                    .w(dp(1.))
-                    .group_hover("file-tree", |s| s.bg(rgb(p.tree_guide())))
-            }));
+            .when(!active && tree_row.depth > 0, |s| {
+                s.child(indent_guides(ix, tree_row.depth, p.tree_guide()))
+            });
         match &tree_row.entry {
             Entry::Directory {
                 path,
@@ -142,7 +226,6 @@ impl Viewer {
                 };
                 base.id(SharedString::from(format!("dir-{}", path.display())))
                     .debug_selector(|| format!("folder-{}", path.display()))
-                    .hover(move |s| s.bg(rgb(p.layer)))
                     .child(
                         name_column.child(
                             branch
@@ -191,12 +274,9 @@ impl Viewer {
                     let entry = &self.files.entries()[fi];
                     let path = entry.path.clone();
                     let hint = path.display().to_string();
-                    let active = self.files.tab().is_some_and(|t| t.path == path);
                     return base
                         .id(("tracked", fi))
                         .debug_selector(|| format!("tracked-{fi}"))
-                        .when(active, |s| s.bg(rgb(p.tint)))
-                        .hover(move |s| s.bg(rgb(if active { p.tint } else { p.layer })))
                         .child(
                             name_column.child(
                                 branch
@@ -221,11 +301,8 @@ impl Viewer {
                 }
                 let f = &self.review.files[fi];
                 let hint = paths_tooltip(f);
-                let active = self.active_file == Some(fi);
                 base.id(("file", fi))
                     .debug_selector(|| format!("sidebar-{fi}"))
-                    .when(active, |s| s.bg(rgb(p.tint)))
-                    .hover(move |s| s.bg(rgb(if active { p.tint } else { p.layer })))
                     .child(
                         name_column.child(
                             branch
@@ -563,7 +640,18 @@ impl Viewer {
                 },
             )
             .when(!picker.loading_history && !picker.results.is_empty(), |s| {
-                s.child(results)
+                s.child(
+                    column()
+                        .relative()
+                        .h(list_height)
+                        .flex_shrink_0()
+                        .child(results)
+                        .child(scrollbar::area(
+                            "picker-bar",
+                            picker.scroll.base_handle(),
+                            p,
+                        )),
+                )
             });
         let popup = if let Some(trigger) = trigger {
             let left = trigger

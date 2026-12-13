@@ -1,9 +1,12 @@
 use crate::viewer::Viewer;
 use gpui::*;
 
-pub const CARD_RADIUS: f32 = 12.;
+pub const CARD_RADIUS: f32 = 20.;
+pub const CARD_BOTTOM: f32 = 12.;
 pub const HEADER_HEIGHT: f32 = 40.;
-pub const CARD_GAP: f32 = 8.;
+pub fn gap_after(next: usize, row_count: usize) -> f32 {
+    if next < row_count { 8. } else { 0. }
+}
 
 pub(crate) struct CardFrame {
     pub file: usize,
@@ -50,7 +53,7 @@ impl Viewer {
                 .scroll
                 .bounds_for_item(next - 1)
                 .map_or(viewport.bottom() + self.state.zoom.px(CARD_RADIUS), |b| {
-                    b.bottom() - self.state.zoom.px(CARD_GAP)
+                    b.bottom() - self.state.zoom.px(gap_after(next, self.rows.len()))
                 });
             if bottom > viewport.top() {
                 cards.push(CardFrame {

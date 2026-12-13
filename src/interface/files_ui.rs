@@ -1,5 +1,16 @@
 use super::*;
+use crate::image_preview::{Location, Pair};
 use crate::snapshot::Document;
+
+fn file_loader(color: u32) -> Div {
+    div().flex().items_center().justify_center().child(
+        div()
+            .id("file-loader")
+            .size(dp(16.))
+            .debug_selector(|| "File spinner".into())
+            .child(spinner(color, 16)),
+    )
+}
 
 impl Viewer {
     pub(crate) fn source_row(&self, line: usize, cx: &Context<Self>) -> Div {
@@ -7,6 +18,8 @@ impl Viewer {
     }
     pub(super) fn file_document(&self, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.colors;
+        #[cfg(test)]
+        let record = self.file_frames.is_some().then(|| cx.entity());
         column()
             .id("source-pane")
             .debug_selector(|| "File pane".into())
@@ -19,12 +32,30 @@ impl Viewer {
             .bg(rgb(p.bg))
             .child(self.file_contents(cx))
             .when(
-                self.blame.is_some() || self.review.source_worktree.is_some(),
+                self.files.tab().and_then(|t| t.preview()).is_none()
+                    && (self.definition_notice.is_some()
+                        || self.blame.is_some()
+                        || self.review.source_worktree.is_some()),
                 |pane| pane.child(self.file_attribution(w, cx)),
             )
             .child(
                 canvas(
-                    |_, _, _| (),
+                    move |_, _, _cx| {
+                        #[cfg(test)]
+                        if let Some(view) = record {
+                            view.update(_cx, |v, _| {
+                                let top = v.files.text().map(|_| {
+                                    (
+                                        v.files.tab().unwrap().id,
+                                        v.document_scroll().logical_scroll_top(),
+                                    )
+                                });
+                                if let Some(frames) = &mut v.file_frames {
+                                    frames.push(top)
+                                }
+                            });
+                        }
+                    },
                     move |bounds, _, w, _| crate::cards::mask_corners(bounds, p.panel, w),
                 )
                 .absolute()
@@ -32,23 +63,43 @@ impl Viewer {
             )
     }
 
-    fn file_attribution(&self, w: &Window, cx: &Context<Self>) -> Div {
-        let attribution = self
-            .review_metadata(w)
-            .id("file-attribution")
-            .debug_selector(|| "File attribution".into())
+    fn attribution_pill(&self, content: Div) -> Div {
+        content
             .rounded_full()
             .bg(rgb(self.colors.layer))
             .px_3()
             .py_1()
             .occlude()
-            .on_scroll_wheel(cx.listener(|v, e: &ScrollWheelEvent, _, cx| {
-                if let Some(tab) = v.files.tab() {
-                    tab.scroll.scroll_by(-e.delta.pixel_delta(px(20.)).y);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }));
+    }
+
+    pub(super) fn definition_pill(&self) -> Div {
+        self.attribution_pill(
+            row().min_w_0().child(
+                label(
+                    "No definition in the reviewed source",
+                    self.colors.warning(),
+                )
+                .truncate(),
+            ),
+        )
+        .debug_selector(|| "Definition notice".into())
+    }
+
+    fn file_attribution(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let attribution = if self.definition_notice.is_some() {
+            self.definition_pill()
+        } else {
+            self.attribution_pill(self.review_metadata(w))
+                .debug_selector(|| "File attribution".into())
+        }
+        .id("file-attribution")
+        .on_scroll_wheel(cx.listener(|v, e: &ScrollWheelEvent, _, cx| {
+            if let Some(tab) = v.files.tab() {
+                tab.scroll.scroll_by(-e.delta.pixel_delta(px(20.)).y);
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }));
         row()
             .absolute()
             .left(dp(FLOATING_INSET))
@@ -75,6 +126,7 @@ impl Viewer {
         let Some(tab) = self.files.tab() else {
             return pane.child(review_state_message(ReviewState::NoFiles, p.dark));
         };
+        let location = Location::Tab(tab.id);
         let pane = pane.child(
             row()
                 .w_full()
@@ -91,6 +143,16 @@ impl Viewer {
                         .min_w_0()
                         .truncate(),
                 )
+                .when_some(
+                    tab.image.filter(|b| !self.previews.failed(*b)),
+                    |header, blob| {
+                        if blob.svg() {
+                            header.child(self.file_svg_toggle(tab.show_text, cx))
+                        } else {
+                            self.playback_button(header, location, Pair::single(blob), cx)
+                        }
+                    },
+                )
                 .when(
                     matches!(tab.document, Some(Document::Text(..) | Document::Binary)),
                     |header| {
@@ -105,15 +167,53 @@ impl Viewer {
                     },
                 ),
         );
+        if let Some(blob) = tab.preview() {
+            return pane.child(
+                column()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .p_2()
+                    .child(
+                        self.image_canvas(location, Pair::single(blob), blob, cx)
+                            .size_full()
+                            .debug_selector(|| "File image".into()),
+                    )
+                    .when(self.previews.loading(blob), |content| {
+                        content.child(file_loader(p.dim).absolute().inset_0())
+                    }),
+            );
+        }
         match &tab.document {
             Some(Document::Text(..)) => {
                 let view = cx.entity();
+                let preparing_definition = self
+                    .center_match
+                    .as_ref()
+                    .is_some_and(|g| g.definition.is_some());
                 pane.child(
                     column()
                         .relative()
                         .flex_1()
                         .min_h_0()
                         .overflow_hidden()
+                        // The list reads its initial offset in prepaint. Measure the destination
+                        // against the final pane width before the list lays out its first rows.
+                        .when(preparing_definition, |pane| {
+                            let view = view.clone();
+                            pane.child(
+                                canvas(
+                                    move |bounds, w, cx| {
+                                        view.update(cx, |v, cx| {
+                                            v.center_search_result(bounds, None, w, cx)
+                                        })
+                                    },
+                                    |_, _, _, _| (),
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                        })
                         .child(
                             list(
                                 tab.scroll.clone(),
@@ -134,12 +234,17 @@ impl Viewer {
                             )
                             .absolute()
                             .inset_0(),
-                        ),
+                        )
+                        .child(scrollbar::document(
+                            ("source-bar", tab.id.0),
+                            &tab.scroll,
+                            p,
+                        )),
                 )
             }
             Some(Document::Binary) => pane.child(message("Binary file".into())),
             Some(Document::Message(text)) => pane.child(message(text.clone())),
-            None => pane.child(div().p_3().child(spinner(p.dim, 16))),
+            None => pane.child(file_loader(p.dim).w_full().min_h_0().flex_1()),
         }
     }
 }

@@ -1,7 +1,8 @@
 use super::*;
+use crate::image_preview::Blob;
 use crate::interface::file_tabs::TabEvent;
 use crate::shortcuts::FileTabCommand;
-use crate::snapshot::{self, Document, Selection};
+use crate::snapshot::{Document, Selection};
 use std::path::Path;
 
 impl Viewer {
@@ -62,7 +63,7 @@ impl Viewer {
         };
         if !self.files.enabled {
             self.files.diff_selection = selection;
-        } else if let Some(t) = self.files.tab_mut() {
+        } else if let Some(t) = self.files.tab_mut().filter(|t| t.preview().is_none()) {
             t.selection = selection;
         }
         self.selection_drag = None;
@@ -70,13 +71,56 @@ impl Viewer {
     }
     fn restore_selection(&mut self) {
         let s = if self.files.enabled {
-            self.files.tab().map(|t| t.selection).unwrap_or_default()
+            self.files
+                .tab()
+                .filter(|t| t.preview().is_none())
+                .map(|t| t.selection)
+                .unwrap_or_default()
         } else {
             self.files.diff_selection
         };
         self.selection = s.range;
         self.selected_diff = s.whole;
     }
+
+    pub(crate) fn set_file_svg_text(&mut self, text: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.files.tab() else { return };
+        if tab.show_text == text || !tab.image.is_some_and(Blob::svg) {
+            return;
+        }
+        if !text {
+            self.stash_selection();
+            self.center_match = None;
+            self.cancel_definition();
+            self.diff_menu = None;
+            self.hover.reset();
+            self.blame_cache.reset_view();
+            self.blame = None;
+        }
+        self.files.tab_mut().unwrap().show_text = text;
+        if text {
+            self.restore_selection();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn image_failed(&mut self, blob: Blob, cx: &mut Context<Self>) {
+        if blob.svg()
+            && self.files.enabled
+            && self.files.tab().and_then(|tab| tab.preview()) == Some(blob)
+        {
+            self.set_file_svg_text(true, cx);
+        }
+        // A single failed side keeps its placeholder when the other side is valid.
+        if self
+            .rows
+            .iter()
+            .any(|row| matches!(row, Row::Image(i) if !self.previews.showing(*i)))
+        {
+            self.rebuild();
+        }
+    }
+
     pub fn switch_view(&mut self, files: bool, w: &mut Window, cx: &mut Context<Self>) {
         if files == self.files.enabled {
             return;
@@ -88,6 +132,7 @@ impl Viewer {
             self.close_panel(w, cx);
         }
         self.hover.reset();
+        self.cancel_definition();
         self.files.enabled = files;
         self.tree_layout += 1;
         self.restore_selection();
@@ -105,16 +150,22 @@ impl Viewer {
         cx.notify();
     }
     pub(super) fn sync_snapshot(&mut self, cx: &mut Context<Self>) {
-        if self.review.head.is_empty() || (!self.files.enabled && self.files.revision.is_none()) {
+        if self.review.head.is_empty() {
             return;
         }
         let revision = (self.review.root.clone(), self.review.head.clone());
-        if self.files.revision.as_ref() == Some(&revision) && self.files.error.is_none() {
+        if self.files.revision.as_ref() == Some(&revision)
+            && (self.files.error.is_none() || !self.files.enabled)
+        {
             return;
         }
+        self.cancel_definition();
+        let tab_count = self.files.tabs.len();
         self.files.begin_listing(revision.clone());
+        if self.files.tabs.len() != tab_count {
+            self.sync_tab_headers(cx);
+        }
         let generation = self.files.generation;
-        self.sync_tab_headers(cx);
         self.files.tree.set_zoom(self.state.zoom);
         if self.files.enabled {
             self.selection = None;
@@ -122,19 +173,24 @@ impl Viewer {
             self.refresh_file_picker(cx);
             self.search(&self.ui.find.read(cx).value(), false, cx);
         }
-        let work = cx.background_spawn(async move {
-            snapshot::entries(&revision.0, &revision.1).map(snapshot::Listing::from)
-        });
+        let request = self.files.request_listing(&revision);
+        let work = cx.background_spawn(async move { request.load() });
         cx.spawn(async move |view, cx| {
             let result = work.await;
             let _ = view.update(cx, |v, cx| {
-                if v.files.generation != generation {
+                if v.files.generation != generation || !v.files.listing {
                     return;
                 }
                 match result {
                     Ok(listing) => {
+                        let tab_count = v.files.tabs.len();
                         v.files.accept(listing);
-                        v.sync_tab_headers(cx);
+                        if v.files.tabs.len() != tab_count {
+                            v.sync_tab_headers(cx);
+                        }
+                        if v.files.enabled {
+                            v.reveal_sidebar_file();
+                        }
                     }
                     Err(err) => {
                         v.files.listing = false;
@@ -144,8 +200,8 @@ impl Viewer {
                 if v.files.enabled {
                     v.load_active_tab(cx);
                     v.refresh_file_picker(cx);
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -156,12 +212,49 @@ impl Viewer {
         };
         let query = self.ui.quick.read(cx).value();
         if self.files.enabled {
-            picker.search_snapshot(self.files.entries(), &self.files.tree.matches, &query);
+            picker.search_snapshot(self.files.entries(), self.files.tree.matches(), &query);
         } else {
             picker.search(&self.review.files, &self.shown, &query);
         }
     }
-    fn sync_tab_headers(&self, cx: &mut Context<Self>) {
+    pub(super) fn show_prepared_file(
+        &mut self,
+        path: &Path,
+        document: Option<Document>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.files.enabled {
+            self.stash_selection();
+        }
+        if let Some(index) = self.files.tab_for_path(path) {
+            self.files.activate(index);
+        } else {
+            self.files
+                .open_new(path, true, cx.focus_handle().tab_stop(true));
+            self.sync_tab_headers(cx);
+        }
+        if let Some(document) = document {
+            self.files.tab_mut().unwrap().set_document(document);
+        }
+        // Source-location navigation always targets actual text.
+        if let Some(tab) = self
+            .files
+            .tab_mut()
+            .filter(|t| t.image.is_some_and(Blob::svg))
+        {
+            tab.show_text = true;
+        }
+        if self.files.enabled {
+            self.active_tab_changed(cx);
+            self.reveal_active_tab(cx);
+        } else {
+            self.switch_view(true, w, cx);
+            self.reveal_sidebar_file();
+        }
+    }
+
+    pub(super) fn sync_tab_headers(&self, cx: &mut Context<Self>) {
         self.file_tabs
             .update(cx, |strip, cx| strip.set_tabs(&self.files, cx));
     }
@@ -194,11 +287,14 @@ impl Viewer {
     }
 
     pub fn open_snapshot_file(&mut self, path: &Path, append: bool, cx: &mut Context<Self>) {
-        if let Some(index) = self.files.tabs.iter().position(|tab| tab.path == path) {
+        if let Some(index) = self.files.tab_for_path(path) {
             self.activate_tab(index, cx);
             return;
         }
         self.stash_selection();
+        if !append && let Some(tab) = self.files.tab() {
+            self.previews.forget_tab(tab.id);
+        }
         self.files
             .open_new(path, append, cx.focus_handle().tab_stop(true));
         self.sync_tab_headers(cx);
@@ -206,6 +302,7 @@ impl Viewer {
     }
 
     fn activate_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.cancel_definition();
         if self.files.active != Some(index) {
             self.stash_selection();
             self.files.activate(index);
@@ -239,11 +336,13 @@ impl Viewer {
     }
 
     pub fn close_file_tab(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_definition();
         let focus_tab = self.files.tabs[index].focus.contains_focused(w, cx);
         let active = self.files.active == Some(index);
         if active {
             self.stash_selection();
         }
+        self.previews.forget_tab(self.files.tabs[index].id);
         self.files.close(index);
         self.sync_tab_headers(cx);
         if focus_tab {
@@ -255,18 +354,29 @@ impl Viewer {
         cx.notify();
     }
     fn active_tab_changed(&mut self, cx: &mut Context<Self>) {
+        self.diff_menu = None;
+        self.cancel_definition();
         self.hover.reset();
         self.restore_selection();
         self.blame_cache.reset_view();
         self.blame = None;
-        if let Some(ix) = self.files.reveal_active_file() {
-            self.files.sidebar.scroll_to_item(ix, ScrollStrategy::Top);
-        }
+        self.reveal_sidebar_file();
         self.load_active_tab(cx);
         self.search(&self.ui.find.read(cx).value(), false, cx);
         cx.notify();
     }
+    fn reveal_sidebar_file(&mut self) {
+        if let Some(ix) = self.files.reveal_active_file() {
+            self.files.sidebar.scroll_to_item(ix, ScrollStrategy::Top);
+        }
+    }
     fn load_active_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(blob) = self.files.tab().and_then(|t| t.preview())
+            && blob.svg()
+            && self.previews.failed(blob)
+        {
+            self.set_file_svg_text(true, cx);
+        }
         if self.files.tab().is_some_and(|tab| tab.document.is_some()) {
             self.warm_active_hover(cx);
             return;
@@ -275,28 +385,70 @@ impl Viewer {
             return;
         };
         let root = root.clone();
-        let Some((request, entry)) = self.files.start_load() else {
+        let Some((request, document)) = self.files.start_load() else {
             return;
         };
+        let deadline = cx
+            .background_executor()
+            .timer(crate::snapshot::FIRST_FRAME_BUDGET);
+        let (send, readable) = async_channel::bounded(1);
+        #[cfg(test)]
+        let gate = self.highlight_gate.take();
         let work = cx.background_spawn(async move {
-            entry
-                .load(&root)
-                .unwrap_or_else(|e| Document::Message(format!("Could not read file: {e}")))
+            let doc = document.read(&root);
+            if doc.needs_highlight() {
+                let _ = send.try_send(doc.clone());
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    let _ = gate.recv().await;
+                }
+                doc.highlight();
+            }
+            doc
+        });
+        self.publish_file(request, readable, deadline, work, cx);
+    }
+
+    fn publish_file(
+        &self,
+        request: crate::snapshot::TabLoad,
+        readable: async_channel::Receiver<Document>,
+        deadline: Task<()>,
+        work: Task<Document>,
+        cx: &mut Context<Self>,
+    ) {
+        // Slow parses publish their immutable text first. The same source index
+        // and line allocations remain valid when the token table arrives.
+        let partial = cx.spawn(async move |view, cx| {
+            deadline.await;
+            if let Ok(doc) = readable.recv().await
+                && doc.needs_highlight()
+            {
+                let _ = view.update(cx, |v, cx| v.accept_file(request, doc, cx));
+            }
         });
         cx.spawn(async move |view, cx| {
             let doc = work.await;
-            let _ = view.update(cx, |v, cx| {
-                if let Some(index) = v.files.finish_load(request, doc)
-                    && v.files.enabled
-                    && v.files.active == Some(index)
-                {
-                    v.warm_active_hover(cx);
-                    v.search(&v.ui.find.read(cx).value(), false, cx);
-                    cx.notify();
-                }
-            });
+            drop(partial);
+            let _ = view.update(cx, |v, cx| v.accept_file(request, doc, cx));
         })
         .detach();
+    }
+
+    fn accept_file(
+        &mut self,
+        request: crate::snapshot::TabLoad,
+        doc: Document,
+        cx: &mut Context<Self>,
+    ) {
+        let installed = self.files.finish_load(request, doc).is_some();
+        if self.files.active_load(request) {
+            if installed {
+                self.warm_active_hover(cx);
+                self.search(&self.ui.find.read(cx).value(), false, cx);
+            }
+            cx.notify();
+        }
     }
     pub(super) fn selected_file_text(&self) -> Option<String> {
         let lines = &self.files.text()?.lines;
@@ -332,5 +484,81 @@ impl Viewer {
                 .collect::<Vec<_>>()
                 .join("\n"),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Path, State, Viewer};
+    use crate::lsp::tests::fixture;
+
+    #[gpui::test]
+    fn switching_joins_preparation_and_retries_a_failed_hidden_listing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let data = tempfile::tempdir().unwrap();
+        let (_a, a) = fixture(&[("old.rs", "")]);
+        let (_b, b) = fixture(&[("latest.rs", "")]);
+        let (offline, retry) = fixture(&[("retry.rs", "")]);
+        State {
+            repo: data.path().into(),
+            ..Default::default()
+        }
+        .save(data.path())
+        .unwrap();
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|w, cx| Viewer::new(data.path().into(), w, cx));
+        cx.run_until_parked();
+        let generation = cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.review.root = a.repo;
+                v.review.head = a.commit;
+                v.sync_snapshot(cx);
+                v.review.root = b.repo;
+                v.review.head = b.commit;
+                v.sync_snapshot(cx);
+                let generation = v.files.generation;
+                v.switch_view(true, w, cx);
+                v.change_zoom(1, w, cx);
+                assert!(v.files.listing);
+                generation
+            })
+        });
+        cx.run_until_parked();
+        let missing = data.path().join("missing");
+        let before = cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.files.generation, generation);
+                assert_eq!(v.files.entries()[0].path, Path::new("latest.rs"));
+                assert_eq!(
+                        v.files.tree.row_sizes[0].height,
+                        v.state
+                            .zoom
+                            .px(crate::navigation::TREE_ROW_HEIGHT
+                                + crate::navigation::TREE_BOTTOM_GAP)
+                    );
+                v.switch_view(false, w, cx);
+                v.review.root = missing.clone();
+                v.review.head = retry.commit;
+                v.sync_snapshot(cx);
+                v.error.clone()
+            })
+        });
+        cx.run_until_parked();
+        std::fs::rename(offline.path(), missing).unwrap();
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.error, before);
+                assert!(v.files.error.is_some() && v.files.tabs.is_empty());
+                v.switch_view(true, w, cx);
+                assert!(v.files.listing && v.files.error.is_none());
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let files = &view.read(cx).files;
+            assert_eq!(files.entries()[0].path, Path::new("retry.rs"));
+            assert!(!files.listing && files.error.is_none());
+        });
     }
 }

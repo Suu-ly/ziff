@@ -134,6 +134,10 @@ fn blocks(file: &File, side: Side) -> Vec<Block> {
 #[derive(Default)]
 pub struct Index(Vec<[Vec<Block>; 2]>);
 impl Index {
+    pub fn source(file: &File) -> Self {
+        Self(vec![[Vec::new(), blocks(file, Side::Source)]])
+    }
+
     pub fn new(files: &[File]) -> Self {
         Self(
             files

@@ -17,18 +17,28 @@ pub struct BranchHistory {
     pub notice: Option<String>,
 }
 
+#[cfg(test)]
 pub fn branch_history(
     root: &Path,
     branch: &str,
     default: Option<&DefaultBranch>,
 ) -> Result<BranchHistory> {
-    let tip = read_log(root, &["-1"], &[branch])?
+    history_at(root, branch, branch, default)
+}
+
+pub fn history_at(
+    root: &Path,
+    branch: &str,
+    revision: &str,
+    default: Option<&DefaultBranch>,
+) -> Result<BranchHistory> {
+    let tip = read_log(root, &["-1"], &[revision])?
         .pop()
         .context("Branch has no commits")?;
     let (commits, notice) = match default {
         Some(d) if d.includes(branch) => (read_log(root, &[], &[&tip.sha])?, None),
         Some(d) => {
-            let exclude = format!("^{}", d.name);
+            let exclude = format!("^{}", d.tip);
             let commits = read_log(root, &[], &[&tip.sha, &exclude])?;
             let notice = commits
                 .is_empty()

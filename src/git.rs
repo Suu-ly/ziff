@@ -77,8 +77,9 @@ impl RevisionPins {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DefaultBranch {
+    pub tip: String,
     pub name: String,
     local: String,
 }
@@ -89,11 +90,13 @@ impl DefaultBranch {
 }
 
 pub struct Branch {
+    pub tip: String,
     pub name: String,
     pub remote: bool,
 }
 
 struct BranchRef<'a> {
+    tip: &'a str,
     full: &'a str,
     short: &'a str,
     target: &'a str,
@@ -127,6 +130,7 @@ fn default_branch(refs: &[BranchRef<'_>]) -> Option<DefaultBranch> {
     })?;
     let local = find_ref(&format!("refs/heads/{local}")).map_or(local, |r| r.short);
     Some(DefaultBranch {
+        tip: default.tip.to_owned(),
         name: default.short.to_owned(),
         local: local.to_owned(),
     })
@@ -140,7 +144,7 @@ fn branches(root: &Path) -> Result<(Vec<Branch>, Option<DefaultBranch>)> {
             // Git gives the last sort key highest priority.
             "--sort=refname:short",
             "--sort=-committerdate",
-            "--format=%(refname)%09%(refname:short)%09%(symref)",
+            "--format=%(objectname)%09%(refname)%09%(refname:short)%09%(symref)",
             "refs/heads",
             "refs/remotes",
         ],
@@ -148,9 +152,11 @@ fn branches(root: &Path) -> Result<(Vec<Branch>, Option<DefaultBranch>)> {
     let refs: Vec<_> = std::str::from_utf8(&listing)?
         .lines()
         .filter_map(|line| {
+            let (tip, line) = line.split_once('\t')?;
             let (full, rest) = line.split_once('\t')?;
             let (short, target) = rest.split_once('\t')?;
             Some(BranchRef {
+                tip,
                 full,
                 short,
                 target,
@@ -162,6 +168,7 @@ fn branches(root: &Path) -> Result<(Vec<Branch>, Option<DefaultBranch>)> {
         .filter(|r| r.target.is_empty())
         .map(|r| Branch {
             name: r.short.to_owned(),
+            tip: r.tip.to_owned(),
             remote: r.full.starts_with("refs/remotes/"),
         })
         .collect();
@@ -245,6 +252,9 @@ pub fn compare_revisions(
         target.into()
     };
     let resolve = |name: &str| {
+        if let Some(branch) = refs.iter().find(|r| r.name == name) {
+            return Ok(branch.tip.clone());
+        }
         value(
             &root,
             &[

@@ -55,7 +55,13 @@ impl Viewer {
             .w(zoom.px(544.).min(viewport.width - zoom.px(16.)))
             .max_h(viewport.height - zoom.px(72.))
             .child(header)
-            .child(commands);
+            .child(
+                column()
+                    .min_h_0()
+                    .relative()
+                    .child(commands)
+                    .child(scrollbar::area("shortcuts-bar", &panel.scroll, p)),
+            );
         popup_backdrop("shortcut-backdrop")
             .pt(dp(64.))
             .bg(black().opacity(0.24))

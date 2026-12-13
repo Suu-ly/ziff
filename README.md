@@ -8,7 +8,9 @@ A native macOS branch review app. Open `dist/Diffuse.app` in Finder, then use th
 
 - With both sides on **Latest**, the diff shows source changes since the branches’ common ancestor. Pin a commit on either side to compare the two snapshots directly. Search commits by message, author, or SHA. The default branch shows its full history. Other branches show commits that the default branch does not contain. The green and red counts describe that commit relative to its first parent. Selecting a branch returns that side to Latest. Refresh follows local branch tips and preserves pinned commits for the session.
 
-- Hover over a TypeScript or JavaScript symbol in either view for its type and documentation. TSX and JSX are supported. Diffuse automatically downloads the native TypeScript server (tsgo) on first use. **Settings → Language server → Remove** stops it and disables automatic installation until you choose **Reinstall**. Each side uses its reviewed revision. A revision without a clean checkout uses a temporary source snapshot, where types from uninstalled dependencies can be unavailable.
+- Hover over a symbol in TypeScript, JavaScript, Go, Rust, Swift, Python or Kotlin to see its type and documentation. Each side uses its reviewed commit. In File view or on the source side of a diff, hold **⌘** to underline a symbol with a known definition. **⌘-click** opens that definition in a File tab at the reviewed source commit. You can also right-click a source symbol and choose **Go to Definition**. If there are several matches, choose a location from the list. Hover over a shortened path to see its full name.
+- SVG, JPEG, PNG, WebP, and GIF images show **Target** and **Source** previews in the diff. In File view, the reviewed image fits the pane. A checkerboard shows transparency. Animated GIFs and WebPs play while visible. Use the header button to pause or resume both sides together.
+- Use the SVG or text icon in the header to switch between the preview and highlighted original source. Diffuse remembers the choice separately for each diff file and open tab. Find results and notes reveal the text automatically. SVG previews omit linked and embedded images. Malformed SVGs and SVGs over 4 MiB fall back to source. Diffuse reads previews from Git and leaves Git LFS pointers unfetched.
 - **Filters** contains include and exclude globs and five **Visibility** switches. Turn a switch off to hide its category. Hover over a preset to see its patterns. A file hidden by multiple rules must pass each rule to appear. The header reports totals before and after filtering. The sidebar groups changed files into collapsible directories. As you scroll the diff, the tree reveals the file under the sticky header. **⌘P** opens a fuzzy finder for the files included by the review filters. Type a filename or path, including either path of a rename, use the arrow keys to choose, then press Enter. Escape returns to your previous field. Drag the sidebar’s right edge to resize it. Your preferred width is saved. Press **⌘B** to hide or restore the file sidebar. Each launch starts with the sidebar visible.
 - Side by side is the default for new settings. The viewer remembers your layout choice. Both diff modes wrap long lines. Side-by-side keeps the base and source aligned at a fixed divider. Choose a layout in **Settings → Diff display**. The Find and Collapse All buttons sit above the workspace. The current file header stays visible as you scroll. Click a header to fold one file or use Collapse all. Use the arrow controls on a folded gap to reveal up to 20 unchanged lines from either end. Select code and press **⌘F** to search for that text, including multiline blocks. Find searches both revisions across the filtered review, including unchanged context and collapsed files. Use Match Case, Whole Word, or Regex to narrow the results. Navigation reveals and centers the match below the floating search box. Use **⌘F** or the Find icon to open the floating search box and **⌘G** or **⇧⌘G** to move between matches. Escape closes the box, clears the active search, and returns to the diff. If Notes or Settings is open, another Escape closes the panel.
 - Right-click or Control-click code to open that line in your editor or copy its repository-relative path. With text selected, the menu offers Find, Add Note, and Copy.
@@ -27,6 +29,16 @@ Run `diffuse` anywhere inside a Git checkout to bring it into review. From anoth
 
 On first launch Diffuse imports settings and notes from the previous Wallet Diff Viewer installation.
 
+## Language servers
+
+Diffuse waits 300 ms on a file before preparing its language server. Hovering over a symbol or requesting a definition can start it sooner. Diffuse checks for an installed server first. It can download tsgo (including TSX and JSX), rust-analyzer, ty and Kotlin LSP. The Kotlin package includes its own runtime and is about 350 MB. Automatic installation of gopls requires Go. Swift uses SourceKit-LSP from Xcode or an installed Swift toolchain.
+
+In **Settings → Language servers**, remove a managed server or disable a system server to stop it and prevent automatic installation for that language. Disabling a system server leaves the executable in place.
+
+Servers analyze tracked sources from the reviewed commit in a temporary directory. Diffuse reads local TypeScript and JavaScript aliases and workspace dependencies, Go modules, Cargo path dependencies, Python package paths, Swift targets and Kotlin packages. It generates restricted analysis configuration and excludes local edits, symlinks, and project plugins. Diffuse never installs project dependencies or runs reviewed build scripts, Gradle tasks, Swift package manifests or Rust procedural macros. Generated symbols and external packages may be unavailable.
+
+Holding ⌘ over a source identifier requests its definition immediately. After 75 ms on that identifier, Diffuse starts preparing a single destination in the background. Moving within the identifier keeps the timer running. Leaving it or releasing ⌘ cancels preparation. Clicking skips the delay. If a server returns no definition, Diffuse checks for a unique declaration linked by a tracked import. Only the server supplies hover types.
+
 ## Build
 
 Install stable Rust with rustup and select a full Xcode installation. Check `xcrun metal --version`. With Xcode 26 the optional compiler can be installed using `xcodebuild -downloadComponent MetalToolchain`.
@@ -37,6 +49,10 @@ cargo test --locked
 sh scripts/bundle.sh
 sh scripts/install.sh
 ```
+
+The bundle uses the prebuilt `assets/AppIcon.icns`. After editing `assets/app-icon.svg`, regenerate the icon from a terminal outside the workspace sandbox with `cargo run --locked --release --example app_icon -- assets/AppIcon.icns`.
+
+The optional live server tests run with `cargo test --locked --bin diffuse -- lsp::tests::real_ --ignored --nocapture`. They use installed tools or pinned archives named `tsgo`, `rust-analyzer`, `ty` and `kotlin` in `DIFFUSE_TEST_LSP_PACKAGES`. Set `DIFFUSE_TEST_TSGO_ARCHIVE` to the tsgo archive for the separate TypeScript installation and hover tests.
 
 The bundle script produces a locally signed Apple Silicon app on an Apple Silicon Mac. Production code uses GPUI, GPUI Component, Tree-sitter, globset, and the installed Git executable. Zed’s [language layer](https://github.com/zed-industries/zed/blob/main/crates/language/Cargo.toml) uses Tree-sitter and globset, and its [buffer diff layer](https://github.com/zed-industries/zed/blob/main/crates/buffer_diff/Cargo.toml) uses imara-diff. The viewer reads Git’s merge-base patches directly to keep displayed changes and counts aligned with the repository.
 

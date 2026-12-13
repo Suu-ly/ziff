@@ -1,3 +1,4 @@
+mod definition;
 mod files;
 mod find;
 mod hover;
@@ -35,6 +36,7 @@ pub const RESIZE_HANDLE: f32 = PANE_GAP;
 pub const FLOATING_INSET: f32 = 4.;
 
 pub use crate::menus::*;
+pub(crate) use hover::{CodePointer, CodeWord};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Review,
@@ -45,6 +47,7 @@ pub enum Page {
 pub enum Row {
     Header(usize),
     Info(usize),
+    Image(usize),
     Gap(usize, usize),
     Code(usize, Option<usize>, Option<usize>),
     Note(usize, usize),
@@ -55,6 +58,7 @@ impl Row {
     pub fn file(self) -> usize {
         match self {
             Self::Header(i)
+            | Self::Image(i)
             | Self::Info(i)
             | Self::Gap(i, _)
             | Self::Code(i, ..)
@@ -111,6 +115,7 @@ struct RangeProjection {
 
 #[derive(Default)]
 pub struct MatchGeometry {
+    pub definition: Option<std::ops::Range<usize>>,
     pub row: usize,
     pub start: Cell<Option<Point<Pixels>>>,
     pub bottom: Cell<Option<Pixels>>,
@@ -127,8 +132,12 @@ pub struct Viewer {
     pub field_edits: HashMap<EntityId, crate::edit_menu::FieldEdits>,
     pub page: Page,
     pub colors: Palette,
+    pub(crate) previews: crate::image_preview::Previews,
     pub(crate) hover: hover::HoverState,
-    pub(crate) language_server: Entity<crate::hover::install::Installation>,
+    definition_jump: Option<Task<()>>,
+    preparing_file: std::sync::Weak<()>,
+    pub(crate) language_servers:
+        HashMap<crate::lsp::LanguageAdapter, Entity<crate::lsp::install::Installation>>,
     pub open_swatches: Option<ColorSetting>,
     pub color_pickers: [ColorPickerUi; 2],
     pub sidebar_slide: Slide,
@@ -148,7 +157,8 @@ pub struct Viewer {
     pub draft_row: Option<usize>,
     pub filter_scroll: ScrollHandle,
     pub tree_edge: crate::motion::ScrollEdge,
-    pub filter_edge: crate::motion::ScrollEdge,
+    pub reviewed_slide: Slide,
+    pub preset_slides: [Slide; crate::store::PRESETS.len()],
     pub settings_edge: crate::motion::ScrollEdge,
     pub notes_edge: crate::motion::ScrollEdge,
     pub choices: crate::motion::ChoiceMotion,
@@ -167,9 +177,11 @@ pub struct Viewer {
     pub reveal_line: Option<usize>,
     pub copied: HashMap<Option<usize>, u64>,
     copy_sequence: u64,
+    pub(crate) definition_notice: Option<Task<()>>,
     status_timer: Option<Task<()>>,
     pub shown: Vec<usize>,
     pub reviewed: HashSet<usize>,
+    pub(crate) check_started: HashMap<usize, Instant>,
     pub blame_cache: crate::blame::BlameCache,
     pub blame: Option<crate::blame::SelectedLine>,
     pub note_file: Option<usize>,
@@ -180,7 +192,7 @@ pub struct Viewer {
     pub branch_bounds: [Rc<Cell<Bounds<Pixels>>>; 4],
     pub segment_focus: [FocusHandle; 4],
     pub segment_motion: [Slide; 4],
-    picker_generation: usize,
+    histories: revisions::Histories,
     pub rows: Vec<Row>,
     pub collapsed: HashSet<usize>,
     pub active_file: Option<usize>,
@@ -191,9 +203,13 @@ pub struct Viewer {
     #[cfg(test)]
     pub find_frames: Option<Vec<ListOffset>>,
     #[cfg(test)]
+    pub file_frames: Option<Vec<Option<(crate::snapshot::TabId, ListOffset)>>>,
+    #[cfg(test)]
     pub tree_frames: Option<Vec<(Option<usize>, Pixels)>>,
     #[cfg(test)]
     pub find_gate: Option<async_channel::Receiver<()>>,
+    #[cfg(test)]
+    pub highlight_gate: Option<async_channel::Receiver<()>>,
     search_pending: bool,
     pub search_error: Option<String>,
     pub find_slide: Slide,
@@ -381,12 +397,28 @@ impl Viewer {
         let whitespace_slide = Slide::switch(state.show_whitespace);
         let signs_slide = Slide::switch(state.show_line_signs);
         let folder_counts_slide = Slide::switch(state.show_folder_line_counts);
+        let reviewed_slide = Slide::switch(state.show_reviewed);
+        let preset_slides = state.presets.map(|hidden| Slide::switch(!hidden));
         let notes_scroll = ScrollHandle::new();
-        let language_server = crate::hover::install::Installation::shared(&data_dir, cx);
-        subscriptions
-            .push(cx.observe(&language_server, |v: &mut Self, _, cx| v.server_changed(cx)));
+        let language_servers = crate::lsp::LanguageAdapter::ALL
+            .into_iter()
+            .map(|adapter| {
+                let server = crate::lsp::install::Installation::shared(&data_dir, adapter, cx);
+                subscriptions.push(cx.observe(&server, move |v: &mut Self, _, cx| {
+                    v.server_changed(adapter, cx)
+                }));
+                (adapter, server)
+            })
+            .collect();
+        subscriptions.push(cx.on_app_quit(|v: &mut Self, _| {
+            v.hover.sessions.shutdown();
+            async {}
+        }));
         let mut this = Self {
-            language_server,
+            language_servers,
+            definition_jump: None,
+            preparing_file: Default::default(),
+            previews: Default::default(),
             state,
             review: Review::default(),
             files: Default::default(),
@@ -419,7 +451,8 @@ impl Viewer {
             draft_row: None,
             filter_scroll: ScrollHandle::new(),
             tree_edge: Default::default(),
-            filter_edge: Default::default(),
+            reviewed_slide,
+            preset_slides,
             settings_edge: Default::default(),
             notes_edge: Default::default(),
             choices: Default::default(),
@@ -438,8 +471,10 @@ impl Viewer {
             reveal_line: None,
             copied: HashMap::new(),
             copy_sequence: 0,
+            definition_notice: None,
             status_timer: None,
             reviewed: HashSet::new(),
+            check_started: HashMap::new(),
             blame_cache: Default::default(),
             blame: None,
             shown: vec![],
@@ -451,7 +486,7 @@ impl Viewer {
             branch_bounds: Default::default(),
             segment_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             segment_motion: std::array::from_fn(|_| Slide::radius()),
-            picker_generation: 0,
+            histories: Default::default(),
             rows: vec![],
             collapsed: HashSet::new(),
             active_file: None,
@@ -462,9 +497,13 @@ impl Viewer {
             #[cfg(test)]
             find_frames: None,
             #[cfg(test)]
+            file_frames: None,
+            #[cfg(test)]
             tree_frames: None,
             #[cfg(test)]
             find_gate: None,
+            #[cfg(test)]
+            highlight_gate: None,
             search_pending: false,
             search_error: None,
             find_slide: Slide::short_panel(false),
@@ -628,6 +667,8 @@ impl Viewer {
         let generation = self.generation;
         let root = self.state.repo.clone();
         self.hover.reset();
+        self.definition_notice = None;
+        self.definition_jump = None;
         self.pending = Some(request.clone());
         self.status.clear();
         if self.saved_ok {
@@ -685,8 +726,11 @@ impl Viewer {
             self.blame_cache.reset_view();
         }
         self.reviewed = self.state.reviewed.matching(&review);
+        self.check_started.clear();
         self.hover.accept_revision(&review);
+        self.previews.reset(&self.review, &review);
         self.review = review;
+        self.schedule_histories(cx);
         self.note_transfers.clear();
         self.note_sizes.clear();
         self.state.repo = self.review.root.clone();
@@ -794,6 +838,12 @@ impl Viewer {
     }
     pub fn toggle_reviewed(&mut self, file: usize, cx: &mut Context<Self>) {
         let checked = self.reviewed.insert(file);
+        if checked && self.state.show_reviewed {
+            self.check_started
+                .insert(file, cx.background_executor().now());
+        } else {
+            self.check_started.remove(&file);
+        }
         if !checked {
             self.reviewed.remove(&file);
         }
@@ -833,6 +883,7 @@ impl Viewer {
         }
     }
     pub fn open_picker(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_definition();
         self.dismiss_diff_menu(w, cx);
         self.open_swatches = None;
         if self
@@ -846,7 +897,7 @@ impl Viewer {
             let mut picker = FilePicker::new(w.focused(cx));
             picker.zoom = self.state.zoom;
             if self.files.enabled {
-                picker.search_snapshot(self.files.entries(), &self.files.tree.matches, "");
+                picker.search_snapshot(self.files.entries(), self.files.tree.matches(), "");
             } else {
                 picker.search(&self.review.files, &self.shown, "");
             }
@@ -915,7 +966,7 @@ impl Viewer {
             Some(diff) => diff.positions(range),
             None => range,
         };
-        let mut changed = false;
+        let mut changed = self.previews.show_text(file);
         if !range.is_empty() {
             for gap in self.gaps_mut(file) {
                 changed |= gap.reveal_range(range.clone());
@@ -955,6 +1006,11 @@ impl Viewer {
         let f = &self.review.files[file];
         rows.push(Row::Header(file));
         if self.collapsed.contains(&file) {
+            return;
+        }
+        if self.previews.showing(file) {
+            rows.push(Row::Image(file));
+            rows.push(Row::End(file));
             return;
         }
         let projection = self.projection(file);
@@ -1002,6 +1058,7 @@ impl Viewer {
         rows.push(Row::End(file));
     }
     pub fn rebuild(&mut self) {
+        self.cancel_definition();
         self.tree_layout += 1;
         self.hover.reset();
         if !self.files.enabled {
@@ -1063,6 +1120,7 @@ impl Viewer {
         }
     }
     pub fn go_to_note(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_definition();
         let Some((file, first, last)) = self.anchors.get(index).copied().flatten() else {
             return;
         };
@@ -1097,6 +1155,7 @@ impl Viewer {
         cx.notify();
     }
     pub fn jump(&mut self, fi: usize, li: Option<usize>, cx: &mut Context<Self>) {
+        self.cancel_definition();
         self.center_match = None;
         if !self.shown.contains(&fi) && self.note_file != Some(fi) {
             self.message("This file is hidden by the active filters.", cx);
@@ -1153,6 +1212,28 @@ impl Viewer {
             });
         }
         cx.notify();
+    }
+    pub(crate) fn set_svg_mode(&mut self, file: usize, preview: bool, cx: &mut Context<Self>) {
+        if self.inline_draft.is_some_and(|(fi, _, _)| fi == file) {
+            return;
+        }
+        let changed = if preview {
+            self.previews.show_preview(file)
+        } else {
+            self.previews.show_text(file)
+        };
+        if changed {
+            if self.selection.is_some_and(|(a, _)| a.file == file)
+                || self.selected_diff == Some(file)
+            {
+                self.selection = None;
+                self.selected_diff = None;
+                self.selection_drag = None;
+                self.selection_point.set(None);
+            }
+            self.rebuild();
+            cx.notify();
+        }
     }
     pub fn toggle_file(&mut self, i: usize) {
         if !self.collapsed.remove(&i) {
@@ -1445,6 +1526,9 @@ impl Viewer {
         }
         self.set_field(self.ui.note.clone(), note.comment.clone(), w, cx);
         let update_diff = self.inline_draft.is_some() || anchor.is_some();
+        if let Some((file, _, _)) = anchor {
+            self.previews.show_text(file);
+        }
         self.inline_draft = anchor;
         self.draft = Some((index, note));
         self.selected_diff = None;

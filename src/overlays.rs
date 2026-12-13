@@ -167,8 +167,12 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let before_list = self
+            .center_match
+            .as_ref()
+            .is_some_and(|g| g.definition.is_some());
         #[cfg(test)]
-        {
+        if !before_list {
             let top = self.document_scroll().logical_scroll_top();
             if let Some(frames) = &mut self.find_frames {
                 frames.push(top);
@@ -179,7 +183,11 @@ impl Viewer {
             return;
         };
         let row = measure.row;
-        let row_bounds = self.document_scroll().bounds_for_item(row);
+        let row_bounds = if before_list {
+            None
+        } else {
+            self.document_scroll().bounds_for_item(row)
+        };
         let origin = row_bounds.map_or(viewport.origin, |bounds| bounds.origin);
         let available_space = size(
             AvailableSpace::Definite(viewport.size.width),
@@ -265,9 +273,9 @@ impl Viewer {
         let mut top = row;
         while offset < px(0.) && top > 0 {
             top -= 1;
-            offset += self
-                .document_scroll()
-                .bounds_for_item(top)
+            offset += (!before_list)
+                .then(|| self.document_scroll().bounds_for_item(top))
+                .flatten()
                 .map(|b| b.size.height)
                 .unwrap_or_else(|| {
                     self.search_row_element(top, w, cx)
@@ -275,14 +283,16 @@ impl Viewer {
                         .height
                 });
         }
-        self.position_search(
-            ListOffset {
-                item_ix: top,
-                offset_in_item: offset.max(px(0.)),
-            },
-            w,
-            cx,
-        );
+        let offset = ListOffset {
+            item_ix: top,
+            offset_in_item: offset.max(px(0.)),
+        };
+        if before_list {
+            self.center_match = None;
+            self.document_scroll().scroll_to(offset);
+        } else {
+            self.position_search(offset, w, cx);
+        }
     }
 
     fn search_row_element(&self, index: usize, w: &Window, cx: &Context<Self>) -> AnyElement {

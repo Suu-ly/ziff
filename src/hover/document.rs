@@ -38,6 +38,7 @@ impl Paragraph {
     fn inline(&mut self, node: &Node, mut marks: Marks, refs: &HashMap<String, String>) {
         match node {
             Node::Text(n) => return self.push(&n.value.replace('\n', " "), marks),
+            Node::Html(n) => return self.push(&n.value, marks),
             Node::InlineCode(n) => {
                 marks.code = true;
                 return self.push(&n.value, marks);
@@ -71,7 +72,7 @@ pub enum DocBlock {
         text: Paragraph,
         heading: Option<u8>,
     },
-    Markdown(String),
+    Rule,
     Code(Vec<crate::git::Line>),
     Table {
         align: Vec<AlignKind>,
@@ -81,13 +82,15 @@ pub enum DocBlock {
     List(Vec<(String, Vec<DocBlock>)>),
 }
 
-pub fn needs_styled_inlines(node: &Node) -> bool {
-    matches!(
-        node,
-        Node::InlineCode(_) | Node::Link(_) | Node::LinkReference(_)
-    ) || node
-        .children()
-        .is_some_and(|c| c.iter().any(needs_styled_inlines))
+impl DocBlock {
+    pub fn plain(value: &str) -> Self {
+        let mut text = Paragraph::default();
+        text.push(value, Marks::default());
+        Self::Paragraph {
+            text,
+            heading: None,
+        }
+    }
 }
 
 pub fn block(node: &Node, source: &str, refs: &HashMap<String, String>) -> DocBlock {
@@ -162,10 +165,10 @@ pub fn block(node: &Node, source: &str, refs: &HashMap<String, String>) -> DocBl
             );
             DocBlock::Paragraph { text, heading }
         }
-        _ => DocBlock::Markdown(
+        Node::ThematicBreak(_) => DocBlock::Rule,
+        _ => DocBlock::plain(
             node.position()
-                .map_or("", |p| &source[p.start.offset..p.end.offset])
-                .into(),
+                .map_or("", |p| &source[p.start.offset..p.end.offset]),
         ),
     }
 }

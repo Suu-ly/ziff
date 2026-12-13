@@ -1,34 +1,65 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Diffuse · Soft Slate · 80% overlays</title>
   <defs>
-    <linearGradient id="shell" x2="0" y2="1">
-      <stop stop-color="#292f3d"/>
-      <stop offset="1" stop-color="#141822"/>
+    <linearGradient id="tile" x2="0" y2="1">
+      <stop offset="0" stop-color="#313B46"/>
+      <stop offset="0.5" stop-color="#202932"/>
+      <stop offset="1" stop-color="#171F28"/>
     </linearGradient>
-    <filter id="shadow" x="-15%" y="-15%" width="130%" height="130%">
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".19"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity=".04"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity=".07"/>
+    </linearGradient>
+    <filter id="shade" x="-70%" y="-70%" width="240%" height="240%" color-interpolation-filters="sRGB">
       <feGaussianBlur stdDeviation="18"/>
     </filter>
+    <clipPath id="bounds">
+      <rect x="101" y="101" width="822" height="822" rx="190" fill="#fff"/>
+    </clipPath>
+    <linearGradient id="sky" x1=".02" y1=".24" x2=".96" y2=".79">
+      <stop offset="0" stop-color="#CCDDEA"/>
+      <stop offset="1" stop-color="#90B2CF"/>
+    </linearGradient>
+    <linearGradient id="peach" x1=".02" y1=".24" x2=".96" y2=".79">
+      <stop offset="0" stop-color="#FFAE9B"/>
+      <stop offset="0.5" stop-color="#FF9F9A"/>
+      <stop offset="1" stop-color="#FA939A"/>
+    </linearGradient>
+    <linearGradient id="aqua" x1=".02" y1=".24" x2=".96" y2=".79">
+      <stop offset="0" stop-color="#9BECB2"/>
+      <stop offset="0.5" stop-color="#82E6B5"/>
+      <stop offset="1" stop-color="#6EDCB6"/>
+    </linearGradient>
+    <linearGradient id="context" x2="1" y2=".4">
+      <stop offset="0" stop-color="#8598AC"/>
+      <stop offset="1" stop-color="#788CA1"/>
+    </linearGradient>
+    <radialGradient id="light-1" cx="0.18" cy="0.14" r="0.69">
+      <stop offset="0" stop-color="#99C6FA" stop-opacity="0.07"/>
+      <stop offset="0.25" stop-color="#99C6FA" stop-opacity="0.0588"/>
+      <stop offset="0.5" stop-color="#99C6FA" stop-opacity="0.0315"/>
+      <stop offset="0.75" stop-color="#99C6FA" stop-opacity="0.0077"/>
+      <stop offset="1" stop-color="#99C6FA" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="light-2" cx="0.82" cy="0.91" r="0.7">
+      <stop offset="0" stop-color="#8BE4DF" stop-opacity="0.06"/>
+      <stop offset="0.25" stop-color="#8BE4DF" stop-opacity="0.0504"/>
+      <stop offset="0.5" stop-color="#8BE4DF" stop-opacity="0.027"/>
+      <stop offset="0.75" stop-color="#8BE4DF" stop-opacity="0.0066"/>
+      <stop offset="1" stop-color="#8BE4DF" stop-opacity="0"/>
+    </radialGradient>
   </defs>
-
-  <rect x="103" y="113" width="818" height="818" rx="188" fill="#090c13" opacity=".42" filter="url(#shadow)"/>
-  <rect x="101" y="101" width="822" height="822" rx="190" fill="url(#shell)"/>
-
-  <g fill="#79869e">
-    <rect x="289" y="278" width="181" height="40" rx="11" fill="#b8a2df"/>
-    <rect x="495" y="278" width="134" height="40" rx="11" fill="#83b0cd"/>
-    <rect x="337" y="602" width="124" height="40" rx="11"/>
-    <rect x="486" y="602" width="215" height="40" rx="11" fill="#cc9b72"/>
-    <rect x="289" y="710" width="150" height="40" rx="11"/>
-  </g>
-
-  <rect x="193" y="359" width="638" height="94" rx="21" fill="#512a39"/>
-  <g fill="#ff8793">
-    <rect x="289" y="384" width="203" height="44" rx="12"/>
-    <rect x="517" y="384" width="136" height="44" rx="12" opacity=".70"/>
-  </g>
-
-  <rect x="193" y="467" width="638" height="94" rx="21" fill="#1c4438"/>
-  <g fill="#6de6ac">
-    <rect x="289" y="492" width="253" height="44" rx="12"/>
-    <rect x="567" y="492" width="183" height="44" rx="12" opacity=".72"/>
+  <rect x="103" y="113" width="818" height="818" rx="188" fill="#0B1517" opacity=".32" filter="url(#shade)"/>
+  <rect x="101" y="101" width="822" height="822" rx="190" fill="url(#tile)"/>
+  <rect x="104" y="104" width="816" height="816" rx="187" fill="none" stroke="url(#rim)" stroke-width="6" stroke-opacity="1"/>
+  <g clip-path="url(#bounds)">
+    <rect x="101" y="101" width="822" height="822" rx="190" fill="url(#light-1)"/>
+    <rect x="101" y="101" width="822" height="822" rx="190" fill="url(#light-2)"/>
+    <rect x="232" y="244" width="302" height="62" rx="31" fill="url(#sky)"/>
+    <rect x="564" y="244" width="108" height="62" rx="31" fill="url(#context)"/>
+    <rect x="232" y="718" width="184" height="62" rx="31" fill="url(#context)"/>
+    <rect x="300" y="378" width="309" height="96" rx="48" fill="url(#peach)" id="removed" fill-opacity="0.8"/>
+    <rect x="300" y="546" width="492" height="96" rx="48" fill="url(#aqua)" id="added" fill-opacity="0.8"/>
   </g>
 </svg>
