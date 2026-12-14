@@ -81,7 +81,6 @@ fn dark_svg(svg: &str) -> String {
     let light_outline = format!("#{:06x}", outline(false));
     let dark_outline = format!("#{:06x}", outline(true));
     [
-        ("#e9edf3", "#191f29"), // Shadow
         ("#fbfcff", "#1a2330"), // Paper
         ("#d8eee3", "#21413c"), // Mint fill
         ("#528d72", "#7bb69d"), // Mint accent
@@ -92,7 +91,6 @@ fn dark_svg(svg: &str) -> String {
         ("#bd6b58", "#dfa18e"), // Coral accent
         ("#f7e8ca", "#4b3827"), // Gold fill
         ("#ad7139", "#d3a677"), // Gold accent
-        ("#d8dee7", "#242a34"), // Notes shadow
         ("#eecbd4", "#704656"), // Pink blush
         // These areas inherit a transparent fill in the light artwork.
         ("class=\"notes-paper\"", "fill=\"#222b39\""),

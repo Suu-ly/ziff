@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="130" height="96" viewBox="0 0 130 96" role="img">
   <title>All files are filtered</title>
   <g stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-    <path fill="#e9edf3" d="M22 86c0-2.3 18-4.4 44-4.5 26-.2 45 1.4 45 4.2S91 91 66 91c-26 0-44-2.1-44-5Z"/>
+    <path fill="#526172" fill-opacity="0.15" d="M22 89c0-2.3 18-4.4 44-4.5 26-.2 45 1.4 45 4.2S91 94 66 94c-26 0-44-2.1-44-5Z"/>
     <g transform="translate(3 -3)" fill="none" stroke="#526172">
       <path fill="#e8e3f6" d="M28 34c-.5 6.9 11.9 21.9 26.2 32.1l3.1 12.5c.5 2.1 2 3.1 4.1 2.9l8.5-1.3c2.1-.4 3.3-1.9 3.1-4L72 62c12.9-11.9 24.9-26.1 23-33.1Z"/>
       <path fill="#fbfcff" d="M28.3 34.3c-.8-5.3 13.6-10.5 32-11.9 18.5-1.4 34 1 34.8 6.2.8 5.3-13.1 11.3-32 12.8-18.8 1.5-34-1.6-34.8-7.1Z"/>

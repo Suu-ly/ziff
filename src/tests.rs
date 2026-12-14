@@ -3066,6 +3066,29 @@ fn review_state_assets_render_in_both_appearances() {
     use gpui::AssetSource;
     use resvg::{tiny_skia, usvg};
 
+    fn check_shadow_on_backgrounds(tree: &usvg::Tree, dark: bool) {
+        let colors = InterfaceColors {
+            background: ColorChoice::Custom(0xd05d86),
+            ..Default::default()
+        };
+        let palette = Palette::with_colors(THEMES[0], dark, colors);
+        let mut pixels = tiny_skia::Pixmap::new(130, 96).unwrap();
+        for surface in [palette.bg, palette.panel, palette.layer] {
+            let [_, r, g, b] = surface.to_be_bytes();
+            pixels.fill(tiny_skia::Color::from_rgba8(r, g, b, 255));
+            resvg::render(tree, tiny_skia::Transform::identity(), &mut pixels.as_mut());
+            let pixel = pixels.pixel(65, 86).unwrap();
+            let [_, r, g, b] = crate::theme::mix(surface, outline(dark), 15).to_be_bytes();
+            // The renderer rounds channels to bytes, while mix truncates.
+            assert!(
+                pixel.red().abs_diff(r) <= 1
+                    && pixel.green().abs_diff(g) <= 1
+                    && pixel.blue().abs_diff(b) <= 1,
+                "shadow on {surface:06x}: {pixel:?}"
+            );
+        }
+    }
+
     for dark in [false, true] {
         for (state, fill) in [
             (
@@ -3095,6 +3118,25 @@ fn review_state_assets_render_in_both_appearances() {
                 &mut pixels.as_mut(),
             );
             assert_eq!(pixels.pixels()[0].alpha(), 0, "{path}");
+            // (65, 86) is inside every ground shadow, clear of the characters.
+            let [_, r, g, b] = outline(dark).to_be_bytes();
+            let alpha = (0.15_f32 * 255.).round() as u8;
+            let shadow = tiny_skia::ColorU8::from_rgba(r, g, b, alpha).premultiply();
+            assert_eq!(pixels.pixel(130, 172), Some(shadow), "{path}");
+            check_shadow_on_backgrounds(&tree, dark);
+            if matches!(state, ReviewState::NoChanges) {
+                let pink = if dark { 0x704656u32 } else { 0xeecbd4 };
+                let [_, r, g, b] = pink.to_be_bytes();
+                let blush = tiny_skia::ColorU8::from_rgba(r, g, b, 255).premultiply();
+                assert_eq!(pixels.pixel(66, 104), Some(blush), "{path} left cheek");
+                assert_eq!(pixels.pixel(121, 101), Some(blush), "{path} right cheek");
+            }
+            if matches!(state, ReviewState::Filtered | ReviewState::NoFiles) {
+                // Leave clear space above the shadow and below its lowest edge.
+                assert_eq!(pixels.pixel(130, 166).unwrap().alpha(), 0, "{path}");
+                let bottom = pixels.pixels().chunks_exact(260).next_back().unwrap();
+                assert!(bottom.iter().all(|pixel| pixel.alpha() == 0), "{path}");
+            }
             for color in [outline(dark), fill] {
                 assert!(
                     pixels.pixels().iter().any(|pixel| {
