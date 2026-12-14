@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
-app="$HOME/Applications/Diffuse.app"
+app="$HOME/Applications/Ziff.app"
+if [ "$0" -ef /usr/local/bin/ziff ]; then
+    app=/Applications/Ziff.app
+fi
 if root=$(/usr/bin/git rev-parse --show-toplevel 2>/dev/null && printf .); then
     # Keep trailing newlines in checkout names through shell command substitution.
     root=${root%??}

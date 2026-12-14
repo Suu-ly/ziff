@@ -2,7 +2,10 @@ use crate::{
     git::{File, Line},
     store::Side,
 };
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
+use std::sync::Arc;
+
+pub const LIMIT: usize = 10_000;
 use std::{
     collections::HashMap,
     ops::{Deref, Range},
@@ -73,6 +76,7 @@ impl Hit {
 
 #[derive(Default)]
 pub struct Results {
+    pub truncated: bool,
     hits: Vec<Hit>,
     by_line: HashMap<(usize, usize), Vec<usize>>,
 }
@@ -106,38 +110,121 @@ impl Results {
 }
 
 // Each block is contiguous text from one revision, independent of display folds.
-#[derive(Default)]
-struct Block {
-    text: String,
-    rows: Vec<(usize, usize)>, // (byte offset, original patch index)
+pub(crate) struct Block {
+    pub text: Arc<str>,
+    pub rows: Vec<(usize, usize)>, // (byte offset, original patch index)
 }
+impl Block {
+    pub fn source(text: &str) -> Self {
+        // Equivalent to splitting on LF and stripping one trailing CR from each line.
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        let text: Arc<str> = if text.contains("\r\n") {
+            text.replace("\r\n", "\n").into()
+        } else {
+            text.into()
+        };
+        let rows = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+            .enumerate()
+            .map(|(i, byte)| (byte, i))
+            .collect();
+        Self { text, rows }
+    }
+
+    pub fn range(&self, i: usize) -> Range<usize> {
+        self.rows[i].0..self.rows.get(i + 1).map_or(self.text.len(), |r| r.0 - 1)
+    }
+    pub fn lines(&self) -> impl Iterator<Item = &str> + Clone {
+        (0..self.rows.len()).map(|i| &self.text[self.range(i)])
+    }
+}
+
 fn blocks(file: &File, side: Side) -> Vec<Block> {
-    let mut blocks: Vec<Block> = Vec::new();
+    let mut result = Vec::new();
     let mut previous = None;
+    let mut text = String::new();
+    let mut rows = Vec::new();
     for (id, line) in file.lines.iter().enumerate() {
         let Some(number) = side.number(line) else {
             continue;
         };
-        if previous != number.checked_sub(1) || blocks.is_empty() {
-            blocks.push(Block::default());
+        if !rows.is_empty() && previous != number.checked_sub(1) {
+            result.push(Block {
+                text: std::mem::take(&mut text).into(),
+                rows: std::mem::take(&mut rows),
+            });
         }
-        let block = blocks.last_mut().unwrap();
-        if !block.rows.is_empty() {
-            block.text.push('\n');
+        if !rows.is_empty() {
+            text.push('\n');
         }
-        block.rows.push((block.text.len(), id));
-        block.text.push_str(&line.text);
+        rows.push((text.len(), id));
+        text.push_str(&line.text);
         previous = Some(number);
     }
-    blocks
-}
-#[derive(Default)]
-pub struct Index(Vec<[Vec<Block>; 2]>);
-impl Index {
-    pub fn source(file: &File) -> Self {
-        Self(vec![[Vec::new(), blocks(file, Side::Source)]])
+    if !rows.is_empty() {
+        result.push(Block {
+            text: text.into(),
+            rows,
+        });
     }
+    result
+}
 
+struct Candidate<'a> {
+    hit: Hit,
+    rows: &'a [(usize, usize)],
+}
+
+fn candidates<'a>(
+    file: usize,
+    side: Side,
+    blocks: &'a [Block],
+    pattern: &'a Regex,
+) -> impl Iterator<Item = Candidate<'a>> {
+    blocks.iter().flat_map(move |block| {
+        let row_at = |i| block.rows.partition_point(|&(offset, _)| offset <= i) - 1;
+        pattern.find_iter(&block.text).map(move |m| {
+            let start = row_at(m.start());
+            let end = row_at(m.end());
+            let (from, first) = block.rows[start];
+            let (to, last) = block.rows[end];
+            Candidate {
+                hit: Hit {
+                    file,
+                    side,
+                    first,
+                    last,
+                    start: m.start() - from,
+                    end: m.end() - to,
+                    shared: false,
+                },
+                rows: &block.rows[start..=end],
+            }
+        })
+    })
+}
+
+#[derive(Default)]
+pub struct Index(pub(crate) Vec<[Vec<Block>; 2]>);
+impl Index {
+    pub fn prepare(files: &mut [File], current: impl Fn() -> bool) -> Option<Self> {
+        let mut index = Vec::with_capacity(files.len());
+        for file in files {
+            if !current() {
+                return None;
+            }
+            let sides = [Side::Base, Side::Source].map(|side| blocks(file, side));
+            for block in sides.iter().flatten() {
+                for (i, &(_, line)) in block.rows.iter().enumerate() {
+                    file.lines[line].text =
+                        crate::git::LineText::slice(block.text.clone(), block.range(i));
+                }
+            }
+            index.push(sides);
+        }
+        Some(Self(index))
+    }
+    #[cfg(test)]
     pub fn new(files: &[File]) -> Self {
         Self(
             files
@@ -184,46 +271,38 @@ impl Index {
             .build()?;
         for &file in shown {
             if !current() {
-                break;
+                return Ok(Results::default());
             }
-            let mut matches = Vec::new();
-            for (side, blocks) in [Side::Base, Side::Source].into_iter().zip(&self.0[file]) {
-                for block in blocks {
-                    let row_at = |i| block.rows.partition_point(|&(offset, _)| offset <= i) - 1;
-                    for (i, m) in pattern.find_iter(&block.text).enumerate() {
-                        if i % 1024 == 0 && !current() {
-                            return Ok(Results::default());
-                        }
-                        let start = row_at(m.start());
-                        let end = row_at(m.end());
-                        let (from, first) = block.rows[start];
-                        let (to, last) = block.rows[end];
-                        matches.push((
-                            Hit {
-                                file,
-                                side,
-                                first,
-                                last,
-                                start: m.start() - from,
-                                end: m.end() - to,
-                                shared: false,
-                            },
-                            &block.rows[start..=end],
-                        ));
-                    }
+            let [base, source] = &self.0[file];
+            let mut left = candidates(file, Side::Base, base, &pattern).peekable();
+            let mut right = candidates(file, Side::Source, source, &pattern).peekable();
+            // Both iterators are in original patch order. Never materialize a whole
+            // file of matches, even when one line alone exceeds the result budget.
+            loop {
+                if result.hits.len() % 256 == 0 && !current() {
+                    return Ok(Results::default());
                 }
-            }
-            matches.sort_by_key(|(h, _)| h.key());
-            let mut matches = matches.into_iter().peekable();
-            while let Some((mut hit, rows)) = matches.next() {
-                // Shared context has the same original row IDs on both sides, even across a hunk.
-                if matches
-                    .next_if(|(other, other_rows)| {
-                        other.side != hit.side
-                            && other.key() == hit.key()
-                            && rows.iter().map(|r| r.1).eq(other_rows.iter().map(|r| r.1))
-                    })
-                    .is_some()
+                let take_left = match (left.peek(), right.peek()) {
+                    (None, None) => break,
+                    (Some(a), Some(b)) => a.hit.key() <= b.hit.key(),
+                    (a, _) => a.is_some(),
+                };
+                if result.hits.len() == LIMIT {
+                    result.truncated = true;
+                    return Ok(result);
+                }
+                let Candidate { mut hit, rows } = if take_left {
+                    left.next().unwrap()
+                } else {
+                    right.next().unwrap()
+                };
+                if take_left
+                    && right
+                        .next_if(|other| {
+                            other.hit.key() == hit.key()
+                                && rows.iter().map(|r| r.1).eq(other.rows.iter().map(|r| r.1))
+                        })
+                        .is_some()
                 {
                     hit.shared = true;
                 }
@@ -250,6 +329,35 @@ mod tests {
         Index::new(files)
             .search(shown, query, Options::default())
             .unwrap()
+    }
+
+    #[test]
+    fn distinct_limit_is_exact_and_cancellable_within_one_line() {
+        let options = Options {
+            regex: true,
+            ..Default::default()
+        };
+        for count in [LIMIT, LIMIT + 1, 1_000_000] {
+            let block = || Block {
+                text: "x".repeat(count).into(),
+                rows: vec![(0, 0)],
+            };
+            let index = Index(vec![[vec![block()], vec![block()]]]);
+            let hits = index.search(&[0], ".", options).unwrap();
+            assert_eq!(hits.len(), LIMIT);
+            assert!(hits.iter().all(|hit| hit.shared));
+            assert_eq!(hits.truncated, count > LIMIT);
+            assert_eq!(hits[LIMIT - 1].end, LIMIT);
+            let calls = std::cell::Cell::new(0);
+            let cancelled = index
+                .search_while(&[0], ".", options, || {
+                    calls.set(calls.get() + 1);
+                    calls.get() < 4
+                })
+                .unwrap();
+            assert!(cancelled.is_empty());
+            assert_eq!(calls.get(), 4);
+        }
     }
 
     #[test]

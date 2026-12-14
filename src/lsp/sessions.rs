@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     thread,
@@ -24,9 +24,14 @@ const MAX_SERVERS: usize = 4;
 const MAX_DOCUMENTS: usize = 32;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_INTERVAL: Duration = Duration::from_millis(8);
+const DEFINITION: u8 = 0;
+const WARM: u8 = 2;
 type SendResult<T> = async_channel::Sender<Result<T, String>>;
 
+type DeprecatedRanges = Arc<[Range<Position>]>;
+
 enum Query {
+    Deprecated(SendResult<DeprecatedRanges>),
     Definition(SendResult<Vec<Definition>>),
     Hover(SendResult<HoverContent>),
     Warm(SendResult<()>),
@@ -37,6 +42,7 @@ impl Query {
             Self::Definition(s) => s.is_closed(),
             Self::Hover(s) => s.is_closed(),
             Self::Warm(s) => s.is_closed(),
+            Self::Deprecated(s) => s.is_closed(),
         }
     }
     fn fail(&self, err: &str) {
@@ -50,13 +56,17 @@ impl Query {
             Self::Warm(s) => {
                 let _ = s.try_send(Err(err.into()));
             }
+            Self::Deprecated(s) => {
+                let _ = s.try_send(Err(err.into()));
+            }
         }
     }
     fn priority(&self) -> u8 {
         match self {
-            Self::Definition(_) => 0,
+            Self::Definition(_) => DEFINITION,
             Self::Hover(_) => 1,
-            Self::Warm(_) => 2,
+            Self::Warm(_) => WARM,
+            Self::Deprecated(_) => 3,
         }
     }
 }
@@ -70,6 +80,8 @@ struct Work {
 
 enum Command {
     Lookup(Tools, Work),
+    Source(Revision, crate::snapshot::ListingRequest),
+    CancelPreparation,
     Retain(PathBuf, [String; 2]),
     Remove(LanguageAdapter),
     Shutdown,
@@ -78,7 +90,10 @@ enum Command {
 // All Git, process and filesystem work is owned by background threads. The UI
 // only enqueues a command and holds a receiver for as long as it wants a reply.
 #[derive(Default)]
-pub struct ServerRegistry(Option<Dispatcher>);
+pub struct ServerRegistry {
+    dispatcher: Option<Dispatcher>,
+    source: Option<(Revision, crate::snapshot::ListingRequest)>,
+}
 
 struct Dispatcher {
     tx: mpsc::Sender<Command>,
@@ -96,6 +111,7 @@ impl Dispatcher {
                 workers: HashMap::new(),
                 runtime: Arc::new(Runtime {
                     starts: StartupLimit::default(),
+                    definitions: Default::default(),
                     _running: running,
                 }),
             }
@@ -116,22 +132,51 @@ impl Drop for Dispatcher {
 
 impl ServerRegistry {
     pub fn shutdown(&mut self) {
-        self.0 = None;
+        self.dispatcher = None;
+        self.source = None;
+    }
+    pub fn share_source(&mut self, request: crate::snapshot::ListingRequest) {
+        let (repo, commit) = request.revision();
+        let revision = Revision {
+            repo: repo.clone(),
+            commit: commit.clone(),
+        };
+        if let Some(dispatcher) = &self.dispatcher {
+            let _ = dispatcher.tx.send(Command::Source(revision, request));
+        } else {
+            self.source = Some((revision, request));
+        }
+    }
+    pub fn cancel_preparation(&self) {
+        if let Some(dispatcher) = &self.dispatcher {
+            let _ = dispatcher.tx.send(Command::CancelPreparation);
+        }
     }
     pub fn retain(&self, repo: &Path, commits: [&str; 2]) {
-        if let Some(dispatcher) = &self.0 {
+        if let Some(dispatcher) = &self.dispatcher {
             let _ = dispatcher
                 .tx
                 .send(Command::Retain(repo.to_owned(), commits.map(str::to_owned)));
         }
     }
     pub fn remove(&self, adapter: LanguageAdapter) {
-        if let Some(dispatcher) = &self.0 {
+        if let Some(dispatcher) = &self.dispatcher {
             let _ = dispatcher.tx.send(Command::Remove(adapter));
         }
     }
     pub fn warm(&mut self, tools: &Tools, document: DocumentKey) -> Reply<()> {
         let (tx, rx) = async_channel::bounded(1);
+        self.submit_document(tools, document, Query::Warm(tx));
+        rx
+    }
+
+    pub fn deprecated(&mut self, tools: &Tools, document: DocumentKey) -> Reply<DeprecatedRanges> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.submit_document(tools, document, Query::Deprecated(tx));
+        rx
+    }
+
+    fn submit_document(&mut self, tools: &Tools, document: DocumentKey, query: Query) {
         let position = Position { line: 0, utf16: 0 };
         self.submit(
             tools,
@@ -140,9 +185,8 @@ impl ServerRegistry {
                 position,
                 range: position..position,
             },
-            Query::Warm(tx),
+            query,
         );
-        rx
     }
 }
 impl super::HoverService for ServerRegistry {
@@ -161,7 +205,10 @@ impl super::DefinitionService for ServerRegistry {
 }
 impl ServerRegistry {
     fn submit(&mut self, tools: &Tools, symbol: Symbol, query: Query) {
-        let dispatcher = self.0.get_or_insert_with(Dispatcher::start);
+        let dispatcher = self.dispatcher.get_or_insert_with(Dispatcher::start);
+        if let Some((revision, request)) = self.source.take() {
+            let _ = dispatcher.tx.send(Command::Source(revision, request));
+        }
         let Symbol {
             document,
             position,
@@ -181,6 +228,7 @@ impl ServerRegistry {
 
 struct Runtime {
     starts: StartupLimit,
+    definitions: DefinitionEntries,
     // The channel closes after the last worker has dropped its workspace.
     _running: mpsc::Sender<()>,
 }
@@ -199,9 +247,15 @@ impl Pool {
                 .retain(|_, w| w.used.elapsed() < IDLE && !w.stopped.load(Ordering::Acquire));
             match result {
                 Ok(Command::Lookup(tools, work)) => self.dispatch(tools, work),
+                Ok(Command::Source(revision, request)) => {
+                    self.catalogs
+                        .entry(revision)
+                        .or_insert_with(|| Arc::new(workspace::Discovery::from_listing(request)));
+                }
                 Ok(Command::Remove(adapter)) => {
                     self.workers.retain(|key, _| key.adapter != adapter)
                 }
+                Ok(Command::CancelPreparation) => self.workers.retain(|_, w| !w.preparing()),
                 Ok(Command::Retain(path, commits)) => {
                     let keep = |rev: &Revision| rev.repo == path && commits.contains(&rev.commit);
                     self.workers.retain(|k, _| keep(&k.revision));
@@ -221,10 +275,11 @@ impl Pool {
         let DocumentKey { revision, path } = &work.document;
         let dir = path.parent().unwrap_or(Path::new(""));
         let lookup = (revision.clone(), adapter, dir.to_owned());
+        let discovery = self.catalogs.entry(revision.clone()).or_default().clone();
         let project = match self.roots.entry(lookup) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                match workspace::project_root(revision, path, adapter) {
+                match discovery.project_root(revision, path, adapter) {
                     Ok(root) => entry.insert(root),
                     Err(e) => return work.query.fail(&e.to_string()),
                 }
@@ -235,21 +290,26 @@ impl Pool {
             project: project.clone(),
             adapter,
         };
+        let priority = work.query.priority();
+        if matches!(priority, WARM | DEFINITION) {
+            // A newly visible project or a click supersedes speculative startup.
+            // Keep initialized sessions and workers serving an interaction.
+            self.workers.retain(|k, w| k == &key || !w.preparing());
+        }
         if !self.workers.contains_key(&key)
             && self.workers.len() >= MAX_SERVERS
             && let Some(oldest) = self
                 .workers
                 .iter()
-                .min_by_key(|(_, w)| w.used)
+                .min_by_key(|(_, w)| (!w.preparing(), w.used))
                 .map(|(k, _)| k.clone())
         {
             self.workers.remove(&oldest);
         }
-        let discovery = self.catalogs.entry(revision.clone()).or_default().clone();
-        let worker = self
-            .workers
-            .entry(key.clone())
-            .or_insert_with(|| Worker::start(key, tools, self.runtime.clone(), discovery));
+        let worker = self.workers.entry(key.clone()).or_insert_with(|| {
+            Worker::start(key, tools, self.runtime.clone(), discovery, priority)
+        });
+        self.runtime.starts.promote(&worker.startup, priority);
         worker.used = Instant::now();
         if let Err(mpsc::SendError(Event::Work(work))) = worker.tx.send(Event::Work(work)) {
             work.query.fail("Language server disconnected");
@@ -263,16 +323,28 @@ struct StartupLimit {
     available: Condvar,
 }
 impl StartupLimit {
-    fn start(&self, f: impl FnOnce() -> Result<Session>) -> Result<Session> {
+    fn promote(&self, startup: &AtomicU8, priority: u8) {
+        if priority < startup.load(Ordering::Acquire) {
+            let _guard = self.count.lock().unwrap();
+            startup.fetch_min(priority, Ordering::Release);
+            self.available.notify_all();
+        }
+    }
+
+    fn start(&self, priority: &AtomicU8, f: impl FnOnce() -> Result<Session>) -> Result<Session> {
+        // Reserve the second startup slot for explicit navigation. A click
+        // can promote a queued warmup without creating a second workspace.
         let mut count = self
             .available
-            .wait_while(self.count.lock().unwrap(), |n| *n >= 2)
+            .wait_while(self.count.lock().unwrap(), |n| {
+                *n >= 2 || (*n > 0 && priority.load(Ordering::Acquire) != DEFINITION)
+            })
             .unwrap();
         *count += 1;
         drop(count);
         let result = f();
         *self.count.lock().unwrap() -= 1;
-        self.available.notify_one();
+        self.available.notify_all();
         result
     }
 }
@@ -287,6 +359,8 @@ struct Worker {
     tx: mpsc::Sender<Event>,
     used: Instant,
     stopped: Arc<AtomicBool>,
+    startup: Arc<AtomicU8>,
+    ready: Arc<AtomicBool>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -295,28 +369,44 @@ impl Drop for Worker {
     }
 }
 impl Worker {
+    fn preparing(&self) -> bool {
+        !self.ready.load(Ordering::Acquire) && self.startup.load(Ordering::Acquire) >= WARM
+    }
+
     fn start(
         key: SessionKey,
         tools: Tools,
         runtime: Arc<Runtime>,
         discovery: Arc<workspace::Discovery>,
+        priority: u8,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let events = tx.clone();
         let done = Arc::new(AtomicBool::new(false));
         let stopped = done.clone();
+        let startup = Arc::new(AtomicU8::new(priority));
+        let waiting = startup.clone();
+        let ready = Arc::new(AtomicBool::new(false));
+        let initialized = ready.clone();
         thread::spawn(move || {
-            let session = runtime.starts.start(|| {
+            let session = runtime.starts.start(&waiting, || {
                 ensure!(!done.load(Ordering::Acquire), "Startup cancelled");
                 let workspace = Workspace::prepare(&key, &done, &discovery)?;
                 ensure!(!done.load(Ordering::Acquire), "Startup cancelled");
+                #[cfg(test)]
+                let started = Instant::now();
                 let client = LspClient::start(&tools, workspace.path(), &done, move |response| {
                     let _ = events.send(response.map_or(Event::Stop, Event::Response));
                 })?;
-                Ok(Session::new(client, workspace))
+                #[cfg(test)]
+                if std::env::var_os("DIFFUSE_TEST_TSGO").is_some() {
+                    eprintln!("server initialization {:?}", started.elapsed());
+                }
+                Ok(Session::new(client, workspace, runtime.definitions.clone()))
             });
             match session {
                 Ok(mut session) => {
+                    initialized.store(true, Ordering::Release);
                     let error = session
                         .run(&rx, &done)
                         .err()
@@ -327,7 +417,10 @@ impl Worker {
                     }
                 }
                 Err(error) => {
-                    done.store(true, Ordering::Release);
+                    // Obsolete speculative work is cancelled silently.
+                    if done.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
                     for event in rx.try_iter() {
                         if let Event::Work(work) = event {
                             work.query.fail(&format!("{error:#}"));
@@ -340,6 +433,8 @@ impl Worker {
             tx,
             used: Instant::now(),
             stopped,
+            startup,
+            ready,
         }
     }
 }
@@ -371,21 +466,78 @@ struct CachedHover {
     position: Position,
     content: HoverContent,
 }
+
+// All workers in the registry share one bound. A session identifies the
+// repository, revision, project and exact server instance that produced a hit.
+type DefinitionEntries = Arc<Mutex<VecDeque<CachedDefinition>>>;
+struct CachedDefinition {
+    session: Arc<()>,
+    path: PathBuf,
+    range: Range<Position>,
+    targets: Vec<Definition>,
+}
+struct SessionDefinitions {
+    session: Arc<()>,
+    entries: DefinitionEntries,
+}
+impl SessionDefinitions {
+    fn lookup(&self, work: &Work) -> Option<Vec<Definition>> {
+        let mut entries = self.entries.lock().unwrap();
+        let i = entries.iter().position(|hit| {
+            Arc::ptr_eq(&hit.session, &self.session)
+                && hit.path == work.document.path
+                && hit.range == work.range
+        })?;
+        let hit = entries.remove(i)?;
+        let targets = hit.targets.clone();
+        entries.push_back(hit);
+        Some(targets)
+    }
+
+    fn insert(&self, pending: &Pending, targets: &[Definition]) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut entries = self.entries.lock().unwrap();
+        if entries.len() >= 128 {
+            entries.pop_front();
+        }
+        entries.push_back(CachedDefinition {
+            session: self.session.clone(),
+            path: pending.path.clone(),
+            range: pending.range.clone(),
+            targets: targets.to_vec(),
+        });
+    }
+}
+impl Drop for SessionDefinitions {
+    fn drop(&mut self) {
+        self.entries
+            .lock()
+            .unwrap()
+            .retain(|entry| !Arc::ptr_eq(&entry.session, &self.session));
+    }
+}
 struct Session {
     client: LspClient,
     workspace: Workspace,
     opened: VecDeque<PathBuf>,
     cache: VecDeque<CachedHover>,
+    definitions: SessionDefinitions,
     pending: HashMap<u64, Pending>,
     sequence: u64,
 }
 impl Session {
-    fn new(client: LspClient, workspace: Workspace) -> Self {
+    fn new(client: LspClient, workspace: Workspace, entries: DefinitionEntries) -> Self {
         Self {
             client,
             workspace,
             opened: Default::default(),
             cache: Default::default(),
+            definitions: SessionDefinitions {
+                session: Arc::new(()),
+                entries,
+            },
             pending: Default::default(),
             sequence: 1,
         }
@@ -439,6 +591,12 @@ impl Session {
 
     fn schedule(&mut self, work: Work) -> Result<()> {
         let path = &work.document.path;
+        if let Query::Definition(reply) = &work.query
+            && let Some(targets) = self.definitions.lookup(&work)
+        {
+            let _ = reply.try_send(Ok(targets));
+            return Ok(());
+        }
         if let Query::Hover(reply) = &work.query
             && let Some(hit) = self.cache.iter().find(|h| {
                 h.path == *path && (h.position == work.position || h.range.contains(&work.position))
@@ -463,6 +621,7 @@ impl Session {
                 let _ = reply.try_send(Ok(()));
                 return Ok(());
             }
+            Query::Deprecated(_) if self.client.diagnostics => "textDocument/diagnostic",
             Query::Definition(_) if self.client.definition => "textDocument/definition",
             Query::Hover(_) if self.client.hover => "textDocument/hover",
             _ => {
@@ -490,11 +649,11 @@ impl Session {
         let pos = pending.position;
         let method = pending.method;
         self.pending.insert(id, pending);
-        self.client.request(
-            id,
-            method,
-            json!({"textDocument":{"uri":uri},"position":{"line":pos.line,"character":pos.utf16}}),
-        )
+        let mut params = json!({"textDocument":{"uri":uri}});
+        if method != "textDocument/diagnostic" {
+            params["position"] = json!({"line":pos.line,"character":pos.utf16});
+        }
+        self.client.request(id, method, params)
     }
     fn open_document(&mut self, path: &Path) -> Result<String> {
         // rust-analyzer may initialize its graph before the filesystem scan
@@ -601,7 +760,13 @@ impl Session {
                 }
             }
             Query::Definition(_) => {
+                #[cfg(test)]
+                if std::env::var_os("DIFFUSE_TEST_TSGO").is_some() {
+                    eprintln!("server definition response {:?}", pending.sent.elapsed());
+                }
                 let mut targets = definitions(result, &self.workspace, &pending);
+                // A fallback during indexing must not hide a later resolved definition.
+                self.definitions.insert(&pending, &targets);
                 if targets.is_empty()
                     && (result.is_null() || result.as_array().is_some_and(Vec::is_empty))
                 {
@@ -620,10 +785,33 @@ impl Session {
                     }
                 }
             }
+            Query::Deprecated(_) => {
+                let ranges = deprecated_ranges(result);
+                for reply in pending.replies {
+                    if let Query::Deprecated(tx) = reply {
+                        let _ = tx.try_send(Ok(ranges.clone()));
+                    }
+                }
+            }
             Query::Warm(_) => unreachable!(),
         }
     }
 }
+fn deprecated_ranges(result: &Value) -> DeprecatedRanges {
+    result["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item["tags"]
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|tag| tag.as_u64() == Some(2)))
+        })
+        .filter_map(|item| parse_range(&item["range"]))
+        .filter(|range| range.start < range.end)
+        .collect()
+}
+
 fn parse_range(value: &Value) -> Option<Range<Position>> {
     let start: Position = serde_json::from_value(value["start"].clone()).ok()?;
     let end = serde_json::from_value(value["end"].clone()).ok()?;

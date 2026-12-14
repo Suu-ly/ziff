@@ -90,7 +90,7 @@ impl Viewer {
             return container
                 .items_center()
                 .justify_center()
-                .child(label("Preview unavailable", p.dim));
+                .child(error_message("Preview unavailable", p));
         }
         let view = cx.entity();
         container.child(
@@ -150,7 +150,7 @@ impl Viewer {
                     sizing
                 } else {
                     div().h(px(if self.previews.failed(blob) {
-                        20.
+                        f32::from(self.state.zoom.px(40.))
                     } else {
                         HEIGHT
                     }))

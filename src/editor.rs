@@ -7,6 +7,22 @@ use std::{
     process::Command,
 };
 
+pub struct Mismatch {
+    pub local: PathBuf,
+    pub snapshot: PathBuf,
+}
+
+pub enum Destination {
+    Open(PathBuf),
+    Choose(Mismatch),
+}
+
+pub struct OpenFile {
+    pub editor: String,
+    pub path: PathBuf,
+    pub line: usize,
+}
+
 pub struct EditorTarget {
     repository: PathBuf,
     branch: String,
@@ -62,7 +78,14 @@ impl EditorTarget {
             line: note.first,
         }
     }
+    #[cfg(test)]
     pub fn resolve(&self, data_dir: &Path) -> Result<PathBuf> {
+        Ok(match self.destination(data_dir)? {
+            Destination::Open(path) => path,
+            Destination::Choose(choice) => choice.snapshot,
+        })
+    }
+    pub fn destination(&self, data_dir: &Path) -> Result<Destination> {
         let matches = crate::worktrees::matching(&crate::worktrees::WorktreeQuery {
             repository: &self.repository,
             branch: &self.branch,
@@ -72,7 +95,12 @@ impl EditorTarget {
         if matches.is_empty() {
             let local = self.repository.join(&self.path);
             if local.is_file() {
-                return Ok(local);
+                let bytes = git::snapshot(&self.repository, &self.revision, &self.path)?;
+                if std::fs::read(&local).ok().as_deref() == Some(&bytes) {
+                    return Ok(Destination::Open(local));
+                }
+                let snapshot = self.cached_snapshot(data_dir, Some(bytes))?;
+                return Ok(Destination::Choose(Mismatch { local, snapshot }));
             }
         }
         let mut reviewed = None;
@@ -82,16 +110,17 @@ impl EditorTarget {
                 continue;
             }
             if !self.historical {
-                return Ok(path);
+                return Ok(Destination::Open(path));
             }
             if reviewed.is_none() {
                 reviewed = Some(git::snapshot(&self.repository, &self.revision, &self.path)?);
             }
             if std::fs::read(&path).ok().as_deref() == reviewed.as_deref() {
-                return Ok(path);
+                return Ok(Destination::Open(path));
             }
         }
         self.cached_snapshot(data_dir, reviewed)
+            .map(Destination::Open)
     }
 
     fn cached_snapshot(&self, data_dir: &Path, reviewed: Option<Vec<u8>>) -> Result<PathBuf> {
@@ -120,13 +149,15 @@ impl EditorTarget {
         }
         Ok(dest)
     }
+    #[cfg(test)]
     pub fn location(&self, data_dir: &Path) -> Result<OsString> {
         let mut loc = self.resolve(data_dir)?.into_os_string();
         loc.push(format!(":{}", self.line));
         Ok(loc)
     }
 }
-pub fn open(editor: &str, target: &EditorTarget, data_dir: &Path) -> Result<()> {
+pub fn open(file: OpenFile) -> Result<()> {
+    let editor = file.editor.as_str();
     let (app, binaries): (&str, &[&str]) = match editor {
         "Cursor" => ("Cursor", &["cursor"]),
         "VS Code" => ("Visual Studio Code", &["code"]),
@@ -149,13 +180,20 @@ pub fn open(editor: &str, target: &EditorTarget, data_dir: &Path) -> Result<()> 
         })
         .find(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from(binaries[0]));
-    launch(&cmd, target, data_dir).with_context(|| format!("Open with {editor}"))
+    let mut location = file.path.into_os_string();
+    location.push(format!(":{}", file.line));
+    launch_at(&cmd, location).with_context(|| format!("Open with {editor}"))
 }
 
+#[cfg(test)]
 pub(crate) fn launch(launcher: &Path, target: &EditorTarget, data_dir: &Path) -> Result<()> {
+    launch_at(launcher, target.location(data_dir)?)
+}
+
+fn launch_at(launcher: &Path, location: OsString) -> Result<()> {
     let out = Command::new(launcher)
         .args(["--reuse-window", "--goto"])
-        .arg(target.location(data_dir)?)
+        .arg(location)
         .output()
         .with_context(|| format!("Could not launch {}. Check that the editor is installed or its launcher is on PATH.", launcher.display()))?;
     ensure!(

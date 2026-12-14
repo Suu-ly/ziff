@@ -41,7 +41,9 @@ impl Viewer {
             .child(self.file_contents(cx))
             .when(
                 self.files.tab().and_then(|t| t.preview()).is_none()
-                    && (notice || blame.is_some() || self.review.source_worktree.is_some()),
+                    && (notice.is_some()
+                        || blame.is_some()
+                        || self.review.source_worktree.is_some()),
                 |pane| pane.child(self.file_attribution(w, cx)),
             )
             .child(
@@ -78,22 +80,16 @@ impl Viewer {
             .occlude()
     }
 
-    pub(super) fn definition_pill(&self) -> Div {
-        self.attribution_pill(
-            row().min_w_0().child(
-                label(
-                    "No definition in the reviewed source",
-                    self.colors.warning(),
-                )
-                .truncate(),
-            ),
-        )
-        .debug_selector(|| "Definition notice".into())
+    pub(super) fn definition_pill(&self, message: &SharedString) -> Div {
+        self.attribution_pill(warning(message.clone(), self.colors))
+            .min_w_0()
+            .max_w_full()
+            .debug_selector(|| "Definition notice".into())
     }
 
     fn file_attribution(&self, w: &Window, cx: &Context<Self>) -> Div {
-        let attribution = if self.attribution(WorkspaceMode::File).1 {
-            self.definition_pill()
+        let attribution = if let Some(message) = self.attribution(WorkspaceMode::File).1 {
+            self.definition_pill(message)
         } else {
             self.attribution_pill(self.review_metadata(WorkspaceMode::File, w))
                 .debug_selector(|| "File attribution".into())
@@ -118,19 +114,19 @@ impl Viewer {
     fn file_contents(&self, cx: &Context<Self>) -> Div {
         let p = self.colors;
         let pane = column().size_full().min_w_0().min_h_0();
-        let message = |text: String| {
+        let message = |content: Div| {
             div()
                 .flex()
                 .size_full()
                 .items_center()
                 .justify_center()
-                .child(label(text, p.dim))
+                .child(content)
         };
         if let Some(error) = &self.files.error {
-            return pane.child(message(error.clone()));
+            return pane.child(message(error_message(error.clone(), p)));
         }
         let Some(tab) = self.files.tab() else {
-            return pane.child(review_state_message(ReviewState::NoFiles, p.dark));
+            return pane.child(review_state_message(ReviewState::NoFiles, p));
         };
         let location = Location::Tab(tab.id);
         let pane = pane.child(
@@ -257,8 +253,9 @@ impl Viewer {
                         )),
                 )
             }
-            Some(Document::Binary) => pane.child(message("Binary file".into())),
-            Some(Document::Message(text)) => pane.child(message(text.clone())),
+            Some(Document::Binary) => pane.child(message(label("Binary file", p.dim))),
+            Some(Document::Message(text)) => pane.child(message(label(text.clone(), p.dim))),
+            Some(Document::Error(text)) => pane.child(message(error_message(text.clone(), p))),
             None => pane.child(file_loader(p.dim).w_full().min_h_0().flex_1()),
         }
     }

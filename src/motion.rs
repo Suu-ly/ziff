@@ -140,6 +140,9 @@ impl Slide {
     pub fn short_panel(open: bool) -> Self {
         Self::timed_panel(open, Duration::from_millis(150))
     }
+    pub fn toast() -> Self {
+        Self::timed_panel(false, Duration::from_millis(300))
+    }
     fn timed_panel(open: bool, duration: Duration) -> Self {
         let timing = Timing {
             duration,

@@ -119,8 +119,11 @@ impl Viewer {
         let range = first..last + 1;
         let projection_changed = self.reveal_search_projection(file, side, range.clone());
         let unfolded = self.reveal_original(file, range);
-        if self.collapsed.remove(&file) || unfolded || projection_changed {
+        let opened = self.collapsed.remove(&file);
+        if projection_changed {
             self.rebuild();
+        } else if opened || unfolded {
+            self.rebuild_file(file);
         }
         let Some(row) = self.rows.iter().position(
             |r| matches!(r, Row::Code(f,a,b) if *f==file && (a==&Some(first) || b==&Some(first))),
@@ -216,22 +219,19 @@ impl Viewer {
         cx.notify();
     }
     pub fn invoke_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let seed = self
-            .focused_field(w, cx)
-            .is_none()
-            .then(|| self.suggested_find_text())
-            .flatten();
-        self.show_find(seed, w, cx);
-    }
-    fn suggested_find_text(&self) -> Option<String> {
-        if self.selected_diff.is_none()
-            && let Some((anchor, caret)) = self.selection
-            && anchor == caret
-        {
-            let line = self.code_file(caret.file).lines.get(caret.line)?;
-            return crate::selection::word_at_caret(&line.text, caret.byte).map(str::to_owned);
+        if self.is_loading(LoadTrigger::Repository) {
+            return;
         }
-        self.selected_code().filter(|text| !text.is_empty())
+        let has_selection = self.selected_diff.is_some()
+            || self
+                .selection
+                .is_some_and(|(anchor, caret)| anchor != caret);
+        let seed = if has_selection && self.focused_field(w, cx).is_none() {
+            self.selected_code().filter(|text| !text.is_empty())
+        } else {
+            None
+        };
+        self.show_find(seed, w, cx);
     }
     pub fn close_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.find_open = false;

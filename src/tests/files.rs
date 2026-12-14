@@ -63,6 +63,16 @@ fn workspace_slide_keeps_the_divider_panels_and_viewports_independent(
         })
     });
     finish_transition(cx, crate::motion::PANEL_DURATION);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.scroll.scroll_to(ListOffset {
+                item_ix: 12,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
     let fixed = [
         "Workspace view switcher",
         "Resize indicator",
@@ -71,20 +81,33 @@ fn workspace_slide_keeps_the_divider_panels_and_viewports_independent(
     ];
     let chrome = fixed.map(|id| cx.debug_bounds(id).expect(id));
     let diff = cx.debug_bounds("Diff pane").unwrap();
+    let sticky = cx.debug_bounds("sticky-0").unwrap();
     let row = cx.debug_bounds("sidebar-0").unwrap();
     let saved = cx.update(|_, cx| view.read(cx).scroll.logical_scroll_top());
 
     click(cx, "Diff view", false);
+    assert!(cx.debug_bounds("Workspace fade").is_none());
     assert!(!cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
     click(cx, "File view", false);
     let entering = cx.debug_bounds("File pane").unwrap();
     assert_eq!(entering.size, diff.size);
-    assert_eq!(entering.left(), diff.left() + px(32.));
-    advance_animation(cx, 25);
-    let left = cx.debug_bounds("Diff pane").unwrap().left();
+    assert_eq!(entering.left(), diff.left() + px(30.));
+    advance_animation(cx, 60);
+    let moving_diff = cx.debug_bounds("Diff pane").unwrap();
+    let left = moving_diff.left();
     let right = cx.debug_bounds("File pane").unwrap().left();
-    assert!((left - diff.left() + px(12.8)).abs() < px(0.51));
-    assert_eq!(right - left, px(32.));
+    let fade = cx.debug_bounds("Workspace fade").unwrap();
+    assert_eq!(fade.top(), diff.top());
+    assert_eq!(fade.left(), px(0.));
+    assert_eq!(fade.right(), px(1740.));
+    assert_eq!(fade.bottom(), px(860.));
+    // The fill covers all four corner masks, including the pinned header.
+    assert_eq!(fade.intersect(&moving_diff), moving_diff);
+    let moving_header = cx.debug_bounds("sticky-0").unwrap();
+    assert_eq!(moving_header.left() - sticky.left(), left - diff.left());
+    assert_eq!(moving_header.top(), sticky.top());
+    assert!((left - diff.left() + px(5.84)).abs() < px(0.51));
+    assert_eq!(right - left, px(30.));
     assert_eq!(
         cx.debug_bounds("sidebar-0").unwrap().left() - row.left(),
         left - diff.left()
@@ -123,14 +146,18 @@ fn workspace_slide_keeps_the_divider_panels_and_viewports_independent(
     cx.run_until_parked();
     assert_eq!(cx.debug_bounds("Diff pane").unwrap().left(), left);
     assert_eq!(cx.debug_bounds("File pane").unwrap().left(), right);
-    advance_animation(cx, 150);
+    assert_eq!(cx.debug_bounds("Workspace fade"), Some(fade));
+    advance_animation(cx, WORKSPACE_MS);
     assert_eq!(cx.debug_bounds("Diff pane").unwrap(), diff);
     assert!(!cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
 
     click(cx, "File view", false);
-    advance_animation(cx, 75);
+    advance_animation(cx, WORKSPACE_MS / 2);
+    assert_eq!(cx.debug_bounds("Workspace fade"), Some(fade));
+    let moving_file = cx.debug_bounds("File pane").unwrap();
+    assert_eq!(fade.intersect(&moving_file), moving_file);
     click(cx, "tracked-0", false);
-    advance_animation(cx, 74);
+    advance_animation(cx, WORKSPACE_MS / 2 - 1);
     assert!(cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
     advance_animation(cx, 1);
     assert!(!cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
@@ -145,7 +172,7 @@ fn workspace_slide_keeps_the_divider_panels_and_viewports_independent(
     advance_animation(cx, 25);
     assert!(cx.debug_bounds("File pane").unwrap().left() > diff.left());
     assert!(cx.debug_bounds("Diff pane").unwrap().left() < diff.left());
-    advance_animation(cx, 125);
+    advance_animation(cx, WORKSPACE_MS - 25);
     assert!(!cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
     assert_eq!(cx.debug_bounds("Diff pane").unwrap(), diff);
 }
@@ -164,6 +191,8 @@ fn workspace_slide_crosses_the_divider_without_moving_its_hit_target(
     commit(root, "changed");
     let (_data, view, cx) = open_view(&repo, cx);
     let divider = cx.debug_bounds("Resize sidebar").unwrap();
+    let initial_width = cx.update(|_, cx| px(view.read(cx).state.sidebar_width));
+    assert_eq!(divider.left(), initial_width + px(2.));
     click(cx, "File view", false);
     advance_animation(cx, 12);
     let row = cx.debug_bounds("tracked-0").unwrap();
@@ -176,7 +205,7 @@ fn workspace_slide_crosses_the_divider_without_moving_its_hit_target(
     cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
     assert_eq!(
         cx.update(|_, cx| px(view.read(cx).state.sidebar_width)),
-        divider.left() + px(20.)
+        initial_width + px(20.)
     );
     cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
     cx.run_until_parked();
@@ -193,7 +222,7 @@ fn workspace_slide_crosses_the_divider_without_moving_its_hit_target(
     cx.simulate_click(over_document, Default::default());
     cx.run_until_parked();
     assert_eq!(cx.update(|_, cx| view.read(cx).files.tabs.len()), 1);
-    advance_animation(cx, 150);
+    advance_animation(cx, WORKSPACE_MS);
 
     cx.simulate_keystrokes("cmd-d");
     advance_animation(cx, 12);
@@ -204,7 +233,7 @@ fn workspace_slide_crosses_the_divider_without_moving_its_hit_target(
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).collapsed.contains(&0)));
     assert_eq!(cx.debug_bounds("Resize sidebar").unwrap(), moved);
-    advance_animation(cx, 150);
+    advance_animation(cx, WORKSPACE_MS);
 
     cx.simulate_resize(size(px(620.), px(700.)));
     cx.run_until_parked();
@@ -215,7 +244,7 @@ fn workspace_slide_crosses_the_divider_without_moving_its_hit_target(
     advance_animation(cx, 25);
     assert_eq!(cx.debug_bounds("Resize sidebar").unwrap(), overlay_divider);
     assert_eq!(cx.debug_bounds("File pane").unwrap().size, diff.size);
-    advance_animation(cx, 125);
+    advance_animation(cx, WORKSPACE_MS - 25);
     assert_eq!(cx.debug_bounds("File pane").unwrap(), diff);
 }
 
@@ -314,19 +343,22 @@ fn workspace_slide_preserves_note_layout_and_draft(cx: &mut gpui::TestAppContext
         }
         click(cx, "File view", false);
         advance_animation(cx, 25);
+        let fade = cx.debug_bounds("Workspace fade").unwrap();
+        let editor = cx.debug_bounds("Diff note editor").unwrap();
+        assert_eq!(fade.intersect(&editor), editor);
         assert_eq!(measure(cx), before);
         click(cx, "Note editor fields", false);
         assert!(!cx.update(|w, cx| note.read(cx).focus_handle(cx).is_focused(w)));
         cx.simulate_keystrokes("tab");
         assert!(!cx.update(|w, cx| note.read(cx).focus_handle(cx).is_focused(w)));
         if !text.is_empty() {
-            advance_animation(cx, 125);
+            advance_animation(cx, WORKSPACE_MS - 25);
         }
         cx.simulate_keystrokes("cmd-d");
         advance_animation(cx, 20);
         assert!(!cx.update(|_, cx| view.read(cx).files.enabled));
         assert_eq!(measure(cx), before);
-        advance_animation(cx, 150);
+        advance_animation(cx, WORKSPACE_MS);
         assert_eq!(measure(cx), before);
         cx.update(|_, cx| {
             assert!(view.read(cx).inline_draft.is_some());
@@ -357,11 +389,11 @@ fn workspace_slide_survives_resize_and_ends_on_comparison_replacement(
     finish_transition(cx, crate::motion::PANEL_DURATION);
     let original = cx.debug_bounds("Diff pane").unwrap();
     cx.simulate_keystrokes("cmd-d");
-    advance_animation(cx, 25);
+    advance_animation(cx, 75);
     let diff = cx.debug_bounds("Diff pane").unwrap();
     let file = cx.debug_bounds("File pane").unwrap();
-    assert_eq!(diff.left(), original.left() - px(16.));
-    assert_eq!(file.left() - diff.left(), px(40.));
+    assert_eq!(diff.left(), original.left() - px(15.));
+    assert!((file.left() - diff.left() - px(37.5)).abs() <= px(0.5));
     cx.simulate_resize(size(px(760.), px(560.)));
     cx.run_until_parked();
     let resized = cx.debug_bounds("File pane").unwrap();
@@ -1421,9 +1453,8 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
     let view = view.unwrap();
     cx.simulate_resize(size(px(1220.), px(700.)));
     cx.run_until_parked();
-    cx.executor().advance_clock(Duration::from_millis(200));
-    cx.run_until_parked();
-    assert!(!log.exists(), "starting a server before the warmup delay");
+    // The first visible source warms without advancing the GPUI clock.
+    crate::lsp::tests::wait_for(&log, "textDocument/didOpen");
     let command = Modifiers {
         platform: true,
         ..Default::default()
@@ -1485,16 +1516,28 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
         assert!(!v.files.listing && !v.files.entries().is_empty());
         assert!(v.selection.is_none());
     });
+    let (release, gate) = async_channel::bounded(1);
+    cx.update(|_, cx| view.update(cx, |v, _| v.highlight_gate = Some(gate)));
     cx.simulate_click(source, command);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.files.tabs[0].document.as_ref().unwrap().needs_highlight());
+        assert_eq!(v.files.text().unwrap().lines[0].text, "const answer = 42;");
+        let (start, end) = v.selection.unwrap();
+        assert_eq!((start.line, start.byte, end.byte), (0, 6, 12));
+    });
+    release.try_send(()).unwrap();
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
     assert!(cx.debug_bounds("File pane").is_some());
-    advance_animation(cx, 150);
+    advance_animation(cx, WORKSPACE_MS);
     assert!(!cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
     cx.update(|_, cx| {
         let v = view.read(cx);
         assert!(v.files.enabled);
         assert_eq!(v.files.tabs.len(), 1);
+        assert!(!v.files.tabs[0].document.as_ref().unwrap().needs_highlight());
         assert_eq!(v.files.text().unwrap().lines[0].text, "const answer = 42;");
         let (start, end) = v.selection.unwrap();
         assert_eq!((start.line, start.byte, end.byte), (0, 6, 12));
@@ -1623,7 +1666,7 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
         });
         cx.run_until_parked();
         cx.update(|w, cx| w.draw(cx).clear());
-        advance_animation(cx, 150);
+        advance_animation(cx, WORKSPACE_MS);
         cx.update(|w, cx| {
             view.update(cx, |v, cx| {
                 assert!(v.files.enabled);
@@ -1648,4 +1691,185 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
         });
         cx.run_until_parked();
     }
+}
+
+#[gpui::test]
+fn deprecations_follow_visible_revisions_tabs_and_server_availability(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::lsp::{LanguageAdapter, install::Status};
+    use std::time::{Duration, Instant};
+    let repo = repository();
+    let path = repo.path().join("main.ts");
+    fs::write(&path, "/** Current */\nconst legacy = 1;\nuse(legacy);").unwrap();
+    fs::write(repo.path().join("slow.ts"), "const x = 0;").unwrap();
+    commit(repo.path(), "base");
+    run(repo.path(), &["switch", "-qc", "topic"]);
+    fs::write(&path, "/** @deprecated */\nconst legacy = 1;\nuse(legacy);").unwrap();
+    commit(repo.path(), "deprecated in source");
+    fs::write(&path, "unrelated local edits").unwrap();
+    let (data, view, cx) = open_view(&repo, cx);
+    let server =
+        cx.update(|_, cx| view.read(cx).language_servers[&LanguageAdapter::TypeScript].clone());
+    let counts = |cx: &mut VisualTestContext, side: Side| {
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            let marks = |n| {
+                let line = v
+                    .code_file(0)
+                    .lines
+                    .iter()
+                    .find(|l| side.number(l) == Some(n))
+                    .unwrap();
+                v.deprecated_on_line(v.mode(), 0, side, line)
+                    .into_iter()
+                    .flatten()
+                    .map(|mark| line.text[mark.bytes.clone()].to_string())
+                    .collect::<Vec<_>>()
+            };
+            (marks(2), marks(3))
+        })
+    };
+    let log = data.path().join("mock-server.log");
+    let requests = || {
+        fs::read_to_string(&log)
+            .unwrap_or_default()
+            .matches("textDocument/diagnostic")
+            .count()
+    };
+    let wait = |cx: &mut VisualTestContext, ready: &dyn Fn(&mut VisualTestContext) -> bool| {
+        let start = Instant::now();
+        loop {
+            cx.run_until_parked();
+            if ready(cx) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(6),
+                "server log: {:?}",
+                fs::read_to_string(&log)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // Missing tools still allow local JSDoc declaration styling.
+    advance_animation(cx, 350);
+    assert!(cx.update(|_, cx| matches!(server.read(cx).status, Status::Missing)));
+    assert_eq!(
+        counts(cx, Side::Source),
+        (vec!["legacy".to_string()], vec![])
+    );
+    assert_eq!(counts(cx, Side::Base), (vec![], vec![]));
+    cx.update(|_, cx| {
+        server.update(cx, |s, cx| {
+            s.status = Status::Ready(crate::lsp::tests::mock_server(data.path()));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    advance_animation(cx, 299);
+    assert_eq!(requests(), 0);
+    advance_animation(cx, 1);
+    wait(cx, &|cx| {
+        requests() == 2 && !counts(cx, Side::Source).1.is_empty()
+    });
+    let both = (vec!["legacy".to_string()], vec!["legacy".to_string()]);
+    for split in [false, true] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.switch_layout(split, cx)));
+        cx.run_until_parked();
+        assert_eq!(counts(cx, Side::Source), both);
+        assert_eq!(counts(cx, Side::Base), (vec![], vec![]));
+    }
+    cx.simulate_keystrokes("cmd-d");
+    cx.run_until_parked();
+    let open = |cx: &mut VisualTestContext, name: &str| {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| v.open_snapshot_file(Path::new(name), false, cx))
+        });
+        cx.run_until_parked();
+    };
+    open(cx, "main.ts");
+    advance_animation(cx, 400);
+    assert_eq!(counts(cx, Side::Source), both);
+    assert_eq!(requests(), 2, "same revision reused across views");
+    open(cx, "slow.ts");
+    advance_animation(cx, 100);
+    open(cx, "main.ts");
+    advance_animation(cx, 400);
+    assert_eq!(requests(), 2, "short stays never issue diagnostics");
+    open(cx, "slow.ts");
+    advance_animation(cx, 350);
+    wait(cx, &|_| requests() == 3);
+    open(cx, "main.ts");
+    wait(cx, &|_| {
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("$/cancelRequest")
+    });
+    assert_eq!(counts(cx, Side::Source), both);
+    cx.update(|_, cx| server.update(cx, |s, cx| s.remove(cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        counts(cx, Side::Source),
+        (vec!["legacy".to_string()], vec![])
+    );
+}
+
+#[gpui::test]
+fn visible_source_falls_back_and_debounces_scroll_changes(cx: &mut gpui::TestAppContext) {
+    use crate::lsp::{
+        LanguageAdapter,
+        install::Status,
+        tests::{mock_server, wait_for},
+    };
+    use std::time::Duration;
+    let repo = repository();
+    let root = repo.path();
+    fs::write(root.join("a.txt"), "before").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "topic"]);
+    fs::write(root.join("a.txt"), "after").unwrap();
+    for name in ["b.ts", "c.ts", "d.ts"] {
+        fs::write(root.join(name), "const x = 1;\n".repeat(120)).unwrap();
+    }
+    commit(root, "topic");
+    let (data, view, cx) = open_view(&repo, cx);
+    let log = data.path().join("mock-server.log");
+    let tools = mock_server(data.path());
+    cx.update(|_, cx| {
+        view.read(cx).language_servers[&LanguageAdapter::TypeScript]
+            .clone()
+            .update(cx, |s, cx| {
+                s.status = Status::Ready(tools);
+                cx.notify();
+            });
+        view.update(cx, |v, cx| v.jump(0, None, cx));
+    });
+    cx.run_until_parked();
+    let advance = |cx: &mut VisualTestContext, millis| {
+        cx.executor().advance_clock(Duration::from_millis(millis));
+        cx.run_until_parked();
+    };
+    advance(cx, 150);
+    wait_for(&log, "opened b.ts");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.jump(1, None, cx);
+            v.toggle_file(1);
+        })
+    });
+    cx.run_until_parked();
+    advance(cx, 100);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.jump(3, None, cx)));
+    cx.run_until_parked();
+    advance(cx, 149);
+    assert_eq!(
+        fs::read_to_string(&log).unwrap().matches("opened ").count(),
+        1
+    );
+    advance(cx, 1);
+    wait_for(&log, "opened d.ts");
+    let records = fs::read_to_string(&log).unwrap();
+    assert!(!records.contains("opened c.ts"));
+    assert_eq!(records.matches("initialize\n").count(), 1);
 }

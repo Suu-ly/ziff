@@ -7,12 +7,13 @@ use std::ops::Range;
 
 pub type Cells = (Option<usize>, Option<usize>);
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct WhitespaceDiff {
     pub unified: Vec<Cells>,
     pub split: Vec<(usize, Cells)>,
     pub gaps: Vec<ContextGap>,
     pub counts: (usize, usize),
+    pub hides_indentation: bool,
     changed: [Vec<bool>; 2],
 }
 
@@ -136,6 +137,14 @@ fn cell_kind(cells: &Cells) -> Kind {
 }
 
 impl WhitespaceDiff {
+    pub fn summary(&self) -> Self {
+        Self {
+            counts: self.counts,
+            hides_indentation: self.hides_indentation,
+            ..Default::default()
+        }
+    }
+
     pub fn build(file: &File) -> Result<Option<Self>> {
         Self::with_reveal(file, &[])
     }
@@ -173,6 +182,26 @@ impl WhitespaceDiff {
         {
             return Ok(None);
         }
+        let hides_indentation = [&file.path, &file.before].into_iter().any(|path| {
+            path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "py" | "pyi" | "yaml" | "yml"
+                )
+            })
+        }) && rows.iter().any(|&(a, b)| {
+            let (Some(a), Some(b)) = (a, b) else {
+                return false;
+            };
+            if a == b {
+                return false;
+            }
+            let indent = |i: usize| {
+                let text = file.lines[i].text.as_str();
+                &text[..text.len() - text.trim_start_matches([' ', '\t']).len()]
+            };
+            indent(a) != indent(b)
+        });
         let gaps = git::context_gaps(&rows, cell_kind);
         let split = git::paired_rows(&rows, cell_kind)
             .into_iter()
@@ -188,6 +217,7 @@ impl WhitespaceDiff {
             split,
             gaps,
             counts,
+            hides_indentation,
             changed,
         }))
     }

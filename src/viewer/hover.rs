@@ -1,9 +1,12 @@
 use super::*;
+use crate::cards::CardFrame;
 use crate::lsp::{
     DocumentKey, HoverContent, HoverService, LanguageAdapter, Position, Revision, ServerRegistry,
     Symbol, install::Status,
 };
 
+const SCROLL_DELAY: Duration = Duration::from_millis(150);
+pub(super) const WARM_DELAY: Duration = Duration::from_millis(300);
 pub(super) const HOVER_DELAY: Duration = Duration::from_millis(75);
 
 #[derive(Clone, Copy)]
@@ -22,6 +25,8 @@ pub(crate) struct CodePointer {
 
 #[derive(Default)]
 pub(crate) struct HoverState {
+    pub(super) deprecations: super::deprecations::Deprecations,
+    first_diff_frame: bool,
     warmed: Option<DocumentKey>,
     warm_task: Option<Task<()>>,
     pub errors: HashMap<LanguageAdapter, String>,
@@ -51,8 +56,16 @@ impl HoverState {
         self.link = Default::default();
         self.pointer = None;
     }
+    pub(super) fn cancel_preparation(&mut self) {
+        self.warm_task = None;
+        self.warmed = None;
+        self.sessions.cancel_preparation();
+    }
+
     pub fn accept_revision(&mut self, review: &Review) {
         self.reset();
+        self.deprecations.accept_revision(review);
+        self.first_diff_frame = true;
         self.warm_task = None;
         self.warmed = None;
         self.sessions
@@ -66,17 +79,29 @@ impl HoverState {
 
 impl Viewer {
     pub(super) fn server_changed(&mut self, adapter: LanguageAdapter, cx: &mut Context<Self>) {
+        self.update_server_notice(adapter, cx);
         if matches!(
             self.language_servers[&adapter].read(cx).status,
-            Status::Removed | Status::Failed(_)
+            Status::Missing | Status::Removed | Status::Failed(_)
         ) {
             self.hover.sessions.remove(adapter);
+            if adapter == LanguageAdapter::TypeScript {
+                self.hover.deprecations = Default::default();
+            }
             if self
                 .hover
                 .symbol
                 .as_ref()
                 .is_some_and(|symbol| symbol.document.adapter() == Some(adapter))
             {
+                if self.hover.link.clicked
+                    && matches!(
+                        self.language_servers[&adapter].read(cx).status,
+                        Status::Missing
+                    )
+                {
+                    self.missing_server(adapter, cx);
+                }
                 self.hover.reset();
             }
             if self
@@ -93,35 +118,98 @@ impl Viewer {
         cx.notify();
     }
 
-    fn active_hover_document(&self) -> Option<DocumentKey> {
-        let (path, commit) = if self.files.enabled {
-            self.files.text()?;
-            (&self.files.tab()?.path, &self.review.head)
-        } else {
-            let file = self.review.files.get(self.active_file?)?;
-            if file.binary {
-                return None;
-            }
-            if file.status == 'D'
-                || (file.status == 'R' && LanguageAdapter::detect(&file.path).is_none())
+    fn visible_source(
+        &self,
+        cards: &[CardFrame],
+        viewport: Bounds<Pixels>,
+        cx: &App,
+    ) -> Option<usize> {
+        let mut best = None;
+        let mut largest = px(0.);
+        for card in cards {
+            let index = card.file;
+            let file = &self.review.files[index];
+            let height =
+                card.bounds.bottom().min(viewport.bottom()) - card.bounds.top().max(viewport.top());
+            if height <= px(0.)
+                || file.binary
+                || file.status == 'D'
+                || self.collapsed.contains(&index)
+                || self.previews.showing(index)
+                || LanguageAdapter::detect(&file.path).is_none_or(|(adapter, _)| {
+                    matches!(
+                        self.language_servers[&adapter].read(cx).status,
+                        Status::Missing | Status::Removed | Status::Failed(_)
+                    )
+                })
             {
-                (&file.before, &self.review.base)
-            } else {
-                (&file.path, &self.review.head)
+                continue;
             }
-        };
-        LanguageAdapter::detect(path)?;
-        Some(DocumentKey {
-            revision: Revision {
-                repo: self.review.root.clone(),
-                commit: commit.clone(),
-            },
-            path: path.clone(),
-        })
+            if self.active_file == Some(index) {
+                return Some(index);
+            }
+            if height > largest {
+                largest = height;
+                best = Some(index);
+            }
+        }
+        best
     }
 
-    pub(super) fn warm_active_hover(&mut self, cx: &mut Context<Self>) {
-        let document = self.active_hover_document();
+    // Decide from the rows GPUI actually laid out. Tree selection alone may
+    // point at a collapsed header, deleted file or an unsupported language.
+    pub(crate) fn observe_visible_source(
+        &mut self,
+        cards: &[CardFrame],
+        viewport: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending.is_some() || self.files.enabled {
+            return;
+        }
+        let index = self.visible_source(cards, viewport, cx);
+        let immediate = !cards.is_empty() && std::mem::take(&mut self.hover.first_diff_frame);
+        let path = index.map(|i| self.review.files[i].path.as_path());
+        if self.hover.warmed.as_ref().map(|doc| doc.path.as_path()) == path {
+            return;
+        }
+        let document = path.map(|path| self.source_document(path.to_owned()));
+        self.schedule_warm(
+            document,
+            if immediate {
+                Duration::ZERO
+            } else {
+                SCROLL_DELAY
+            },
+            cx,
+        );
+    }
+
+    fn source_document(&self, path: PathBuf) -> DocumentKey {
+        DocumentKey {
+            revision: Revision {
+                repo: self.review.root.clone(),
+                commit: self.review.head.clone(),
+            },
+            path,
+        }
+    }
+
+    pub(super) fn warm_file_tab(&mut self, cx: &mut Context<Self>) {
+        let document = self
+            .files
+            .tab()
+            .filter(|_| self.files.text().is_some())
+            .map(|tab| self.source_document(tab.path.clone()));
+        self.schedule_warm(document, WARM_DELAY, cx);
+    }
+
+    fn schedule_warm(
+        &mut self,
+        document: Option<DocumentKey>,
+        delay: Duration,
+        cx: &mut Context<Self>,
+    ) {
         if self.hover.warmed == document {
             return;
         }
@@ -132,14 +220,14 @@ impl Viewer {
             return;
         };
         self.hover.warm_task = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(300))
-                .await;
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
             let Ok(Some(ready)) = view.update(cx, |v, cx| {
-                if v.active_hover_document().as_ref() != Some(&document) {
+                if v.hover.warmed.as_ref() != Some(&document) {
                     return None;
                 }
-                v.language_servers[&adapter].update(cx, |s, cx| s.ready(cx))
+                v.server_ready(adapter, cx)
             }) else {
                 return;
             };
@@ -147,14 +235,13 @@ impl Viewer {
                 return;
             };
             let Ok(Some(rx)) = view.update(cx, |v, _| {
-                (v.active_hover_document().as_ref() == Some(&document))
+                (v.hover.warmed.as_ref() == Some(&document))
                     .then(|| v.hover.sessions.warm(&tools, document))
             }) else {
                 return;
             };
             if let Ok(Err(error)) = rx.recv().await {
                 let _ = view.update(cx, |v, cx| {
-                    v.hover.warmed = None;
                     v.hover.errors.insert(adapter, error);
                     cx.notify();
                 });
@@ -201,6 +288,15 @@ impl Viewer {
             self.hover.track_pointer(point);
         }
         if command && pos.side == Side::Source {
+            if click
+                && matches!(
+                    self.language_servers[&word.adapter].read(cx).status,
+                    Status::Missing
+                )
+            {
+                self.missing_server(word.adapter, cx);
+                return;
+            }
             self.preview_definition(w, cx);
             if click {
                 self.follow_definition(w, cx);
@@ -233,11 +329,22 @@ impl Viewer {
         Some(CodeWord { key, byte, adapter })
     }
 
+    pub(crate) fn missing_server(&mut self, adapter: LanguageAdapter, cx: &mut Context<Self>) {
+        self.server_notices.dismiss(adapter, cx);
+        self.definition_warning(
+            format!(
+                "{} unavailable. See Settings → Language servers.",
+                adapter.name()
+            ),
+            cx,
+        );
+    }
+
     pub(crate) fn can_define(&self, word: CodeWord, cx: &App) -> bool {
         word.key.side == Side::Source
             && !matches!(
                 self.language_servers[&word.adapter].read(cx).status,
-                Status::Removed | Status::Failed(_)
+                Status::Missing | Status::Removed | Status::Failed(_)
             )
     }
 
@@ -319,9 +426,7 @@ impl Viewer {
         self.hover.task = Some(cx.spawn(async move |view, cx| {
             cx.background_executor().timer(HOVER_DELAY).await;
             let deadline = cx.background_executor().timer(HOVER_DELAY);
-            let Ok(Some(ready)) = view.update(cx, |v, cx| {
-                v.language_servers[&adapter].update(cx, |s, cx| s.ready(cx))
-            }) else {
+            let Ok(Some(ready)) = view.update(cx, |v, cx| v.server_ready(adapter, cx)) else {
                 return;
             };
             let Ok(tools) = ready.recv().await else {

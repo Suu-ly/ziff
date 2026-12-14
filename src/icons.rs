@@ -48,6 +48,7 @@ macro_rules! tabler_icons {
 }
 
 tabler_icons! {
+    AlertTriangle => ("alert-triangle", 12),
     Diff => ("git-compare", 12),
     File => ("file", 16),
     Close => ("x", 16),

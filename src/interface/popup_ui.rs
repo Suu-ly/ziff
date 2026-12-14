@@ -1,11 +1,46 @@
 use super::*;
 use crate::motion::{ENTRANCE_DURATION, entrance_progress};
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
+// Project an already shaped line. The glyph IDs, byte offsets, decorations
+// and wrapping decisions remain those of the settled panel.
+pub(super) fn scaled_layout(raw: &LineLayout, scale: f32) -> Arc<LineLayout> {
+    let mut runs = raw.runs.clone();
+    for glyph in runs.iter_mut().flat_map(|run| &mut run.glyphs) {
+        glyph.position *= scale;
+    }
+    Arc::new(LineLayout {
+        font_size: raw.font_size * scale,
+        width: raw.width * scale,
+        ascent: raw.ascent * scale,
+        descent: raw.descent * scale,
+        runs,
+        len: raw.len,
+    })
+}
+
+pub(super) fn scaled_line(line: &WrappedLine, scale: f32) -> WrappedLine {
+    let mut scaled = line.clone();
+    *scaled = Arc::new(WrappedLineLayout {
+        unwrapped_layout: scaled_layout(&line.unwrapped_layout, scale),
+        wrap_boundaries: line.wrap_boundaries.clone(),
+        wrap_width: line.wrap_width.map(|width| width * scale),
+    });
+    scaled
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Placement {
     TopCenter,
     Control(Bounds<Pixels>),
-    Pointer { at: Point<Pixels>, margin: Pixels },
+    Pointer {
+        at: Point<Pixels>,
+        margin: Pixels,
+    },
+    Prepared {
+        start: Point<Pixels>,
+        pivot: Point<Pixels>,
+    },
 }
 
 impl Placement {
@@ -17,7 +52,24 @@ impl Placement {
         rem: Pixels,
         scale: f32,
     ) -> Point<Pixels> {
+        let (start, pivot) = self.anchors(viewport, extent, rem);
+        start + (pivot - start) * (1. - scale)
+    }
+
+    pub(super) fn prepare(self, extent: Size<Pixels>, w: &Window) -> Self {
+        let viewport = Bounds::new(Point::default(), w.viewport_size());
+        let (start, pivot) = self.anchors(viewport, extent, w.rem_size());
+        Self::Prepared { start, pivot }
+    }
+
+    fn anchors(
+        &self,
+        viewport: Bounds<Pixels>,
+        extent: Size<Pixels>,
+        rem: Pixels,
+    ) -> (Point<Pixels>, Point<Pixels>) {
         let (desired, trigger, margin) = match self {
+            Self::Prepared { start, pivot } => return (*start, *pivot),
             Self::TopCenter => {
                 let center = point(viewport.center().x, viewport.top() + rem * 4.);
                 (
@@ -53,7 +105,7 @@ impl Placement {
             trigger.x.clamp(start.x, start.x + extent.width),
             trigger.y.clamp(start.y, start.y + extent.height),
         );
-        start + (pivot - start) * (1. - scale)
+        (start, pivot)
     }
 }
 

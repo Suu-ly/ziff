@@ -16,13 +16,13 @@ fn check_native_menus(cx: &mut gpui::App) {
         .collect::<Vec<_>>();
     for (title, expected) in [
         (
-            "Diffuse",
+            "Ziff",
             vec![
-                "About Diffuse",
+                "About Ziff",
                 "Settings…",
                 "Shortcuts…",
-                "Hide Diffuse",
-                "Quit Diffuse",
+                "Hide Ziff",
+                "Quit Ziff",
             ],
         ),
         (
@@ -70,7 +70,7 @@ fn check_native_menus(cx: &mut gpui::App) {
             .collect::<Vec<_>>();
         assert_eq!(items, expected, "{title} menu order");
     }
-    println!("AppKit installed the Diffuse, Edit, View and Review menus");
+    println!("AppKit installed the Ziff, Edit, View and Review menus");
 }
 fn main() {
     gpui::Application::headless().run(|cx| {

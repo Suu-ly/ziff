@@ -1,0 +1,228 @@
+use super::*;
+use crate::navigation::ReviewPaths;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TreeStage {
+    GitStats,
+    WhitespaceAnalyzed,
+}
+
+/// The tree can be used before the patch and search index are installed. Keep its
+/// indices and scroll handle separate from the previous, still recoverable review.
+pub(crate) struct IncomingTree {
+    pub review: Review,
+    pub snapshot: Option<Box<crate::snapshot::Workspace>>,
+    pub tree: FileTree,
+    pub scroll: VirtualListScrollHandle,
+    pub selected: Option<usize>,
+    pub hidden_indentation: bool,
+    pub paths: ReviewPaths,
+    stage: TreeStage,
+}
+
+pub(super) fn review_paths(review: &Review) -> ReviewPaths {
+    review
+        .files
+        .iter()
+        .map(|f| (f.path.clone(), (f.status == 'R').then(|| f.before.clone())))
+        .collect()
+}
+
+pub(super) fn filtered_files(
+    review: &Review,
+    reviewed: &HashSet<usize>,
+    state: &State,
+    filter: &Filter,
+) -> (Vec<usize>, bool) {
+    let mut hidden_indentation = false;
+    let shown = review
+        .files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, file)| {
+            if !filter.accepts(&file.path) || (!state.show_reviewed && reviewed.contains(&i)) {
+                return None;
+            }
+            if !state.show_whitespace {
+                hidden_indentation |= file.compact.as_ref().is_some_and(|d| d.hides_indentation);
+                if !file.visible_without_whitespace() {
+                    return None;
+                }
+            }
+            Some(i)
+        })
+        .collect();
+    (shown, hidden_indentation)
+}
+
+impl IncomingTree {
+    fn ready(&self, state: &State) -> bool {
+        self.stage == TreeStage::WhitespaceAnalyzed || state.show_whitespace
+    }
+
+    fn refilter(&mut self, state: &State, filter: &Filter) {
+        if !self.ready(state) {
+            // Hiding whitespace after publication needs patch data. Keep the
+            // pending revision and folder state, but withdraw unverified rows.
+            self.tree.update(&self.review.files, &[], None);
+            return;
+        }
+        let reviewed = state.reviewed.matching(&self.review);
+        let (shown, hidden) = filtered_files(&self.review, &reviewed, state, filter);
+        self.hidden_indentation = hidden;
+        self.selected = self.selected.filter(|i| shown.binary_search(i).is_ok());
+        self.tree.show_whitespace = state.show_whitespace;
+        self.tree.set_zoom(state.zoom);
+        self.tree.update(&self.review.files, &shown, None);
+    }
+}
+
+impl Viewer {
+    pub(crate) fn tree_ready(&self) -> bool {
+        self.incoming
+            .as_ref()
+            .is_some_and(|next| next.ready(&self.state))
+    }
+
+    pub(super) fn publish_tree(
+        &mut self,
+        review: Review,
+        stage: TreeStage,
+        cx: &mut Context<Self>,
+    ) {
+        // Always use the current valid preferences, including edits made during Git I/O.
+        let Ok(filter) = Filter::new(&self.state) else {
+            return;
+        };
+        let mut incoming = IncomingTree {
+            paths: review_paths(&review),
+            snapshot: None,
+            tree: if self.same_branches(&review) {
+                self.tree.with_folder_state()
+            } else {
+                FileTree::default()
+            },
+            review,
+            scroll: VirtualListScrollHandle::new(),
+            selected: None,
+            hidden_indentation: false,
+            stage,
+        };
+        incoming.refilter(&self.state, &filter);
+        if self.files.enabled
+            && self.is_loading(LoadTrigger::Repository)
+            && incoming.review.root != self.review.root
+        {
+            self.prepare_snapshot(&mut incoming, cx);
+        }
+        self.incoming = Some(incoming);
+        if !self.files.enabled {
+            self.hover.reset();
+            self.diff_menu = None;
+            self.refresh_file_picker(cx);
+        }
+        cx.notify();
+    }
+
+    // File view needs the entire source tree, not the filtered set of changes.
+    // Keep it detached so failure can restore the old tabs and scroll position.
+    fn prepare_snapshot(&self, next: &mut IncomingTree, cx: &mut Context<Self>) {
+        let revision = (next.review.root.clone(), next.review.head.clone());
+        let mut snapshot = Box::new(self.files.next_repository());
+        snapshot.begin_listing(revision.clone());
+        let request = snapshot.request_listing(&revision);
+        next.snapshot = Some(snapshot);
+        let generation = self.generation;
+        let work = cx.background_spawn(async move { request.load() });
+        cx.spawn(async move |view, cx| {
+            let Ok(listing) = work.await else { return };
+            let _ = view.update(cx, |v, cx| {
+                if v.generation == generation
+                    && let Some(files) = v.incoming.as_mut().and_then(|tree| tree.snapshot.as_mut())
+                {
+                    files.tree.set_zoom(v.state.zoom);
+                    files.accept(listing);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn install_tree(&mut self, next: IncomingTree, cx: &mut Context<Self>) {
+        // The snapshot and the patch share a generation and Git's exact file order.
+        // Reuse the mounted tree and any in-flight picker rather than refiltering it.
+        let ready = next.ready(&self.state);
+        self.tree = next.tree;
+        self.sidebar_scroll = next.scroll;
+        self.review_paths = next.paths;
+        if ready {
+            self.shown = self.tree.matches().to_vec();
+            self.hidden_indentation = next.hidden_indentation;
+            self.note_file = None;
+            self.note_projection = None;
+            self.search_projection = None;
+            self.display_filtered(cx);
+        } else {
+            self.refilter(cx);
+        }
+        let selected = next
+            .selected
+            .filter(|i| self.shown.binary_search(i).is_ok());
+        cx.background_spawn(async move { drop(next.review) })
+            .detach();
+        self.scroll.scroll_to(ListOffset::default());
+        if !self.files.enabled {
+            if let Some(file) = selected {
+                self.jump_from(file, None, SelectionOrigin::TreeClick, cx);
+            } else {
+                // Following the initial header would undo manual scrolling and folder toggles.
+                self.active_file = self.shown.first().copied();
+            }
+        }
+    }
+
+    pub(super) fn filter_incoming(&mut self, filter: &Filter) {
+        if let Some(incoming) = &mut self.incoming {
+            incoming.refilter(&self.state, filter);
+        }
+    }
+
+    pub(super) fn same_branches(&self, review: &Review) -> bool {
+        (&review.root, &review.source, &review.target)
+            == (&self.review.root, &self.review.source, &self.review.target)
+    }
+
+    pub(crate) fn tree_review(&self) -> &Review {
+        self.incoming
+            .as_ref()
+            .map_or(&self.review, |next| &next.review)
+    }
+
+    pub(crate) fn tree_files(&self) -> &[usize] {
+        self.incoming
+            .as_ref()
+            .map_or(&self.shown, |next| next.tree.matches())
+    }
+
+    pub(crate) fn select_tree_file(
+        &mut self,
+        file: usize,
+        origin: SelectionOrigin,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(next) = &mut self.incoming {
+            if next.tree.matches().binary_search(&file).is_ok() {
+                next.selected = Some(file);
+                if origin == SelectionOrigin::Navigation {
+                    next.tree.reveal(file, &next.review.files[file].path);
+                } else {
+                    next.tree.follow(None);
+                }
+                cx.notify();
+            }
+        } else {
+            self.jump_from(file, None, origin, cx);
+        }
+    }
+}

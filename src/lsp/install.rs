@@ -19,6 +19,7 @@ use std::process::Command;
 
 pub enum Status {
     Available,
+    Missing,
     Installing(&'static str),
     Ready(Tools),
     Removed,
@@ -35,6 +36,7 @@ pub struct Installation {
     pub status: Status,
     pub cleanup_error: Option<String>,
     generation: u64,
+    missing_announced: bool,
     waiting: Vec<async_channel::Sender<Tools>>,
 }
 
@@ -48,20 +50,15 @@ impl Installation {
             return existing.clone();
         }
         let root = data.join("language-servers");
-        let server = adapter.executable(&root);
-        let status = if marker(&root, adapter).exists() {
-            Status::Removed
-        } else if server.is_file() {
-            Status::Ready(Tools::at(adapter, server, adapter.version().into(), true))
-        } else {
-            Status::Available
-        };
+        let legacy = crate::store::diffuse_support(data).map(|dir| dir.join("language-servers"));
+        let status = installed_status(&root, legacy.as_deref(), adapter);
         let new = cx.new(|_| Self {
             root,
             adapter,
             status,
             cleanup_error: None,
             generation: 0,
+            missing_announced: false,
             waiting: Vec::new(),
         });
         cx.default_global::<Installations>()
@@ -70,10 +67,47 @@ impl Installation {
         new
     }
 
+    // Shared by all windows for this application session. Never persist notices.
+    pub(crate) fn claim_missing_notice(&mut self) -> bool {
+        matches!(self.status, Status::Missing)
+            && !std::mem::replace(&mut self.missing_announced, true)
+    }
+
     pub fn on_first_use(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.status, Status::Available) {
-            self.install(cx);
+        if !matches!(self.status, Status::Available) {
+            return;
         }
+        self.generation += 1;
+        let generation = self.generation;
+        let adapter = self.adapter;
+        self.status = Status::Installing("Checking");
+        let check = cx.background_spawn(async move {
+            if cfg!(test) {
+                None
+            } else {
+                packages::discover(adapter)
+            }
+        });
+        cx.spawn(async move |entity, cx| {
+            let tools = check.await;
+            let _ = entity.update(cx, |s, cx| {
+                if generation == s.generation {
+                    s.status = tools.map_or(Status::Missing, Status::Ready);
+                    s.notify_waiters(cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn notify_waiters(&mut self, cx: &mut Context<Self>) {
+        for waiter in self.waiting.drain(..) {
+            if let Status::Ready(tools) = &self.status {
+                let _ = waiter.try_send(tools.clone());
+            }
+        }
+        cx.notify();
     }
 
     pub fn ready(&mut self, cx: &mut Context<Self>) -> Option<async_channel::Receiver<Tools>> {
@@ -142,12 +176,7 @@ impl Installation {
                     }
                     Err(error) => Status::Failed(format!("{error:#}")),
                 };
-                for waiter in s.waiting.drain(..) {
-                    if let Status::Ready(tools) = &s.status {
-                        let _ = waiter.try_send(tools.clone());
-                    }
-                }
-                cx.notify();
+                s.notify_waiters(cx);
             });
         })
         .detach();
@@ -173,6 +202,26 @@ impl Installation {
         self.cleanup_error = remove().err().map(|e| e.to_string());
         cx.notify();
     }
+}
+
+fn installed_status(root: &Path, legacy: Option<&Path>, adapter: Adapter) -> Status {
+    for dir in std::iter::once(root).chain(legacy) {
+        if marker(dir, adapter).exists() {
+            return Status::Removed;
+        }
+        let server = adapter.executable(dir);
+        if server.is_file() {
+            // Disabling an external server must leave the previous app's files intact.
+            let managed = dir == root;
+            return Status::Ready(Tools::at(
+                adapter,
+                server,
+                adapter.version().into(),
+                managed,
+            ));
+        }
+    }
+    Status::Available
 }
 
 fn marker(root: &Path, adapter: Adapter) -> PathBuf {
@@ -266,6 +315,27 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn ziff_can_disable_a_diffuse_server_without_removing_it(cx: &mut gpui::TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("Ziff");
+        let adapter = Adapter::TypeScript;
+        let previous = temp.path().join("Diffuse/language-servers");
+        let server = adapter.executable(&previous);
+        fs::create_dir_all(server.parent().unwrap()).unwrap();
+        fs::write(&server, b"previous server").unwrap();
+        cx.update(|cx| {
+            let install = Installation::shared(&data, adapter, cx);
+            assert!(matches!(&install.read(cx).status, Status::Ready(t) if !t.managed));
+            install.update(cx, |s, cx| s.remove(cx));
+            cx.default_global::<Installations>().0.clear();
+            let reloaded = Installation::shared(&data, adapter, cx);
+            assert!(matches!(reloaded.read(cx).status, Status::Removed));
+        });
+        assert!(server.is_file());
+        assert!(!marker(&previous, adapter).exists());
+    }
+
+    #[gpui::test]
     fn disabling_a_system_tool_is_local_to_its_language(cx: &mut gpui::TestAppContext) {
         let data = tempfile::tempdir().unwrap();
         let server = data.path().join("ty");
@@ -287,6 +357,32 @@ mod tests {
             assert!(matches!(rust.read(cx).status, Status::Available));
         });
         assert_eq!(fs::read(server).unwrap(), b"system tool");
+    }
+
+    #[gpui::test]
+    fn first_use_only_discovers_installed_servers(cx: &mut gpui::TestAppContext) {
+        let data = tempfile::tempdir().unwrap();
+        let server = cx.update(|cx| Installation::shared(data.path(), Adapter::Kotlin, cx));
+        let waiting = cx.update(|cx| server.update(cx, |s, cx| s.ready(cx).unwrap()));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            server.update(cx, |s, cx| {
+                assert!(matches!(s.status, Status::Missing));
+                assert!(waiting.is_closed() && s.ready(cx).is_none());
+                assert!(!s.root.exists());
+                assert!(s.claim_missing_notice());
+            })
+        });
+        cx.update(|cx| {
+            let other_window = Installation::shared(data.path(), Adapter::Kotlin, cx);
+            assert!(!other_window.update(cx, |s, _| s.claim_missing_notice()));
+            cx.default_global::<Installations>().0.clear();
+            let relaunched = Installation::shared(data.path(), Adapter::Kotlin, cx);
+            relaunched.update(cx, |s, _| {
+                s.status = Status::Missing;
+                assert!(s.claim_missing_notice());
+            });
+        });
     }
 
     #[gpui::test]
@@ -355,6 +451,7 @@ mod tests {
         let first = cx.update(|cx| Installation::shared(data.path(), Adapter::TypeScript, cx));
         let waiters = cx.update(|cx| {
             let second = Installation::shared(data.path(), Adapter::TypeScript, cx);
+            first.update(cx, |s, cx| s.install(cx));
             [first.clone(), second].map(|s| s.update(cx, |s, cx| s.ready(cx).unwrap()))
         });
         cx.run_until_parked();

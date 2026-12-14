@@ -2,8 +2,8 @@
 stage_app() {
     destination=$1
     mkdir -p "$(dirname "$destination")"
-    stage=$(mktemp -d "$(dirname "$destination")/.diffuse.XXXXXX")
-    app="$stage/Diffuse.app"
+    stage=$(mktemp -d "$(dirname "$destination")/.ziff.XXXXXX")
+    app="$stage/Ziff.app"
     trap 'if [ -d "$stage/previous.app" ] && [ ! -e "$destination" ]; then mv "$stage/previous.app" "$destination"; fi; rm -rf "$stage"' EXIT
 }
 

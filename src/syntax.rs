@@ -1,4 +1,7 @@
-use crate::git::{File, Kind, Line, Tokens};
+pub(crate) mod deprecated;
+#[cfg(test)]
+use crate::git::File;
+use crate::git::{Kind, Line, Tokens};
 use crate::store::Side;
 use std::path::Path;
 use std::{
@@ -322,30 +325,145 @@ fn script_language(first_line: Option<&str>) -> Option<&'static str> {
     matches!(interpreter.as_str(), "sh" | "bash").then_some("bash")
 }
 
-pub fn highlight_source(file: &File) -> Vec<Tokens> {
-    let Some(config) = language(&file.path, file.lines.iter().map(|line| line.text.as_str()))
-    else {
-        return Vec::new();
-    };
-    highlight_side(Some(config.as_ref()), &file.lines, Side::Source)
+const MAX_SYNTAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 32 * 1024;
+const CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+pub(crate) type TokenTable = Arc<HighlightTable>;
+#[derive(Default)]
+pub(crate) struct HighlightTable {
+    pub tokens: Vec<Tokens>,
+    pub declarations: deprecated::Marks,
+    pub script: Option<&'static HighlightConfiguration>,
+}
+#[derive(Default)]
+pub struct Cache {
+    items: std::collections::VecDeque<((String, String), TokenTable, usize)>,
+    bytes: usize,
+}
+impl Cache {
+    fn get(&mut self, key: &(String, String)) -> Option<TokenTable> {
+        let ix = self.items.iter().position(|(k, _, _)| k == key)?;
+        let entry = self.items.remove(ix)?;
+        let table = entry.1.clone();
+        self.items.push_back(entry);
+        Some(table)
+    }
+    fn insert(&mut self, key: (String, String), table: TokenTable) {
+        let bytes = table.tokens.capacity() * size_of::<Tokens>()
+            + table.declarations.bytes()
+            + table
+                .tokens
+                .iter()
+                .map(|line| line.capacity() * size_of::<(std::ops::Range<usize>, usize)>())
+                .sum::<usize>()
+            + key.0.capacity()
+            + key.1.capacity()
+            + 128;
+        if bytes > CACHE_BYTES {
+            return;
+        }
+        while self.bytes + bytes > CACHE_BYTES || self.items.len() >= 512 {
+            if let Some((_, _, cost)) = self.items.pop_front() {
+                self.bytes -= cost;
+            }
+        }
+        self.bytes += bytes;
+        self.items.push_back((key, table, bytes));
+    }
+}
+pub type SharedCache = Arc<std::sync::Mutex<Cache>>;
+
+#[derive(Default)]
+pub struct DiffTokens([Option<TokenTable>; 2]);
+
+impl DiffTokens {
+    pub(crate) fn table(&self, side: Side) -> Option<&HighlightTable> {
+        self.0[usize::from(side == Side::Source)].as_deref()
+    }
+
+    pub fn line(&self, side: Side, line: &Line) -> &[(std::ops::Range<usize>, usize)] {
+        let Some(n) = side.number(line) else {
+            return &[];
+        };
+        self.table(side)
+            .and_then(|t| t.tokens.get(n - 1))
+            .map_or(&[], Vec::as_slice)
+    }
 }
 
-pub fn highlight(file: &mut File) {
-    let config = |side: Side, path: &Path| {
-        let lines = file
-            .lines
-            .iter()
-            .filter(move |line| side.number(line).is_some());
-        language(path, lines.map(|line| line.text.as_str()))
-    };
-    let base = config(Side::Base, &file.before);
-    let source = config(Side::Source, &file.path);
-    if base.is_none() && source.is_none() {
-        return;
+pub struct DiffJob {
+    pub index: Arc<crate::search::Index>,
+    pub file: usize,
+    pub paths: [std::path::PathBuf; 2],
+    pub versions: String,
+}
+impl DiffJob {
+    pub fn run(&self, cache: &SharedCache) -> DiffTokens {
+        let mut tables = DiffTokens::default();
+        let mut versions = self.versions.split_ascii_whitespace().skip(2);
+        for (i, blocks) in self.index.0[self.file].iter().enumerate() {
+            let oid = versions.next();
+            let [block] = blocks.as_slice() else { continue };
+            tables.0[i] = highlight_block(&self.paths[i], block, oid, cache);
+        }
+        tables
     }
-    let old = highlight_side(base.map(AsRef::as_ref), &file.lines, Side::Base);
-    let new = highlight_side(source.map(AsRef::as_ref), &file.lines, Side::Source);
-    for ((line, old), new) in file.lines.iter_mut().zip(old).zip(new) {
+}
+
+fn grammar(path: &Path, block: &crate::search::Block) -> Option<&'static HighlightConfiguration> {
+    if block.text.len() > MAX_SYNTAX_BYTES || block.lines().any(|line| line.len() > MAX_LINE_BYTES)
+    {
+        return None;
+    }
+    language(path, block.lines()).map(AsRef::as_ref)
+}
+
+pub(crate) fn highlight_block(
+    path: &Path,
+    block: &crate::search::Block,
+    oid: Option<&str>,
+    cache: &SharedCache,
+) -> Option<TokenTable> {
+    let config = grammar(path, block)?;
+    let key = oid.map(|id| (id.to_owned(), config.language_name.clone()));
+    if let Some(k) = &key
+        && let Some(table) = cache.lock().unwrap().get(k)
+    {
+        return Some(table);
+    }
+    let script = matches!(config.language_name.as_str(), "js" | "ts" | "tsx").then_some(config);
+    let table = Arc::new(HighlightTable {
+        tokens: tokenize(block, config),
+        declarations: script
+            .map(|config| deprecated::declarations(&block.text, &config.language))
+            .unwrap_or_default(),
+        script,
+    });
+    if let Some(key) = key {
+        let mut entries = cache.lock().unwrap();
+        // A tab and the diff may have finished the same blob concurrently.
+        if let Some(existing) = entries.get(&key) {
+            return Some(existing);
+        }
+        entries.insert(key, table.clone());
+    }
+    Some(table)
+}
+
+#[cfg(test)]
+pub fn highlight(file: &mut File) {
+    let index = Arc::new(crate::search::Index::new(std::slice::from_ref(file)));
+    let job = DiffJob {
+        index,
+        file: 0,
+        paths: [file.before.clone(), file.path.clone()],
+        versions: file.versions.clone(),
+    };
+    let tables = job.run(&Default::default());
+    for line in &mut file.lines {
+        let old = tables.line(Side::Base, line).to_vec();
+        let new = tables.line(Side::Source, line).to_vec();
         if line.new.is_none() {
             line.tokens = old;
         } else {
@@ -384,12 +502,36 @@ pub fn highlight_snippet(snippet: &str, language: &str) -> Vec<Line> {
             new: Some(i + 1),
             text: text.into(),
             tokens: Vec::new(),
+            #[cfg(test)]
             base_tokens: None,
         })
         .collect();
-    let syntax = highlight_side(injected_language(&GRAMMARS, language), &lines, Side::Source);
-    for (line, tokens) in lines.iter_mut().zip(syntax) {
-        line.tokens = tokens;
+    if let Some(config) = injected_language(&GRAMMARS, language)
+        && snippet.len() <= MAX_SYNTAX_BYTES
+        && !lines.iter().any(|l| l.text.len() > MAX_LINE_BYTES)
+    {
+        let mut offset = 0;
+        let rows = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let entry = (offset, i);
+                offset += l.text.len() + 1;
+                entry
+            })
+            .collect();
+        let block = crate::search::Block {
+            text: lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into(),
+            rows,
+        };
+        for (line, tokens) in lines.iter_mut().zip(tokenize(&block, config)) {
+            line.tokens = tokens;
+        }
     }
     lines
 }
@@ -408,68 +550,42 @@ fn injected_language<'a>(grammars: &'a Grammars, name: &str) -> Option<&'a Highl
     grammars.get(key).map(AsRef::as_ref)
 }
 
-fn highlight_side(
-    config: Option<&HighlightConfiguration>,
-    lines: &[Line],
-    side: Side,
-) -> Vec<Tokens> {
-    let mut tokens = vec![Vec::new(); lines.len()];
-    let Some(config) = config else { return tokens };
+fn tokenize(block: &crate::search::Block, config: &HighlightConfiguration) -> Vec<Tokens> {
     let mut engine = Highlighter::new();
-    let mut start = 0;
-    while start < lines.len() {
-        if lines[start].kind == Kind::Hunk {
-            start += 1;
-            continue;
-        }
-        let end = start
-            + lines[start..]
-                .iter()
-                .take_while(|l| l.kind != Kind::Hunk)
-                .count();
-        let mut source = String::new();
-        let mut offsets = Vec::new();
-        for (i, line) in lines.iter().enumerate().take(end).skip(start) {
-            if side.number(line).is_none() {
-                continue;
-            }
-            offsets.push((source.len(), i));
-            source.push_str(&line.text);
-            source.push('\n');
-        }
-        if let Ok(events) = engine.highlight(config, source.as_bytes(), None, |name| {
-            injected_language(&GRAMMARS, name)
-        }) {
-            let mut stack = Vec::new();
-            let mut at = 0;
-            for event in events.flatten() {
-                match event {
-                    HighlightEvent::HighlightStart(h) => stack.push(h.0),
-                    HighlightEvent::HighlightEnd => {
-                        stack.pop();
+    let source = &block.text;
+    let offsets = &block.rows;
+    let mut tokens = vec![Tokens::new(); offsets.len()];
+    if let Ok(events) = engine.highlight(config, source.as_bytes(), None, |name| {
+        injected_language(&GRAMMARS, name)
+    }) {
+        let mut stack = Vec::new();
+        let mut at = 0;
+        for event in events.flatten() {
+            match event {
+                HighlightEvent::HighlightStart(h) => stack.push(h.0),
+                HighlightEvent::HighlightEnd => {
+                    stack.pop();
+                }
+                HighlightEvent::Source { start: a, end: b } => {
+                    while at + 1 < offsets.len() && offsets[at + 1].0 <= a {
+                        at += 1
                     }
-                    HighlightEvent::Source { start: a, end: b } => {
-                        while at + 1 < offsets.len() && offsets[at + 1].0 <= a {
-                            at += 1
-                        }
-                        if let Some(&token) = stack.last() {
-                            for &(offset, index) in &offsets[at..] {
-                                if offset >= b {
-                                    break;
-                                }
-                                let line = &lines[index];
-                                let left = a.saturating_sub(offset);
-                                let right = (b - offset).min(line.text.len());
-                                if left < right {
-                                    tokens[index].push((left..right, token));
-                                }
+                    if let Some(&token) = stack.last() {
+                        for (index, &(offset, _)) in offsets.iter().enumerate().skip(at) {
+                            if offset >= b {
+                                break;
+                            }
+
+                            let left = a.saturating_sub(offset);
+                            let right = (b - offset).min(block.range(index).len());
+                            if left < right {
+                                tokens[index].push((left..right, token));
                             }
                         }
                     }
                 }
             }
         }
-        start = end;
     }
     tokens
 }
@@ -526,6 +642,7 @@ mod coverage {
                     new: Some(i + 1),
                     text: text.into(),
                     tokens: vec![],
+                    #[cfg(test)]
                     base_tokens: None,
                 })
                 .collect(),
@@ -790,4 +907,38 @@ mod coverage {
         );
         assert_eq!(token_at(&f.lines[0], "review", Side::Base), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn syntax_cache_keys_include_language_and_large_sources_stay_plain() {
+    use crate::search::Block;
+    let cache = SharedCache::default();
+    let source = Block::source("const value = 42;\n");
+    let for_path =
+        |name: &str| highlight_block(Path::new(name), &source, Some("blob"), &cache).unwrap();
+    let first = for_path("a.ts");
+    assert!(!first.tokens[0].is_empty());
+    assert!(Arc::ptr_eq(&first, &for_path("renamed.ts")));
+    assert!(!Arc::ptr_eq(&first, &for_path("renamed.rs")));
+    assert!(
+        grammar(
+            Path::new("long.ts"),
+            &Block::source(&"a".repeat(MAX_LINE_BYTES + 1))
+        )
+        .is_none()
+    );
+    assert!(
+        grammar(
+            Path::new("large.ts"),
+            &Block::source(&("x".repeat(2048) + "\n").repeat(1024))
+        )
+        .is_none()
+    );
+    let mut entries = cache.lock().unwrap();
+    for i in 0..520 {
+        entries.insert((i.to_string(), "test".into()), first.clone());
+    }
+    assert!(entries.bytes <= CACHE_BYTES && entries.items.len() <= 512);
+    assert!(entries.get(&("0".into(), "test".into())).is_none());
 }

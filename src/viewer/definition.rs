@@ -1,9 +1,17 @@
 use super::*;
+use crate::lsp::byte_at_utf16;
 use crate::{
     lsp::{Definition, DefinitionService},
     snapshot::{self, Document, Listing},
 };
 use std::ops::Range;
+
+const NOTICE_DURATION: Duration = Duration::from_secs(3);
+
+pub(crate) struct DefinitionNotice {
+    pub message: SharedString,
+    _timer: Task<()>,
+}
 
 #[derive(Default)]
 pub(super) struct Link {
@@ -79,7 +87,7 @@ impl Source {
                 (Some(listing), request)
             }
         };
-        let document = request.load(root);
+        let document = request.read(root);
         let dest = Destination::resolve(target, &document)?;
         Some(PreparedDefinition {
             _request: request,
@@ -147,7 +155,7 @@ impl Viewer {
         let Some(adapter) = symbol.document.adapter() else {
             return;
         };
-        let Some(ready) = self.language_servers[&adapter].update(cx, |s, cx| s.ready(cx)) else {
+        let Some(ready) = self.server_ready(adapter, cx) else {
             return;
         };
         self.hover.task = None;
@@ -209,6 +217,11 @@ impl Viewer {
         if self.hover.link.request.is_none() {
             return;
         }
+        if !self.hover.link.clicked && self.hover.link.targets.is_none() {
+            // Drop the diagnostic receiver so the session can cancel any
+            // outstanding low-priority request while the user waits.
+            self.hover.deprecations.pause();
+        }
         self.hover.link.clicked = true;
         match self.hover.link.targets.as_deref() {
             Some([]) => {
@@ -238,13 +251,26 @@ impl Viewer {
     }
 
     pub(crate) fn show_definition_notice(&mut self, cx: &mut Context<Self>) {
-        self.definition_notice = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(Duration::from_secs(4)).await;
+        self.definition_warning("No definition in the reviewed source", cx);
+    }
+
+    pub(super) fn definition_warning(
+        &mut self,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let timeout = cx.background_executor().timer(NOTICE_DURATION);
+        let timer = cx.spawn(async move |view, cx| {
+            timeout.await;
             let _ = view.update(cx, |v, cx| {
                 v.definition_notice = None;
                 cx.notify();
             });
-        }));
+        });
+        self.definition_notice = Some(DefinitionNotice {
+            message: message.into(),
+            _timer: timer,
+        });
         cx.notify();
     }
 
@@ -359,18 +385,53 @@ impl Viewer {
                         && !v.indexed(&job.revision)
                     {
                         if v.files.revision.as_ref() != Some(&job.revision) {
-                            v.files.begin_listing(job.revision);
+                            let previous = v.files.begin_listing(job.revision);
+                            cx.background_spawn(async move { drop(previous) }).detach();
                         }
                         v.files.tree.set_zoom(v.state.zoom);
                         v.files.accept(listing);
                         v.sync_tab_headers(cx);
                     }
-                    v.show_prepared_file(&job.target.path, Some(document), w, cx);
+                    v.show_prepared_file(&job.target.path, Some(document.clone()), w, cx);
                     v.select_definition(dest, w, cx);
+                    v.highlight_destination(document, cx);
                 })
             });
         }));
         cx.notify();
+    }
+
+    fn highlight_destination(&mut self, document: Document, cx: &mut Context<Self>) {
+        if !document.needs_highlight() {
+            return;
+        }
+        let cache = self.syntax.cache.clone();
+        #[cfg(test)]
+        let gate = self.highlight_gate.take();
+        let work = cx.background_spawn(async move {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.recv().await;
+            }
+            // The installed tab and any concurrent file load share this token cell.
+            document.highlight_with(&cache);
+            document
+        });
+        cx.spawn(async move |view, cx| {
+            let Document::Text(file, _) = work.await else {
+                return;
+            };
+            let _ = view.update(cx, |v, cx| {
+                if v.files.enabled
+                    && v.files
+                        .text()
+                        .is_some_and(|current| std::ptr::eq(current, &*file))
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn select_definition(&mut self, dest: Destination, w: &mut Window, cx: &mut Context<Self>) {
@@ -399,26 +460,26 @@ impl Viewer {
         cx.notify();
     }
 }
-fn byte_at_utf16(text: &str, offset: usize) -> Option<usize> {
-    let mut units = 0;
-    for (i, ch) in text.char_indices() {
-        if units == offset {
-            return Some(i);
-        }
-        units += ch.len_utf16();
-        if units > offset {
-            return None;
-        }
-    }
-    (units == offset).then_some(text.len())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Definition, State, Viewer, byte_at_utf16};
     use crate::lsp::{Position, tests::fixture};
     use gpui::Task;
     use std::sync::Arc;
+
+    impl Viewer {
+        pub(crate) fn show_test_choices(&mut self) {
+            self.hover.link.clicked = true;
+            self.hover.link.targets = Some(
+                (0..30)
+                    .map(|line| Definition {
+                        path: "lib.ts".into(),
+                        range: Position { line, utf16: 0 }..Position { line, utf16: 1 },
+                    })
+                    .collect(),
+            );
+        }
+    }
 
     #[gpui::test]
     fn definition_jobs_follow_the_hover_and_revision(cx: &mut gpui::TestAppContext) {

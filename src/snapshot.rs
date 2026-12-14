@@ -54,6 +54,10 @@ impl BlobStore {
 }
 
 impl Entry {
+    pub(crate) fn regular_oid(&self) -> Option<&str> {
+        (self.kind == EntryKind::Regular).then_some(&self.oid)
+    }
+
     pub(crate) fn image(&self) -> Option<Blob> {
         if self.kind != EntryKind::Regular {
             return None;
@@ -97,12 +101,12 @@ impl Entry {
         if self.image().is_some_and(|blob| !blob.svg()) {
             return Ok(Document::Binary);
         }
-        self.with_blob(root, store, |bytes| Document::from_blob(&self.path, bytes))
+        self.with_blob(root, store, |bytes| Document::from_blob(self, bytes))
     }
 }
 
 impl Document {
-    fn from_blob(path: &Path, bytes: &[u8]) -> Self {
+    fn from_blob(entry: &Entry, bytes: &[u8]) -> Self {
         // Git's default text heuristic checks the first 8,000 bytes for a NUL.
         let text = std::str::from_utf8(bytes)
             .ok()
@@ -110,8 +114,9 @@ impl Document {
         let Some(text) = text else {
             return Self::Binary;
         };
+        let block = crate::search::Block::source(text);
         let file = File {
-            path: path.to_owned(),
+            path: entry.path.clone(),
             before: PathBuf::new(),
             status: ' ',
             versions: String::new(),
@@ -121,21 +126,21 @@ impl Document {
             paired: vec![],
             gaps: vec![],
             compact: None,
-            lines: text
-                .split('\n')
-                .enumerate()
-                .map(|(i, text)| Line {
-                    text: text.strip_suffix('\r').unwrap_or(text).into(),
+            lines: (0..block.rows.len())
+                .map(|i| Line {
+                    text: git::LineText::slice(block.text.clone(), block.range(i)),
                     kind: Kind::Context,
                     new: Some(i + 1),
                     old: None,
                     tokens: Vec::new(),
+                    #[cfg(test)]
                     base_tokens: None,
                 })
                 .collect(),
         };
         let data = SourceData {
-            index: Arc::new(Index::source(&file)),
+            index: Arc::new(Index(vec![[Vec::new(), vec![block]]])),
+            oid: entry.oid.clone(),
             tokens: OnceLock::new(),
         };
         Self::Text(Arc::new(file), Arc::new(data))
@@ -146,24 +151,37 @@ impl Document {
     }
 
     // Only background workers initialize this cell. Readers never wait on it.
+    #[cfg(test)]
     pub fn highlight(&self) {
+        self.highlight_with(&Default::default());
+    }
+
+    pub fn highlight_with(&self, cache: &crate::syntax::SharedCache) {
         if let Self::Text(file, data) = self {
-            data.tokens
-                .get_or_init(|| crate::syntax::highlight_source(file));
+            data.tokens.get_or_init(|| {
+                crate::syntax::highlight_block(
+                    &file.path,
+                    &data.index.0[0][1][0],
+                    Some(&data.oid),
+                    cache,
+                )
+                .unwrap_or_default()
+            });
         }
     }
 }
 
 pub struct SourceData {
     pub index: Arc<Index>,
-    tokens: OnceLock<Vec<git::Tokens>>,
+    oid: String,
+    tokens: OnceLock<crate::syntax::TokenTable>,
 }
 
 impl SourceData {
     pub fn tokens(&self, line: usize) -> &[(std::ops::Range<usize>, usize)] {
         self.tokens
             .get()
-            .and_then(|lines| lines.get(line))
+            .and_then(|table| table.tokens.get(line))
             .map_or(&[], Vec::as_slice)
     }
 }
@@ -204,6 +222,18 @@ pub struct ListingRequest {
 }
 
 impl ListingRequest {
+    pub(crate) fn revision(&self) -> &(PathBuf, String) {
+        &self.revision
+    }
+
+    pub(crate) fn ready(&self) -> Option<&Listing> {
+        self.result.get()?.as_ref().ok().map(Arc::as_ref)
+    }
+
+    pub(crate) fn shared_entries(&self) -> Result<Arc<[Entry]>, String> {
+        self.load().map(|listing| listing.entries.clone())
+    }
+
     pub fn load(&self) -> Result<Arc<Listing>, String> {
         self.result
             .get_or_init(|| {
@@ -218,7 +248,7 @@ impl ListingRequest {
 /// The paths and their indices always belong to the same Git listing.
 #[derive(Default)]
 pub struct Listing {
-    entries: Vec<Entry>,
+    entries: Arc<[Entry]>,
     by_path: HashMap<PathBuf, usize>,
     // A definition and Files can both finish the same request. Only the
     // first installation transfers the tree into the mutable sidebar.
@@ -237,7 +267,7 @@ impl Listing {
             .map(|(i, entry)| (entry.path.clone(), i))
             .collect();
         Self {
-            entries,
+            entries: entries.into(),
             by_path,
             tree: Mutex::new(Some(tree)),
             ..Default::default()
@@ -273,6 +303,7 @@ pub enum Document {
     Binary,
     Text(Arc<File>, Arc<SourceData>),
     Message(String),
+    Error(String),
 }
 
 #[derive(Default, Clone, Copy)]
@@ -299,14 +330,9 @@ impl DocumentRequest {
             .get_or_init(|| {
                 self.entry
                     .read(root, &self.store)
-                    .unwrap_or_else(|e| Document::Message(format!("Could not read file: {e}")))
+                    .unwrap_or_else(|e| Document::Error(format!("Could not read file: {e}")))
             })
             .clone()
-    }
-    pub fn load(&self, root: &Path) -> Document {
-        let doc = self.read(root);
-        doc.highlight();
-        doc
     }
 }
 
@@ -363,6 +389,7 @@ pub struct Workspace {
     pub enabled: bool,
     pub revision: Option<(PathBuf, String)>,
     pub listing: bool,
+    listing_new_root: bool,
     pub generation: u64,
     pub error: Option<String>,
     listing_data: Arc<Listing>,
@@ -384,6 +411,7 @@ impl Default for Workspace {
             enabled: false,
             revision: None,
             listing: false,
+            listing_new_root: false,
             generation: 0,
             error: None,
             listing_data: Default::default(),
@@ -402,8 +430,24 @@ impl Default for Workspace {
 }
 
 impl Workspace {
+    /// Keep load and tab IDs distinct from work still finishing in the old checkout.
+    pub fn next_repository(&self) -> Self {
+        Self {
+            generation: self.generation,
+            next_tab_id: self.next_tab_id,
+            ..Self::default()
+        }
+    }
+
+    pub fn opening_repository(&self) -> bool {
+        self.listing && self.listing_new_root
+    }
+
     pub fn entry(&self, path: &Path) -> Option<&Entry> {
         self.listing_data.entry(path)
+    }
+    pub fn shared_entries(&self) -> Arc<[Entry]> {
+        self.listing_data.entries.clone()
     }
     pub fn entries(&self) -> &[Entry] {
         &self.listing_data.entries
@@ -444,7 +488,13 @@ impl Workspace {
         }
         match tab.document.as_ref()? {
             Document::Text(file, _) => Some(file),
-            Document::Binary | Document::Message(_) => None,
+            Document::Binary | Document::Message(_) | Document::Error(_) => None,
+        }
+    }
+    pub(crate) fn highlight_table(&self) -> Option<&crate::syntax::HighlightTable> {
+        match self.tab()?.document.as_ref()? {
+            Document::Text(_, data) => data.tokens.get().map(AsRef::as_ref),
+            _ => None,
         }
     }
     pub fn tokens(&self, line: usize) -> &[(std::ops::Range<usize>, usize)] {
@@ -548,7 +598,21 @@ impl Workspace {
         self.request.clone()
     }
 
-    pub fn begin_listing(&mut self, revision: (PathBuf, String)) {
+    // GPU handles stay here. The old file buffers and tree can be reclaimed off-thread.
+    pub fn begin_listing(&mut self, revision: (PathBuf, String)) -> impl Send + use<> {
+        self.listing_new_root = self
+            .revision
+            .as_ref()
+            .is_none_or(|(root, _)| root != &revision.0);
+        let old_tree = self.tree.take_contents();
+        let old_listing = std::mem::take(&mut self.listing_data);
+        let old_request =
+            (self.request.revision != revision).then(|| std::mem::take(&mut self.request));
+        let documents: Vec<_> = self
+            .tabs
+            .iter_mut()
+            .filter_map(|tab| tab.document.take())
+            .collect();
         if self
             .revision
             .as_ref()
@@ -564,14 +628,13 @@ impl Workspace {
         self.revision = Some(revision);
         self.listing = true;
         self.error = None;
-        self.listing_data = Default::default();
         self.tree.install(PreparedTree::default());
         for tab in &mut self.tabs {
-            tab.document = None;
             tab.image = None;
             tab.loading = None;
             tab.selection = Default::default();
         }
+        (old_tree, old_listing, old_request, documents)
     }
     pub fn accept(&mut self, listing: impl Into<Arc<Listing>>) {
         let listing = listing.into();

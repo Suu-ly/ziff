@@ -38,14 +38,22 @@ impl Viewer {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&panel.scroll)
-            .p_2()
-            .gap_1()
-            .children(
-                Shortcut::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, cmd)| self.shortcut_row(i, cmd, panel, cx)),
-            );
+            .debug_selector(|| "Shortcut viewport".into())
+            // Keep one direct child per command for keyboard scroll_to_item.
+            .children(Shortcut::ALL.into_iter().enumerate().map(|(i, cmd)| {
+                column()
+                    .flex_shrink_0()
+                    .px_2()
+                    .pt(dp(if i == 0 { 8. } else { 4. }))
+                    .when(i + 1 == Shortcut::ALL.len(), |row| row.pb_2())
+                    .child(
+                        self.shortcut_row(i, cmd, panel, cx)
+                            .when(i == 0, |row| row.debug_selector(|| "First shortcut".into()))
+                            .when(i + 1 == Shortcut::ALL.len(), |row| {
+                                row.debug_selector(|| "Last shortcut".into())
+                            }),
+                    )
+            }));
         let popup = popup_surface("shortcut-panel", p)
             .debug_selector(|| "Shortcut panel".into())
             .track_focus(&panel.focus)
@@ -145,7 +153,7 @@ impl Viewer {
                     .child(clear),
             )
             .when(recording && !panel.error.is_empty(), |s| {
-                s.child(label(panel.error.clone(), p.minus).px_2())
+                s.child(error_message(panel.error.clone(), p).px_2())
             })
     }
 }

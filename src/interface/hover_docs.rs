@@ -1,6 +1,9 @@
+mod layout;
 use super::*;
 use crate::hover::document::{DocBlock, Paragraph, Span};
+use layout::{Decoration, Document};
 use markdown::mdast::AlignKind;
+use std::{cell::Cell, rc::Rc};
 use unicode_linebreak::linebreaks;
 
 struct ProseSelection {
@@ -15,37 +18,127 @@ impl ProseSelection {
     }
 }
 
-// Store one byte range for the card so a drag can cross styled spans and paragraphs.
-struct Prose {
-    selection: Entity<ProseSelection>,
-    text: String,
+// Each edge has 0.75 rem of padding and a one-pixel border.
+pub(super) fn content_inset(w: &Window) -> Pixels {
+    w.rem_size() * 0.75 + px(1.)
+}
+
+#[derive(PartialEq)]
+struct LayoutSettings {
+    max_width: Pixels,
+    rem: Pixels,
+    pixel_ratio: f32,
+    interface_font: InterfaceFont,
+    code_font: String,
+    theme: String,
+    dark: bool,
+    colors: crate::theme::InterfaceColors,
+}
+
+struct CachedLayout {
+    settings: LayoutSettings,
+    layout: Rc<layout::Layout>,
 }
 
 impl Viewer {
-    pub(super) fn hover_body(&self, w: &mut Window, cx: &mut App) -> (Pixels, Stateful<Div>) {
+    fn hover_layout(&self, max_width: Pixels, w: &mut Window, cx: &mut App) -> Rc<layout::Layout> {
+        let settings = LayoutSettings {
+            max_width,
+            rem: w.rem_size(),
+            pixel_ratio: w.scale_factor(),
+            interface_font: self.state.interface_font,
+            code_font: self.state.code_font.clone(),
+            theme: self.state.theme.clone(),
+            dark: self.colors.dark,
+            colors: self.state.interface_colors,
+        };
+        let key = ("hover-layout", self.hover.generation as usize);
+        w.with_global_id(key.into(), |id, w| {
+            w.with_element_state(id, |previous: Option<CachedLayout>, w| {
+                let cached = previous
+                    .filter(|c| c.settings == settings)
+                    .unwrap_or_else(|| {
+                        let mut doc = Document::default();
+                        let tree = self.hover_blocks(&mut doc);
+                        let layout = Rc::new(doc.finish(tree, max_width, w, cx));
+                        CachedLayout { settings, layout }
+                    });
+                (cached.layout.clone(), cached)
+            })
+        })
+    }
+
+    pub(super) fn hover_body(
+        &self,
+        max_width: Pixels,
+        scale: f32,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> (Size<Pixels>, Stateful<Div>) {
         let id = self.hover.generation as usize;
         let selection = w.use_keyed_state(("hover-selection", id), cx, |_, cx| ProseSelection {
             anchor: 0,
             caret: 0,
             focus: cx.focus_handle(),
         });
-        // Ask GPUI for the unconstrained intrinsic size once per response and font setting.
-        // Measure a separate tree so the visible one is laid out only at the final width.
-        let key = SharedString::from(format!(
-            "hover-width-{id}-{:?}-{}-{}",
-            self.state.interface_font,
-            self.state.code_font,
-            self.state.zoom.factor()
-        ));
-        let width = w.use_keyed_state(key, cx, |w, cx| {
-            let mut content = self.hover_blocks(&selection, cx).0.into_any_element();
-            let max = AvailableSpace::MaxContent;
-            content.layout_as_root(size(max, max), w, cx).width.ceil()
-        });
-        let (content, text) = self.hover_blocks(&selection, cx);
+        let layout = self.hover_layout(max_width, w, cx);
         let state = selection.read(cx);
-        let mut body = content.id(("hover-body", id)).track_focus(&state.focus);
-        if let Some(copy) = text.get(state.range()).filter(|s| !s.is_empty()) {
+        let selected = state.range();
+        let origin = Rc::new(Cell::new(Point::default()));
+        let mut body = div()
+            .relative()
+            .flex_shrink_0()
+            .w(layout.size.width * scale)
+            .h(layout.size.height * scale)
+            .id(("hover-body", id))
+            .track_focus(&state.focus)
+            .children(layout.boxes.iter().map(|(bounds, decoration)| {
+                let rect = div()
+                    .absolute()
+                    .left(bounds.left() * scale)
+                    .top(bounds.top() * scale)
+                    .w(bounds.size.width * scale)
+                    .h(bounds.size.height * scale);
+                match decoration {
+                    Decoration::Documentation => {
+                        rect.debug_selector(|| "Hover documentation".into())
+                    }
+                    Decoration::Signature => rect.debug_selector(|| "Hover signature".into()),
+                    Decoration::Quote => rect
+                        .border_l(px(scale))
+                        .border_color(rgb(self.colors.border)),
+                    Decoration::Row => rect
+                        .border_b(px(scale))
+                        .border_color(rgb(self.colors.border)),
+                    Decoration::Rule => rect.bg(rgb(self.colors.border)),
+                    Decoration::Fragment {
+                        start,
+                        code,
+                        left,
+                        right,
+                        link,
+                        line,
+                    } => {
+                        let start = *start;
+                        let line = *line;
+                        let layout = layout.clone();
+                        let origin = origin.clone();
+                        let hit = move |pos: Point<Pixels>| {
+                            layout.lines[line].index_at((pos - origin.get()) / scale)
+                        };
+                        let rect = rect
+                            .debug_selector(move || format!("Hover fragment {start}"))
+                            .when(*code, |s| {
+                                let p = self.colors;
+                                s.bg(rgb(crate::theme::mix(p.bg, p.code_text, 9)))
+                                    .when(*left, |s| s.rounded_l(dp(3.)))
+                                    .when(*right, |s| s.rounded_r(dp(3.)))
+                            });
+                        selectable(rect, &selection, link.as_deref(), hit)
+                    }
+                }
+            }));
+        if let Some(copy) = layout.text.get(selected.clone()).filter(|s| !s.is_empty()) {
             let copy = copy.to_owned();
             body = body
                 .on_action(move |_: &gpui_component::input::Copy, _, cx| {
@@ -55,79 +148,115 @@ impl Viewer {
                     w.dispatch_action(Box::new(gpui_component::input::Copy), cx)
                 });
         }
-        (*width.read(cx), body)
+        let p = self.colors;
+        let size = layout.size;
+        // During prepaint the element offset includes the panel origin and scroll.
+        // Add the exact scaled inset here to avoid rounding the padding or each word.
+        let inset = content_inset(w) * scale;
+        body = body.child(
+            canvas(
+                move |_, w, _| {
+                    let at = w.element_offset() + point(inset, inset);
+                    origin.set(at);
+                    at
+                },
+                move |_, at, w, cx| layout.paint(at, scale, selected, p, w, cx),
+            )
+            .absolute()
+            .inset_0(),
+        );
+        (size, body)
     }
 
-    fn hover_blocks(&self, selection: &Entity<ProseSelection>, cx: &App) -> (Div, String) {
-        let mut prose = Prose {
-            selection: selection.clone(),
-            text: String::new(),
-        };
-        let content =
-            column()
-                .gap_2()
-                .flex_shrink_0()
-                .min_w_0()
-                .children(self.hover.content.iter().map(|block| {
-                    let element = self.hover_document(block, &mut prose, cx);
-                    if matches!(block, DocBlock::Code(_)) {
-                        element
-                    } else {
-                        div()
-                            .w_full()
-                            .debug_selector(|| "Hover documentation".into())
-                            .child(element)
-                            .into_any_element()
-                    }
-                }));
-        (content, prose.text)
+    fn hover_blocks(&self, prose: &mut Document) -> Div {
+        column()
+            .w_full()
+            .gap_2()
+            .flex_shrink_0()
+            .min_w_0()
+            .font_family(self.state.interface_font.family())
+            .children(self.hover.content.iter().map(|block| {
+                let element = self.hover_document(block, prose);
+                if matches!(block, DocBlock::Code(_)) {
+                    element
+                } else {
+                    prose.record(div().w_full().child(element), Decoration::Documentation)
+                }
+            }))
     }
 
-    fn hover_document(&self, block: &DocBlock, prose: &mut Prose, cx: &App) -> AnyElement {
+    fn hover_document(&self, block: &DocBlock, prose: &mut Document) -> AnyElement {
         let p = self.colors;
         match block {
             DocBlock::Paragraph { text, heading } => {
                 let size = heading.map_or(12., |level| (19. - level as f32).max(12.));
-                self.hover_paragraph(text, size, prose, cx)
-                    .into_any_element()
+                self.hover_paragraph(text, size, prose).into_any_element()
             }
-            DocBlock::Quote(blocks) => column()
-                .pl_2()
-                .gap_1()
-                .border_l_1()
-                .border_color(rgb(p.border))
-                .children(blocks.iter().map(|b| self.hover_document(b, prose, cx)))
-                .into_any_element(),
+            DocBlock::Quote(blocks) => {
+                let quote = column()
+                    .pl_2()
+                    .gap_1()
+                    .border_l_1()
+                    .border_color(rgb(p.border))
+                    .children(blocks.iter().map(|b| self.hover_document(b, prose)));
+                prose.record(quote, Decoration::Quote)
+            }
             DocBlock::List(items) => {
+                // Reserve a hanging indent. A zero-basis flex sibling can cause GPUI
+                // to measure every word in the list at zero width during wrapping.
+                let digits = items
+                    .iter()
+                    .map(|(marker, _)| marker.chars().count())
+                    .max()
+                    .unwrap_or(1);
+                let indent = dp(8. * digits as f32 + 8.);
                 column()
+                    .w_full()
                     .gap_1()
                     .children(items.iter().map(|(marker, blocks)| {
                         prose.text.push_str(marker);
                         prose.text.push(' ');
-                        row()
-                            .items_start()
-                            .gap_2()
-                            .child(label(marker.clone(), p.token(0)).line_height(dp(18.)))
+                        column()
+                            .w_full()
+                            .relative()
+                            .pl(indent)
+                            .gap_1()
                             .child(
-                                column().min_w_0().flex_1().gap_1().children(
-                                    blocks.iter().map(|b| self.hover_document(b, prose, cx)),
-                                ),
+                                div()
+                                    .text_color(rgb(p.token(0)))
+                                    .text_size(dp(12.))
+                                    .child(prose.label(marker.clone()))
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .whitespace_nowrap()
+                                    .line_height(dp(18.)),
                             )
+                            .children(blocks.iter().map(|b| self.hover_document(b, prose)))
                     }))
                     .into_any_element()
             }
-            DocBlock::Code(lines) => self.hover_code_block(lines).into_any_element(),
+            DocBlock::Code(lines) => {
+                let block = column()
+                    .w_full()
+                    .font_family(self.state.code_font.clone())
+                    .text_color(rgb(p.code_text))
+                    .text_size(dp(12.))
+                    .line_height(dp(18.))
+                    .children(lines.iter().map(|line| prose.signature(line, p)));
+                prose.record(block, Decoration::Signature)
+            }
             DocBlock::Table { align, rows } => column()
                 .w_full()
                 .children(rows.iter().map(|cells| {
-                    row()
+                    let row = row()
                         .items_start()
                         .border_b_1()
                         .border_color(rgb(p.border))
                         .children(cells.iter().enumerate().map(|(j, cell)| {
                             let alignment = align.get(j);
                             div().flex_1().min_w_0().p_1().child(
-                                self.hover_paragraph(cell, 12., prose, cx)
+                                self.hover_paragraph(cell, 12., prose)
                                     .when(alignment == Some(&AlignKind::Center), |s| {
                                         s.justify_center()
                                     })
@@ -135,20 +264,15 @@ impl Viewer {
                                         s.justify_end()
                                     }),
                             )
-                        }))
+                        }));
+                    prose.record(row, Decoration::Row)
                 }))
                 .into_any_element(),
-            DocBlock::Rule => div().h(px(1.)).bg(rgb(p.border)).into_any_element(),
+            DocBlock::Rule => prose.record(div().h(px(1.)), Decoration::Rule),
         }
     }
 
-    fn hover_paragraph(
-        &self,
-        paragraph: &Paragraph,
-        size: f32,
-        prose: &mut Prose,
-        cx: &App,
-    ) -> Div {
+    fn hover_paragraph(&self, paragraph: &Paragraph, size: f32, prose: &mut Document) -> Div {
         let offset = prose.text.len();
         prose.text.push_str(&paragraph.text);
         prose.text.push('\n');
@@ -174,14 +298,7 @@ impl Viewer {
                 let part = start.max(span.range.start)..word_end.min(span.range.end);
                 if !part.is_empty() {
                     let text = &paragraph.text[part.clone()];
-                    word = word.child(self.hover_fragment(
-                        text,
-                        part,
-                        span,
-                        offset,
-                        &prose.selection,
-                        cx,
-                    ));
+                    word = word.child(self.hover_fragment(text, part, span, offset, prose));
                 }
                 if span.range.end > end {
                     break;
@@ -208,88 +325,85 @@ impl Viewer {
         range: Range<usize>,
         span: &Span,
         offset: usize,
-        selection: &Entity<ProseSelection>,
-        cx: &App,
-    ) -> Div {
-        let p = self.colors;
+        prose: &mut Document,
+    ) -> AnyElement {
         let marks = &span.marks;
-        let selected = selection.read(cx).range();
-        let absolute = offset + range.start..offset + range.end;
-        let intersection = selected.start.max(absolute.start)..selected.end.min(absolute.end);
-        let highlights = (!intersection.is_empty()).then(|| {
-            (
-                intersection.start - absolute.start..intersection.end - absolute.start,
-                HighlightStyle {
-                    color: Some(rgb(p.on_accent).into()),
-                    background_color: Some(rgb(p.accent).into()),
-                    ..Default::default()
-                },
-            )
-        });
         let start = range.start;
-        let end = range.end;
-        let text = StyledText::new(text.to_owned()).with_highlights(highlights);
-        let layout = text.layout().clone();
-        let index_at = move |point| {
-            absolute.start + layout.index_for_position(point).unwrap_or_else(|edge| edge)
-        };
-        let (down, drag) = (selection.clone(), selection.clone());
-        let hit = index_at.clone();
-        let mut fragment = div()
-            .debug_selector(move || format!("Hover fragment {start}"))
+        let left = start == span.range.start;
+        let right = range.end == span.range.end;
+        let (line, text) = prose.fragment(text, offset + start);
+        let fragment = div()
             .flex_shrink_0()
             .max_w_full()
-            .cursor_text()
             .when(marks.code, |s| {
                 s.font_family(self.state.code_font.clone())
-                    .text_color(rgb(p.code_text))
-                    .bg(rgb(crate::theme::mix(p.bg, p.code_text, 9)))
+                    .text_color(rgb(self.colors.code_text))
                     .py(dp(1.))
-                    .when(start == span.range.start, |s| {
-                        s.pl(dp(3.)).rounded_l(dp(3.))
-                    })
-                    .when(end == span.range.end, |s| s.pr(dp(3.)).rounded_r(dp(3.)))
+                    .when(left, |s| s.pl(dp(3.)))
+                    .when(right, |s| s.pr(dp(3.)))
             })
             .when(marks.bold, |s| s.font_weight(FontWeight::BOLD))
             .when(marks.italic, |s| s.italic())
             .when(marks.strike, |s| s.line_through())
-            .on_mouse_down(MouseButton::Left, move |event, w, cx| {
-                down.update(cx, |s, cx| {
-                    s.anchor = hit(event.position);
-                    s.caret = s.anchor;
-                    w.focus(&s.focus);
-                    cx.notify();
-                });
-            })
-            .on_mouse_move(move |event, w, cx| {
-                if event.pressed_button == Some(MouseButton::Left)
-                    && drag.read(cx).focus.is_focused(w)
-                {
-                    let index = index_at(event.position);
-                    if index != drag.read(cx).caret {
-                        drag.update(cx, |s, cx| {
-                            s.caret = index;
-                            cx.notify();
-                        });
-                    }
-                }
-            })
+            .when(marks.link.is_some(), |s| s.underline())
             .child(text);
-        if let Some(url) = &marks.link {
-            let url = url.clone();
-            let state = selection.clone();
-            fragment = fragment.underline().cursor_pointer().on_mouse_up(
-                MouseButton::Left,
-                move |_, w, cx| {
-                    let s = state.read(cx);
-                    if s.focus.is_focused(w) && s.range().is_empty() {
-                        cx.open_url(&url);
-                    }
-                },
-            );
-        }
-        fragment
+        prose.record(
+            fragment,
+            Decoration::Fragment {
+                start,
+                code: marks.code,
+                left,
+                right,
+                link: marks.link.clone(),
+                line,
+            },
+        )
     }
+}
+
+fn selectable(
+    rect: Div,
+    selection: &Entity<ProseSelection>,
+    link: Option<&str>,
+    index_at: impl Fn(Point<Pixels>) -> usize + Clone + 'static,
+) -> Div {
+    let (down, drag) = (selection.clone(), selection.clone());
+    let hit = index_at.clone();
+    let mut fragment = rect
+        .cursor_text()
+        .on_mouse_down(MouseButton::Left, move |event, w, cx| {
+            down.update(cx, |s, cx| {
+                s.anchor = hit(event.position);
+                s.caret = s.anchor;
+                w.focus(&s.focus);
+                cx.notify();
+            });
+        })
+        .on_mouse_move(move |event, w, cx| {
+            if event.pressed_button == Some(MouseButton::Left) && drag.read(cx).focus.is_focused(w)
+            {
+                let index = index_at(event.position);
+                if index != drag.read(cx).caret {
+                    drag.update(cx, |s, cx| {
+                        s.caret = index;
+                        cx.notify();
+                    });
+                }
+            }
+        });
+    if let Some(url) = link {
+        let url = url.to_owned();
+        let state = selection.clone();
+        fragment = fragment
+            .cursor_pointer()
+            .on_mouse_up(MouseButton::Left, move |_, w, cx| {
+                let s = state.read(cx);
+                if s.focus.is_focused(w) && s.range().is_empty() {
+                    cx.open_url(&url);
+                }
+            });
+    }
+    fragment
 }
 
 #[cfg(test)]
@@ -312,8 +426,13 @@ mod tests {
         }
     }
 
-    #[gpui::test]
-    fn documentation_fits_content_and_copies_styled_unicode(cx: &mut gpui::TestAppContext) {
+    fn open_card(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Entity<Card>,
+        &mut gpui::VisualTestContext,
+    ) {
         let data = tempfile::tempdir().unwrap();
         crate::store::State {
             repo: data.path().into(),
@@ -330,6 +449,115 @@ mod tests {
             cx.add_window_view(|w, cx| Card(cx.new(|cx| Viewer::new(data.path().into(), w, cx))));
         cx.simulate_resize(size(px(760.), px(550.)));
         cx.run_until_parked();
+        (data, card, cx)
+    }
+
+    #[gpui::test]
+    fn hover_animation_preserves_wrapping_and_edge_placement(cx: &mut gpui::TestAppContext) {
+        use std::time::Duration;
+        let (_data, card, cx) = open_card(cx);
+        let text = concat!(
+            "```python\n",
+            "class BaseHTTPRequestHandler(request, client_address, server, *, directory=None)\n",
+            "```\n\n",
+            "One line identifying the request type and path with **headers** and `code`."
+        );
+        let selectors = [
+            "Symbol information",
+            "Hover signature",
+            "Hover documentation",
+            "Hover fragment 9",
+            "Hover fragment 38",
+            "Hover fragment 52",
+        ];
+        for width in [760., 360., 250.] {
+            cx.simulate_resize(size(px(width), px(650.)));
+            let anchor = point(px(width - 1.), px(649.));
+            cx.update(|w, cx| {
+                let v = card.read(cx).0.clone();
+                v.update(cx, |v, _| {
+                    v.hover.reset();
+                    v.hover.anchor = anchor;
+                    v.hover.content = crate::hover::blocks(text).into();
+                });
+                w.refresh();
+            });
+            cx.run_until_parked();
+            let mut last = 0;
+            let frames = [0, 75, 149, 150, 200].map(|ms| {
+                cx.executor()
+                    .advance_clock(Duration::from_millis(ms - last));
+                last = ms;
+                cx.update(|w, _| w.refresh());
+                cx.run_until_parked();
+                let bounds = selectors.map(|s| cx.debug_bounds(s).unwrap_or_else(|| panic!("{s}")));
+                (ms, bounds)
+            });
+            let settled = frames[3].1;
+            assert_eq!(settled, frames[4].1);
+            assert!(settled[1].size.height > px(18.));
+            let pivot = settled[0].bottom_right();
+            assert!((pivot.x - px(width - 4.)).abs() <= px(1.));
+            assert!((pivot.y - px(646.)).abs() <= px(1.));
+            for (ms, frame) in frames {
+                let scale =
+                    0.97 + 0.03 * crate::motion::entrance_progress(Duration::from_millis(ms));
+                for ((s, bounds), final_bounds) in selectors.into_iter().zip(frame).zip(settled) {
+                    let expected = pivot + (final_bounds.origin - pivot) * scale;
+                    let error = bounds.origin - expected;
+                    assert!(
+                        error.x.abs() <= px(1.1) && error.y.abs() <= px(1.1),
+                        "{s} at {ms}ms, {width}px: {bounds:?}, expected {expected:?}"
+                    );
+                    assert!(
+                        (bounds.size.height - final_bounds.size.height * scale).abs() <= px(1.1)
+                    );
+                    assert!((bounds.size.width - final_bounds.size.width * scale).abs() <= px(1.1));
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn styled_text_is_interactive_during_hover_entry(cx: &mut gpui::TestAppContext) {
+        let (_data, card, cx) = open_card(cx);
+        cx.update(|w, cx| {
+            let v = card.read(cx).0.clone();
+            v.update(cx, |v, _| {
+                v.hover.reset();
+                v.hover.anchor = point(px(755.), px(545.));
+                v.hover.content =
+                    crate::hover::blocks("The reviewed `signal` [docs](https://example.com/api)")
+                        .into();
+            });
+            w.refresh();
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(75));
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+        let first = cx.debug_bounds("Hover fragment 0").unwrap();
+        let code = cx.debug_bounds("Hover fragment 13").unwrap();
+        let start = point(first.left() + px(0.2), first.center().y);
+        let end = point(code.right() - px(1.), code.center().y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Default::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some("The reviewed signal")
+        );
+        let link = cx.debug_bounds("Hover fragment 20").unwrap();
+        cx.simulate_click(link.center(), Default::default());
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/api"));
+    }
+
+    #[gpui::test]
+    fn documentation_fits_content_and_copies_styled_unicode(cx: &mut gpui::TestAppContext) {
+        let (_data, card, cx) = open_card(cx);
         let show = |cx: &mut gpui::VisualTestContext, text: &str| {
             cx.update(|w, cx| {
                 let v = card.read(cx).0.clone();
@@ -399,6 +627,25 @@ mod tests {
             list.size.width > short.size.width && list.size.width < px(220.),
             "{list:?}"
         );
+        // Python ty returns a code fence followed by prose, hard breaks and lists.
+        let handler = concat!(
+            "```xml\n<class 'BaseHTTPRequestHandler'>\n```\n---\n",
+            "1. One line identifying the request type and path  \n",
+            "   &lt;command&gt; &lt;path&gt; &lt;version&gt;\n",
+            "2. An optional set of headers\n\n",
+            "- A file containing the incoming request\n",
+        );
+        for width in [760., 360., 250.] {
+            cx.simulate_resize(size(px(width), px(550.)));
+            let card = show(cx, handler);
+            let word = cx.debug_bounds("Hover fragment 9").unwrap();
+            assert!(
+                word.size.width > px(30.) && word.size.height == px(18.),
+                "{word:?}"
+            );
+            assert!(word.left() > card.left() && word.right() <= card.right());
+        }
+        cx.simulate_resize(size(px(760.), px(550.)));
         let table = show(cx, "a | b\n---|---\nleft | right");
         assert!(
             table.size.width > short.size.width && table.size.width < px(220.),

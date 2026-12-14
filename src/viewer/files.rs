@@ -6,9 +6,36 @@ use crate::snapshot::{Document, Selection};
 use std::path::Path;
 
 impl Viewer {
+    pub(crate) fn sidebar_snapshot(&self) -> &crate::snapshot::Workspace {
+        self.incoming
+            .as_ref()
+            .and_then(|next| next.snapshot.as_deref())
+            .unwrap_or(&self.files)
+    }
+
+    pub(crate) fn sidebar_snapshot_mut(&mut self) -> &mut crate::snapshot::Workspace {
+        self.incoming
+            .as_mut()
+            .and_then(|next| next.snapshot.as_deref_mut())
+            .unwrap_or(&mut self.files)
+    }
+
+    pub(crate) fn incoming_tree_ready(&self, mode: WorkspaceMode) -> bool {
+        match mode {
+            WorkspaceMode::Diff => self.tree_ready(),
+            WorkspaceMode::File => self
+                .incoming
+                .as_ref()
+                .and_then(|next| next.snapshot.as_ref())
+                .is_some_and(|files| !files.listing),
+        }
+    }
+
     pub(crate) fn tree_for(&self, mode: WorkspaceMode) -> &FileTree {
         if mode == WorkspaceMode::File {
-            &self.files.tree
+            &self.sidebar_snapshot().tree
+        } else if let Some(next) = &self.incoming {
+            &next.tree
         } else {
             &self.tree
         }
@@ -18,7 +45,9 @@ impl Viewer {
     }
     pub(crate) fn tree_scroll_for(&self, mode: WorkspaceMode) -> &VirtualListScrollHandle {
         if mode == WorkspaceMode::File {
-            &self.files.sidebar
+            &self.sidebar_snapshot().sidebar
+        } else if let Some(next) = &self.incoming {
+            &next.scroll
         } else {
             &self.sidebar_scroll
         }
@@ -38,7 +67,7 @@ impl Viewer {
                 .and_then(|(start, _)| file.lines.get(start.line)?.new)
                 .unwrap_or(1),
             Document::Binary => 1,
-            Document::Message(_) => return None,
+            Document::Message(_) | Document::Error(_) => return None,
         };
         Some(crate::editor::EditorTarget::source_file(
             &self.review,
@@ -125,7 +154,7 @@ impl Viewer {
     }
 
     pub fn switch_view(&mut self, files: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if files == self.files.enabled {
+        if files == self.files.enabled || self.is_loading(LoadTrigger::Repository) {
             return;
         }
         self.dismiss_diff_menu(w, cx);
@@ -145,8 +174,6 @@ impl Viewer {
             self.sync_snapshot(cx);
             self.load_active_tab(cx);
             self.reveal_active_tab(cx);
-        } else {
-            self.warm_active_hover(cx);
         }
         self.search(&self.ui.find.read(cx).value(), false, cx);
         w.focus(&self.focus);
@@ -164,8 +191,14 @@ impl Viewer {
         }
         self.cancel_definition();
         let tab_count = self.files.tabs.len();
-        self.files.begin_listing(revision.clone());
-        if self.files.tabs.len() != tab_count {
+        let previous = self.files.begin_listing(revision.clone());
+        let preview = self.incoming.as_mut().and_then(|next| next.snapshot.take());
+        let replacing = preview.is_some();
+        if let Some(mut files) = preview {
+            files.enabled = self.files.enabled;
+            self.files = *files;
+        }
+        if replacing || self.files.tabs.len() != tab_count {
             self.sync_tab_headers(cx);
         }
         let generation = self.files.generation;
@@ -173,10 +206,22 @@ impl Viewer {
         if self.files.enabled {
             self.selection = None;
             self.selected_diff = None;
-            self.refresh_file_picker(cx);
+            if self.files.listing {
+                self.refresh_file_picker(cx);
+            }
             self.search(&self.ui.find.read(cx).value(), false, cx);
         }
+        // Language services can join this exact revision's in-flight listing,
+        // including one already prepared during a repository switch.
         let request = self.files.request_listing(&revision);
+        self.hover.sessions.share_source(request.clone());
+        // Keep the outgoing listing alive until both owners have let go.
+        cx.background_spawn(async move { drop(previous) }).detach();
+        if !self.files.listing {
+            self.load_active_tab(cx);
+            return;
+        }
+        // If the comparison won the race, join the preview's existing request.
         let work = cx.background_spawn(async move { request.load() });
         cx.spawn(async move |view, cx| {
             let result = work.await;
@@ -209,16 +254,105 @@ impl Viewer {
         })
         .detach();
     }
-    pub(super) fn refresh_file_picker(&mut self, cx: &Context<Self>) {
-        let Some(picker) = self.picker.as_mut().filter(|p| p.kind == PickerKind::Files) else {
+    pub(super) fn refresh_file_picker(&mut self, cx: &mut Context<Self>) {
+        if let Some(picker) = self.picker.as_mut().filter(|p| p.kind == PickerKind::Files) {
+            // The underlying file set changed. Existing row indices may now be invalid.
+            picker.set_results(Vec::new());
+            let query = self.ui.quick.read(cx).value();
+            self.match_picker(&query, cx);
+        }
+    }
+
+    pub(crate) fn match_picker(&mut self, query: &str, cx: &mut Context<Self>) {
+        use crate::navigation::{Candidates, PendingMatch};
+        let snapshot = self
+            .incoming
+            .as_ref()
+            .and_then(|next| next.snapshot.as_deref())
+            .unwrap_or(&self.files);
+        let Some(picker) = self.picker.as_mut() else {
             return;
         };
-        let query = self.ui.quick.read(cx).value();
-        if self.files.enabled {
-            picker.search_snapshot(self.files.entries(), self.files.tree.matches(), &query);
-        } else {
-            picker.search(&self.review.files, &self.shown, &query);
+        let query = query.trim();
+        if query.is_empty() {
+            match picker.kind {
+                PickerKind::Files if self.files.enabled => {
+                    picker.set_results(snapshot.tree.matches().to_vec())
+                }
+                PickerKind::Files => picker.set_results(
+                    self.incoming
+                        .as_ref()
+                        .map_or_else(|| self.shown.clone(), |next| next.tree.matches().to_vec()),
+                ),
+                PickerKind::Branch(_) => picker.search_branches(&self.review.refs, ""),
+                PickerKind::Commit(_) => picker.show_all(),
+            }
+            return;
         }
+        if picker.loading_history {
+            return;
+        }
+        let candidates = match picker.kind {
+            PickerKind::Files if self.files.enabled => {
+                Candidates::Snapshot(snapshot.shared_entries())
+            }
+            PickerKind::Files => match &self.incoming {
+                Some(next) => Candidates::Changes(next.paths.clone(), next.tree.matches().to_vec()),
+                None => Candidates::Changes(self.review_paths.clone(), self.shown.clone()),
+            },
+            PickerKind::Branch(_) => Candidates::Branches(self.review.refs.clone()),
+            PickerKind::Commit(_) if !picker.commits.is_empty() => {
+                Candidates::Commits(picker.commits.clone())
+            }
+            PickerKind::Commit(_) => return,
+        };
+        let pending = PendingMatch::default();
+        // Replacing the request or closing the picker drops the only strong token.
+        let token = Arc::downgrade(&pending.token);
+        // Leave the mounted page alone until the latest ranking is ready.
+        picker.pending = Some(pending);
+        let query = query.to_owned();
+        let window = self.window;
+        #[cfg(test)]
+        let gate = self.picker_gate.take();
+        let work = cx.background_spawn(async move {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.recv().await;
+            }
+            let ids = candidates.rank(&query, || token.strong_count() != 0);
+            (token, ids)
+        });
+        cx.spawn(async move |this, cx| {
+            let (token, ids) = work.await;
+            if token.strong_count() == 0 {
+                return;
+            }
+            let _ = window.update(cx, |_, w, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    let Some(picker) = v.picker.as_mut() else {
+                        return;
+                    };
+                    if token.strong_count() == 0 {
+                        return;
+                    }
+                    let Some(pending) = picker.pending.take() else {
+                        return;
+                    };
+                    picker.set_results(ids);
+                    for step in pending.steps {
+                        picker.step(step);
+                    }
+                    if pending.enter
+                        && let Some(&id) = picker.results.get(picker.selected)
+                    {
+                        v.choose_result(id, w, cx);
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
     pub(super) fn show_prepared_file(
         &mut self,
@@ -299,6 +433,20 @@ impl Viewer {
         origin: SelectionOrigin,
         cx: &mut Context<Self>,
     ) {
+        if let Some(files) = self
+            .incoming
+            .as_mut()
+            .and_then(|next| next.snapshot.as_mut())
+        {
+            files.open_new(path, append, cx.focus_handle().tab_stop(true));
+            if origin == SelectionOrigin::Navigation {
+                files.reveal_active_file();
+            } else {
+                files.tree.follow(None);
+            }
+            cx.notify();
+            return;
+        }
         if let Some(index) = self.files.tab_for_path(path) {
             self.activate_tab(index, origin, cx);
             return;
@@ -397,7 +545,7 @@ impl Viewer {
             self.set_file_svg_text(true, cx);
         }
         if self.files.tab().is_some_and(|tab| tab.document.is_some()) {
-            self.warm_active_hover(cx);
+            self.warm_file_tab(cx);
             return;
         }
         let Some((root, _)) = &self.files.revision else {
@@ -413,6 +561,7 @@ impl Viewer {
         let (send, readable) = async_channel::bounded(1);
         #[cfg(test)]
         let gate = self.highlight_gate.take();
+        let cache = self.syntax.cache.clone();
         let work = cx.background_spawn(async move {
             let doc = document.read(&root);
             if doc.needs_highlight() {
@@ -421,7 +570,7 @@ impl Viewer {
                 if let Some(gate) = gate {
                     let _ = gate.recv().await;
                 }
-                doc.highlight();
+                doc.highlight_with(&cache);
             }
             doc
         });
@@ -463,7 +612,7 @@ impl Viewer {
         let installed = self.files.finish_load(request, doc).is_some();
         if self.files.active_load(request) {
             if installed {
-                self.warm_active_hover(cx);
+                self.warm_file_tab(cx);
                 self.search(&self.ui.find.read(cx).value(), false, cx);
             }
             cx.notify();

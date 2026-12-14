@@ -119,6 +119,20 @@ pub struct Definition {
     pub range: std::ops::Range<Position>,
 }
 
+pub(crate) fn byte_at_utf16(text: &str, offset: usize) -> Option<usize> {
+    let mut units = 0;
+    for (i, ch) in text.char_indices() {
+        if units == offset {
+            return Some(i);
+        }
+        units += ch.len_utf16();
+        if units > offset {
+            return None;
+        }
+    }
+    (units == offset).then_some(text.len())
+}
+
 pub type HoverContent = Arc<Vec<crate::hover::Block>>;
 pub type Reply<T> = async_channel::Receiver<Result<T, String>>;
 

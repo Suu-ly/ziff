@@ -84,7 +84,7 @@ pub(super) fn go(c: &Catalog, dir: &Path, plan: &mut Plan) {
     let mut module = format!(
         "module {}\ngo 1.22\n",
         if main.name.is_empty() {
-            "diffuse.local/review"
+            "ziff.local/review"
         } else {
             &main.name
         }

@@ -212,24 +212,37 @@ impl Default for State {
 }
 pub fn support() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-        .join("Library/Application Support/Diffuse")
+        .join("Library/Application Support/Ziff")
 }
+
+pub(crate) fn diffuse_support(dir: &Path) -> Option<PathBuf> {
+    dir.ends_with("Ziff").then(|| dir.with_file_name("Diffuse"))
+}
+
 fn migrate_saved_review(dir: &Path) -> Result<()> {
+    let Some(diffuse) = diffuse_support(dir) else {
+        return Ok(());
+    };
     let destination = dir.join("review.json");
-    if !dir.file_name().is_some_and(|name| name == "Diffuse") || destination.try_exists()? {
+    if destination.try_exists()? {
         return Ok(());
     }
-    let legacy = dir.with_file_name("Wallet Diff Viewer").join("review.json");
-    let mut input = match fs::File::open(legacy) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
+    for previous in [diffuse, dir.with_file_name("Wallet Diff Viewer")] {
+        match fs::File::open(previous.join("review.json")) {
+            Ok(input) => return import_review(input, dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn import_review(mut input: fs::File, dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     std::io::copy(&mut input, temp.as_file_mut())?;
     temp.as_file().sync_all()?;
-    match temp.persist_noclobber(destination) {
+    match temp.persist_noclobber(dir.join("review.json")) {
         Ok(_) => Ok(()),
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e.into()),
@@ -305,19 +318,24 @@ fn compile(value: &str) -> Result<GlobSet> {
 pub struct Filter {
     include: GlobSet,
     exclude: GlobSet,
-    presets: Vec<GlobSet>,
+    presets: Vec<&'static GlobSet>,
 }
 impl Filter {
     pub fn new(state: &State) -> Result<Self> {
+        Self::patterns(&state.include, &state.exclude, state.presets)
+    }
+    pub fn patterns(include: &str, exclude: &str, enabled: [bool; 5]) -> Result<Self> {
+        static COMPILED: std::sync::LazyLock<[GlobSet; 5]> = std::sync::LazyLock::new(|| {
+            PRESETS.map(|(_, pattern)| compile(pattern).expect("bundled filter preset"))
+        });
         Ok(Self {
-            include: compile(&state.include)?,
-            exclude: compile(&state.exclude)?,
-            presets: PRESETS
+            include: compile(include)?,
+            exclude: compile(exclude)?,
+            presets: COMPILED
                 .iter()
-                .zip(state.presets)
-                .filter(|(_, on)| *on)
-                .map(|((_, v), _)| compile(v))
-                .collect::<Result<_>>()?,
+                .zip(enabled)
+                .filter_map(|(set, on)| on.then_some(set))
+                .collect(),
         })
     }
     pub fn accepts(&self, p: &Path) -> bool {
@@ -399,7 +417,7 @@ impl Note {
         let full_lines: Vec<_> = f.lines[a.line..=b.line]
             .iter()
             .filter(|l| a.side.number(l).is_some())
-            .map(|l| l.text.clone())
+            .map(|l| l.text.to_string())
             .collect();
         if full_lines.len() != last - first + 1 {
             return None;
@@ -417,7 +435,7 @@ impl Note {
             f.lines
                 .iter()
                 .find(|l| a.side.number(l) == Some(n))
-                .map(|l| l.text.clone())
+                .map(|l| l.text.to_string())
         };
         Some(Self {
             repo: r.root.clone(),

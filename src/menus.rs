@@ -36,16 +36,16 @@ pub fn set_menus(cx: &mut App) {
     };
     cx.set_menus(vec![
         menu(
-            "Diffuse",
+            "Ziff",
             vec![
-                MenuItem::action("About Diffuse", AboutApp),
+                MenuItem::action("About Ziff", AboutApp),
                 MenuItem::separator(),
                 MenuItem::action("Settings…", Preferences),
                 MenuItem::action("Shortcuts…", ShowShortcuts),
                 MenuItem::separator(),
-                MenuItem::action("Hide Diffuse", HideApp),
+                MenuItem::action("Hide Ziff", HideApp),
                 MenuItem::separator(),
-                MenuItem::action("Quit Diffuse", Quit),
+                MenuItem::action("Quit Ziff", Quit),
             ],
         ),
         menu(

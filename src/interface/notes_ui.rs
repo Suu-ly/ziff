@@ -181,16 +181,39 @@ impl Viewer {
             .enumerate()
             .filter(|(_, note)| note.belongs(&self.review))
             .peekable();
+        let virtualize = notes.clone().nth(32).is_some();
+        let scroll = self.notes_scroll.offset().y;
+        let height = self
+            .notes_scroll
+            .bounds()
+            .size
+            .height
+            .max(self.state.zoom.px(540.));
+        let viewport = (-scroll - height)..(-scroll + height * 2.);
         let body = column()
+            .when(virtualize, |body| {
+                body.on_children_prepainted(cx.processor(
+                    move |v, _: Vec<Bounds<Pixels>>, _, cx| {
+                        if v.notes_scroll.offset().y != scroll {
+                            cx.notify();
+                        }
+                    },
+                ))
+            })
             .id("notes-page")
             .track_scroll(&self.notes_scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px_4()
-            .pb_4();
+            .debug_selector(|| "Notes viewport".into());
         if notes.peek().is_none() {
-            return body.child(review_state_message(ReviewState::NoNotes, p.dark));
+            return body.child(
+                column()
+                    .flex_1()
+                    .px_4()
+                    .pb_4()
+                    .child(review_state_message(ReviewState::NoNotes, p)),
+            );
         }
 
         let can_copy = notes.clone().any(|(_, note)| !note.resolved);
@@ -250,16 +273,58 @@ impl Viewer {
             .clone()
             .map(|(i, n)| resolved_fraction(i, n.resolved))
             .fold(0., f32::max);
-        let cards = |resolved| {
-            notes.clone().filter_map(move |(i, n)| {
+        // Preserve the panel scroll handle, disclosure animation and editing anchor.
+        // Coalesce offscreen runs into spacers using measured heights when available.
+        let mut top = self.state.zoom.px(40.);
+        let mut cards = |resolved| {
+            if resolved {
+                top += self.state.zoom.px(48. * section_progress);
+            }
+            let mut items = Vec::new();
+            let mut spacer = px(0.);
+            for (i, n) in notes.clone() {
                 let fraction = resolved_fraction(i, n.resolved);
                 let shown = if resolved { fraction } else { 1. - fraction };
-                (shown > 0. || n.resolved == resolved)
-                    .then(|| self.note_slot(i, resolved, shown, cx))
-            })
+                if shown <= 0. && n.resolved != resolved {
+                    continue;
+                }
+                let size = self
+                    .note_sizes
+                    .get(&(i, resolved))
+                    .map_or(self.state.zoom.px(180.), |s| s.height)
+                    * shown;
+                let visible = top + size >= viewport.start && top <= viewport.end;
+                top += size;
+                let editing = self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|(index, _)| *index == Some(i));
+                if virtualize && !visible && !editing && !self.note_transfers.contains_key(&i) {
+                    spacer += size;
+                    continue;
+                }
+                if spacer > px(0.) {
+                    items.push(div().flex_shrink_0().h(spacer).into_any_element());
+                    spacer = px(0.);
+                }
+                items.push(self.note_slot(i, resolved, shown, cx).into_any_element());
+            }
+            if spacer > px(0.) {
+                items.push(div().flex_shrink_0().h(spacer).into_any_element());
+            }
+            items
         };
-        let body = body.child(copy).children(cards(false));
-        if resolved_count == 0 && section_progress == 0. {
+        // Each open card stays a direct scroll item, including virtual spacers.
+        let inset = |item: AnyElement| column().flex_shrink_0().px_4().child(item);
+        let has_resolved = resolved_count > 0 || section_progress > 0.;
+        let open = cards(false);
+        let count = open.len();
+        let body =
+            body.child(inset(copy.into_any_element()))
+                .children(open.into_iter().enumerate().map(|(index, item)| {
+                    inset(item).when(!has_resolved && index + 1 == count, |s| s.pb_4())
+                }));
+        if !has_resolved {
             return body;
         }
         let expanded = self.resolved_slide.is_open();
@@ -290,40 +355,43 @@ impl Viewer {
             .overflow_hidden()
             .h(dp(48. * section_progress))
             .child(div().absolute().bottom_0().w_full().child(toggle));
-        body.child(disclosure).when(progress > 0., |body| {
-            let content = column()
-                .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .children(cards(true));
-            body.child(
-                column()
-                    .relative()
+        let section = inset(disclosure.into_any_element())
+            .pb_4()
+            .when(progress > 0., |body| {
+                let content = column()
                     .w_full()
                     .min_w_0()
                     .flex_shrink_0()
-                    .overflow_hidden()
-                    .opacity(progress)
-                    .when(progress < 1., |s| s.h(self.resolved_height * progress))
-                    .child(
-                        column()
-                            .w_full()
-                            .min_w_0()
-                            .when(progress < 1., |s| s.absolute().top_0().left_0())
-                            .on_children_prepainted(cx.processor(
-                                |v, bounds: Vec<Bounds<Pixels>>, _, cx| {
-                                    if let Some(height) = bounds.first().map(|b| b.size.height)
-                                        && height != v.resolved_height
-                                    {
-                                        v.resolved_height = height;
-                                        cx.notify();
-                                    }
-                                },
-                            ))
-                            .child(content),
-                    ),
-            )
-        })
+                    .children(cards(true));
+                body.child(
+                    column()
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .opacity(progress)
+                        .when(progress < 1., |s| s.h(self.resolved_height * progress))
+                        .child(
+                            column()
+                                .w_full()
+                                .min_w_0()
+                                .when(progress < 1., |s| s.absolute().top_0().left_0())
+                                .on_children_prepainted(cx.processor(
+                                    |v, bounds: Vec<Bounds<Pixels>>, _, cx| {
+                                        if let Some(height) = bounds.first().map(|b| b.size.height)
+                                            && height != v.resolved_height
+                                        {
+                                            v.resolved_height = height;
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .child(content),
+                        ),
+                )
+            });
+        body.child(section)
     }
 
     fn spaced_note(&self, i: usize, resolved: bool, cx: &Context<Self>) -> Div {
@@ -389,6 +457,9 @@ impl Viewer {
                                         cx,
                                     );
                                 v.note_sizes.insert((i, !resolved), other);
+                                if v.state.notes.len() > 32 {
+                                    cx.notify();
+                                }
                             }
                         },
                     ))

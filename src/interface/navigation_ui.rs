@@ -1,5 +1,6 @@
+use super::picker_text::PickerText;
 use super::*;
-use crate::navigation::{Entry, TREE_ROW_HEIGHT};
+use crate::navigation::{Entry, PickerLayout, TREE_ROW_HEIGHT};
 
 const INDENT: f32 = 8.;
 
@@ -238,10 +239,15 @@ impl Viewer {
         let active = match &tree_row.entry {
             Entry::Directory { .. } => false,
             Entry::File(i) if mode == WorkspaceMode::File => self
-                .files
+                .sidebar_snapshot()
                 .tab()
-                .is_some_and(|t| t.path == self.files.entries()[*i].path),
-            Entry::File(i) => self.active_file == Some(*i),
+                .is_some_and(|t| t.path == self.sidebar_snapshot().entries()[*i].path),
+            Entry::File(i) => {
+                self.incoming
+                    .as_ref()
+                    .map_or(self.active_file, |next| next.selected)
+                    == Some(*i)
+            }
         };
         let base = row()
             .group("tree-row")
@@ -249,8 +255,7 @@ impl Viewer {
             .min_w_0()
             .h(dp(TREE_ROW_HEIGHT))
             .rounded(dp(10.))
-            .pl(dp(10.))
-            .pr_2()
+            .px(dp(10.))
             .gap_2()
             .when(active, |s| s.bg(rgb(p.tint)))
             .hover(move |s| s.bg(rgb(if active { p.tint } else { p.layer })))
@@ -316,7 +321,9 @@ impl Viewer {
                     })
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if v.files.enabled {
-                            v.files.tree.toggle(&folder);
+                            v.sidebar_snapshot_mut().tree.toggle(&folder);
+                        } else if let Some(next) = &mut v.incoming {
+                            next.tree.toggle(&folder);
                         } else {
                             v.tree.toggle(&folder);
                         }
@@ -327,7 +334,7 @@ impl Viewer {
             Entry::File(fi) => {
                 let fi = *fi;
                 if mode == WorkspaceMode::File {
-                    let entry = &self.files.entries()[fi];
+                    let entry = &self.sidebar_snapshot().entries()[fi];
                     let path = entry.path.clone();
                     let hint = path.display().to_string();
                     return base
@@ -360,7 +367,9 @@ impl Viewer {
                         }))
                         .into_any_element();
                 }
-                let f = &self.review.files[fi];
+                let f = &self.tree_review().files[fi];
+                let generation = self.comparison_id();
+                let path = f.path.clone();
                 let hint = paths_tooltip(f);
                 base.id(("file", fi))
                     .debug_selector(|| format!("sidebar-{fi}"))
@@ -402,19 +411,43 @@ impl Viewer {
                         gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
                     })
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        v.jump_from(fi, None, SelectionOrigin::TreeClick, cx)
+                        if v.comparison_id() == generation
+                            && v.tree_review()
+                                .files
+                                .get(fi)
+                                .is_some_and(|file| file.path == path)
+                        {
+                            v.select_tree_file(fi, SelectionOrigin::TreeClick, cx)
+                        }
                     }))
                     .into_any_element()
             }
         }
     }
-    fn picker_row(&self, ix: usize, w: &Window, cx: &Context<Self>) -> Div {
+    fn picker_row(
+        &self,
+        ix: usize,
+        panel_width: Pixels,
+        text: &PickerText,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let zoom = self.state.zoom;
+        let width = panel_width - zoom.px(40.); // Two 8 px margins and 12 px insets.
+        let regular = |value: String, color, max| {
+            text.prepare(text.label(value, color).fit(max), w).element()
+        };
+        let title = |value: String, max| {
+            text.prepare(text.label(value, self.colors.text).medium().fit(max), w)
+                .element()
+        };
         let picker = self.picker.as_ref().unwrap();
         let id = picker.results[ix];
         let p = self.colors;
         let (prefix, contents) = match picker.kind {
             PickerKind::Branch(side) => {
                 let branch = &self.review.refs[id];
+                let current = branch.name == side.name(&self.review);
                 let (icon, kind) = if branch.remote {
                     (Symbol::Cloud, "remote")
                 } else {
@@ -430,8 +463,15 @@ impl Viewer {
                             icon.icon(p.dim)
                                 .debug_selector(|| format!("{kind} ref {}", branch.name)),
                         )
-                        .child(self.fitted_label(&branch.name, px(12.), w).flex_1())
-                        .when(branch.name == side.name(&self.review), |r| {
+                        .child(
+                            regular(
+                                branch.name.clone(),
+                                p.text,
+                                width - zoom.px(if current { 48. } else { 24. }),
+                            )
+                            .flex_1(),
+                        )
+                        .when(current, |r| {
                             r.child(
                                 Symbol::Check
                                     .icon(p.accent)
@@ -441,7 +481,7 @@ impl Viewer {
                 )
             }
             PickerKind::Files if self.files.enabled => {
-                let entry = &self.files.entries()[id];
+                let entry = &self.sidebar_snapshot().entries()[id];
                 let name = entry.name().into_owned();
                 (
                     "quick-file",
@@ -454,13 +494,15 @@ impl Viewer {
                                     crate::file_icons::filename_icon(&name, p.dark),
                                     12.,
                                 ))
-                                .child(label(name, p.text).truncate()),
+                                .child(regular(name, p.text, width - zoom.px(20.))),
                         )
-                        .child(label(entry.path.display().to_string(), p.dim).truncate()),
+                        .child(regular(entry.path.display().to_string(), p.dim, width)),
                 )
             }
             PickerKind::Files => {
-                let file = &self.review.files[id];
+                let file = &self.tree_review().files[id];
+                let badge = file_badge(file.status, p, 12);
+                let reserved = zoom.px(if badge.is_some() { 40. } else { 20. });
                 let path = if file.status == 'R' {
                     format!("{} → {}", file.before.display(), file.path.display())
                 } else {
@@ -474,35 +516,59 @@ impl Viewer {
                             row()
                                 .gap_2()
                                 .child(crate::file_icons::icon(file, p.dark, 12.))
-                                .child(
-                                    label(file.name().to_owned(), p.text)
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_weight(FontWeight::MEDIUM),
-                                )
-                                .when_some(file_badge(file.status, p, 12), |r, b| r.child(b)),
+                                .child(title(file.name().to_owned(), width - reserved))
+                                .when_some(badge, |r, b| r.child(b)),
                         )
-                        .child(label(path, p.dim).truncate()),
+                        .child(regular(path, p.dim, width)),
                 )
             }
             PickerKind::Commit(side) => {
                 let choice = picker.commit_choice(id);
                 let commit = choice.commit;
                 let selected = side.pin(&self.review.pins) == choice.pinned_sha;
-                let mut meta = row()
+                let fixed = |value: String, color| text.prepare(text.label(value, color), w);
+                let sha = fixed(commit.sha[..7].to_string(), p.dim);
+                let date = fixed(commit.date.clone(), p.dim);
+                let (counts, count_width) = match picker.counts.get(&id) {
+                    Some(Some((added, removed))) => {
+                        let added = fixed(format!("+{added}"), p.plus);
+                        let removed = fixed(format!("−{removed}"), p.minus);
+                        let extent = added.width() + zoom.px(8.) + removed.width();
+                        (
+                            row()
+                                .gap_2()
+                                .child(added.element())
+                                .child(removed.element()),
+                            extent,
+                        )
+                    }
+                    Some(None) => {
+                        let message = fixed("Counts unavailable".into(), p.warning());
+                        let extent = zoom.px(20.) + message.width();
+                        (
+                            row()
+                                .gap_2()
+                                .child(Symbol::AlertTriangle.icon(p.warning()))
+                                .child(message.element()),
+                            extent,
+                        )
+                    }
+                    None => {
+                        let pending = fixed("…".into(), p.dim);
+                        let extent = pending.width();
+                        (pending.element(), extent)
+                    }
+                };
+                let author_width = width - sha.width() - date.width() - count_width - zoom.px(24.);
+                let meta = row()
                     .gap_2()
                     .min_w_0()
-                    .child(label(commit.sha[..7].to_string(), p.dim).flex_shrink_0())
-                    .child(label(commit.author.clone(), p.dim).min_w_0().truncate())
-                    .child(label(commit.date.clone(), p.dim).flex_shrink_0());
-                meta = match picker.counts.get(&choice.index) {
-                    Some(Some((added, removed))) => meta
-                        .child(label(format!("+{added}"), p.plus).flex_shrink_0())
-                        .child(label(format!("−{removed}"), p.minus).flex_shrink_0()),
-                    Some(None) => meta.child(label("Counts unavailable", p.dim)),
-                    None => meta.child(label("…", p.dim)),
-                };
-                let title = if choice.pinned_sha.is_none() {
+                    .overflow_hidden()
+                    .child(sha.element())
+                    .child(regular(commit.author.clone(), p.dim, author_width))
+                    .child(date.element())
+                    .child(counts);
+                let subject = if choice.pinned_sha.is_none() {
                     format!("Latest · {}", commit.subject)
                 } else {
                     commit.subject.clone()
@@ -519,12 +585,14 @@ impl Viewer {
                             row()
                                 .gap_2()
                                 .when(selected, |r| r.child(Symbol::Check.icon(p.accent)))
-                                .child(
-                                    label(title, p.text)
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_weight(FontWeight::MEDIUM),
-                                ),
+                                .child(title(
+                                    subject,
+                                    if selected {
+                                        width - zoom.px(24.)
+                                    } else {
+                                        width
+                                    },
+                                )),
                         )
                         .child(meta),
                 )
@@ -537,7 +605,7 @@ impl Viewer {
                 .w_full()
                 .min_w_0()
                 .px_3()
-                .h(dp(picker.kind.row_height()))
+                .h_full()
                 .justify_center()
                 .rounded(dp(10.))
                 .cursor_pointer()
@@ -560,6 +628,48 @@ impl Viewer {
                 .on_click(cx.listener(move |v, _, w, cx| v.choose_result(id, w, cx))),
         )
     }
+    fn picker_results(
+        &self,
+        layout: PickerLayout,
+        render_row: impl Fn(usize) -> Div,
+        cx: &Context<Self>,
+    ) -> Div {
+        let picker = self.picker.as_ref().expect("open picker");
+        let visible = picker.prepare_viewport(layout);
+        // The end gaps scroll with the rows. Position each visible row from
+        // the same origin to avoid cumulative rounding during scale-in.
+        let content = div()
+            .relative()
+            .w_full()
+            .h(layout.content_height(picker.results.len()))
+            .flex_shrink_0()
+            .children(visible.clone().map(|ix| {
+                render_row(ix)
+                    .absolute()
+                    .top(layout.row_top(ix))
+                    .h(layout.row_height)
+            }))
+            .when(matches!(picker.kind, PickerKind::Commit(_)), |list| {
+                list.on_children_prepainted(cx.processor(move |v, _, _, cx| {
+                    v.load_visible_counts(visible.clone(), cx);
+                }))
+            });
+        column()
+            .relative()
+            .debug_selector(|| "Picker viewport".into())
+            .h(layout.viewport)
+            .flex_shrink_0()
+            .child(
+                column()
+                    .id("picker-results")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&picker.scroll)
+                    .child(content),
+            )
+            .child(scrollbar::area("picker-bar", &picker.scroll, self.colors))
+    }
+
     pub(super) fn quick_picker(&self, w: &mut Window, cx: &Context<Self>) -> impl IntoElement {
         let picker = self.picker.as_ref().expect("open picker");
         let p = self.colors;
@@ -580,40 +690,65 @@ impl Viewer {
         });
         let available = (w.viewport_size().height - popup_top - self.state.zoom.px(36. + 12.))
             .max(self.state.zoom.px(0.));
-        let pixel_ratio = w.scale_factor();
-        let row_height = (self.state.zoom.px(kind.row_height()) * entrance.scale * pixel_ratio)
-            .round()
-            / pixel_ratio;
-        let list_height = (row_height * picker.results.len().min(8)
-            + self.state.zoom.px(16.) * entrance.scale)
-            .min(available * entrance.scale);
-        // Only one representative row needs measuring at each scale.
-        let results = uniform_list(
-            "picker-results",
-            picker.results.len(),
-            cx.processor(move |v, range: Range<usize>, w, cx| {
-                // GPUI also asks for a sample row during measurement. Start
-                // one batch only when the visible rows actually prepaint.
-                let commits = matches!(kind, PickerKind::Commit(_));
-                range
-                    .clone()
-                    .map(|ix| {
-                        v.picker_row(ix, w, cx)
-                            .when(commits && ix == range.start, |row| {
-                                let visible = range.clone();
-                                row.on_children_prepainted(cx.processor(move |v, _, _, cx| {
-                                    v.load_visible_counts(visible.clone(), cx);
-                                }))
-                            })
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .with_width_from_item(Some(picker.selected))
-        .track_scroll(picker.scroll_for_height(row_height))
-        .w_full()
-        .min_h_0()
-        .flex_1();
+        let zoom = self.state.zoom;
+        let row_height = (zoom.px(kind.row_height()) * w.scale_factor()).round() / w.scale_factor();
+        let gap = zoom.px(8.);
+        let text = PickerText::new(self, entrance.scale, w);
+        let (field, hint) = match kind {
+            PickerKind::Branch(_) => (&self.ui.branches, "Find a branch"),
+            PickerKind::Commit(_) => (&self.ui.commits, "Find a commit by message, author, or SHA"),
+            PickerKind::Files => (&self.ui.quick, "Find a file"),
+        };
+        let placeholder = field
+            .read(cx)
+            .value()
+            .is_empty()
+            .then(|| text.placeholder(hint, p.dim, width, w));
+        let message = if picker.loading_history {
+            None
+        } else if let Some(message) = picker.history_message.as_ref() {
+            let severity = if picker.commits.is_empty() {
+                Some(Severity::Error)
+            } else if self.review.default_branch.is_none() {
+                Some(Severity::Warning)
+            } else {
+                None
+            };
+            Some(text.message(message, severity, width, p, w))
+        } else if picker.results.is_empty() {
+            let message = match kind {
+                PickerKind::Branch(_) => "No matching branches",
+                PickerKind::Commit(_) => "No matching commits",
+                PickerKind::Files if self.files.enabled && self.sidebar_snapshot().listing => {
+                    "Loading files…"
+                }
+                PickerKind::Files if self.files.enabled => "No matching files",
+                PickerKind::Files => "No matching changed files",
+            };
+            Some(text.message(message, None, width, p, w))
+        } else {
+            None
+        };
+        let notice_height = message.as_ref().map_or(px(0.), |(_, h)| *h);
+        let list_height = if picker.loading_history || picker.results.is_empty() {
+            px(0.)
+        } else {
+            (row_height * picker.results.len().min(8) + gap * 2.)
+                .min((available - notice_height).max(px(0.)))
+        };
+        let height = if picker.loading_history {
+            zoom.px(360.).min(available + zoom.px(36.))
+        } else {
+            zoom.px(36.) + notice_height + list_height
+        };
+        let placement = trigger
+            .map_or(Placement::TopCenter, Placement::Control)
+            .prepare(size(width, height), w);
+        let layout = PickerLayout {
+            row_height: row_height * entrance.scale,
+            gap: gap * entrance.scale,
+            viewport: list_height * entrance.scale,
+        };
         let popup = popup_surface("quick-picker", p)
             .debug_selector(move || {
                 match kind {
@@ -625,11 +760,21 @@ impl Viewer {
             })
             .key_context("FilePicker")
             .w(width * entrance.scale)
+            .h(height * entrance.scale)
             .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
                 let Some(picker) = v.picker.as_mut() else {
                     return;
                 };
                 match e.keystroke.key.as_str() {
+                    "up" | "down" if picker.pending.is_some() => picker
+                        .pending
+                        .as_mut()
+                        .unwrap()
+                        .steps
+                        .push(if e.keystroke.key == "up" { -1 } else { 1 }),
+                    "enter" if picker.pending.is_some() => {
+                        picker.pending.as_mut().unwrap().enter = true
+                    }
                     "up" => picker.step(-1),
                     "down" => picker.step(1),
                     "enter" => {
@@ -653,31 +798,22 @@ impl Viewer {
                     .h(dp(36.))
                     .flex_shrink_0()
                     .child(
-                        input(
-                            match kind {
-                                PickerKind::Branch(_) => &self.ui.branches,
-                                PickerKind::Commit(_) => &self.ui.commits,
-                                PickerKind::Files => &self.ui.quick,
-                            },
-                            p,
-                            w,
-                            cx,
-                        )
-                        .w_full()
-                        .border_0()
-                        .bg(rgb(p.panel))
-                        .rounded_t(dp(20.))
-                        .rounded_b(dp(0.)),
+                        // Keep the real editor, cursor and IME in one coordinate
+                        // system if typing begins during the first 150 ms.
+                        input(field, p, w, cx)
+                            .text_size(zoom.px(INPUT_TEXT_SIZE))
+                            .line_height(zoom.px(18.))
+                            .w_full()
+                            .border_0()
+                            .bg(rgb(p.panel))
+                            .rounded_t(dp(20.))
+                            .rounded_b(dp(0.)),
                     )
-                    .child(scroll_separator(&picker.edge, picker.scroll_handle(), p).bottom_0()),
+                    .children(placeholder)
+                    .child(scroll_separator(&picker.edge, picker.scroll.clone(), p).bottom_0()),
             )
             .when(picker.loading_history, |s| {
-                let height = self
-                    .state
-                    .zoom
-                    .px(360.)
-                    .min(available + self.state.zoom.px(36.));
-                s.h(height * entrance.scale).child(
+                s.child(
                     row().flex_1().w_full().justify_center().child(
                         div()
                             .debug_selector(|| "Commit history spinner".into())
@@ -685,45 +821,14 @@ impl Viewer {
                     ),
                 )
             })
-            .when(
-                !picker.loading_history
-                    && (picker.results.is_empty() || picker.history_message.is_some()),
-                |s| {
-                    s.child(
-                        label(
-                            picker.history_message.clone().unwrap_or_else(|| {
-                                match kind {
-                                    PickerKind::Branch(_) => "No matching branches",
-                                    PickerKind::Commit(_) => "No matching commits",
-                                    PickerKind::Files
-                                        if self.files.enabled && self.files.listing =>
-                                    {
-                                        "Loading files…"
-                                    }
-                                    PickerKind::Files if self.files.enabled => "No matching files",
-                                    PickerKind::Files => "No matching changed files",
-                                }
-                                .into()
-                            }),
-                            p.dim,
-                        )
-                        .p(dp(8.)),
-                    )
-                },
-            )
+            .children(message.map(|(element, _)| element))
             .when(!picker.loading_history && !picker.results.is_empty(), |s| {
-                s.child(
-                    column()
-                        .relative()
-                        .debug_selector(|| "Picker viewport".into())
-                        .py(dp(8.))
-                        .h(list_height)
-                        .flex_shrink_0()
-                        .child(results)
-                        .child(scrollbar::area("picker-bar", &picker.scroll_handle(), p)),
-                )
+                s.child(self.picker_results(
+                    layout,
+                    |ix| self.picker_row(ix, width, &text, w, cx),
+                    cx,
+                ))
             });
-        let placement = trigger.map_or(Placement::TopCenter, Placement::Control);
         let dim = match trigger {
             None => 0.24,
             Some(_) if p.dark => 0.25,

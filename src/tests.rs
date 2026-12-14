@@ -1,5 +1,6 @@
 mod files;
 mod panels;
+mod performance;
 mod svg;
 use super::{
     git::{self, Kind},
@@ -335,7 +336,11 @@ fn worktrees_resolve_live_historical_and_unmatched_files() {
     };
     assert!(r.source_worktree.is_none());
     let tip = target(&r, "edit.ts", false);
-    assert_eq!(tip.resolve(&data).unwrap(), root.join("edit.ts"));
+    let crate::editor::Destination::Choose(choice) = tip.destination(&data).unwrap() else {
+        panic!("the configured checkout contains an unrelated target edit");
+    };
+    assert_eq!(choice.local, root.join("edit.ts"));
+    assert_eq!(fs::read_to_string(choice.snapshot).unwrap(), "feature\n");
     run(
         &root,
         &["worktree", "add", "-q", linked.to_str().unwrap(), "feature"],
@@ -460,7 +465,12 @@ fn worktrees_resolve_live_historical_and_unmatched_files() {
         assert_eq!(received, expected.as_bytes());
     }
     run(&root, &["worktree", "remove", moved.to_str().unwrap()]);
-    assert_eq!(past.resolve(&data).unwrap(), root.join("edit.ts"));
+    let crate::editor::Destination::Choose(choice) = past.destination(&data).unwrap() else {
+        panic!("a different local revision needs confirmation");
+    };
+    assert_eq!(choice.local, root.join("edit.ts"));
+    assert_eq!(choice.snapshot, historical);
+    assert_eq!(fs::read_to_string(choice.snapshot).unwrap(), "feature\n");
     assert_eq!(
         fs::read_to_string(target(&pinned, "new.ts", false).resolve(&data).unwrap()).unwrap(),
         "same on both sides\n"
@@ -801,6 +811,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     )
     .unwrap();
     commit(root, "source");
+    run(root, &["commit", "--allow-empty", "-qm", "branch tip"]);
     let transient = "review/removed-between-opening-the-picker-and-choosing-the-branch";
     run(root, &["branch", transient]);
     let unicode_branch = "比較/非常に長いブランチ名を表示するテスト/édition-λ";
@@ -1256,6 +1267,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         });
         let pending = cx.debug_bounds("Target").unwrap();
         let spin = cx.debug_bounds("loading-segment-2").unwrap();
+        assert!(cx.debug_bounds("Loaded revisions").is_none());
         assert!(spin.left() >= pending.left() && spin.right() <= pending.right());
         assert!((spin.center().y - pending.center().y).abs() <= px(1.));
         cx.update(|w, cx| {
@@ -1297,8 +1309,8 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     click(cx, "Source commit");
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
-            let pinned = v.review.head.clone();
-            v.choose_result(0, w, cx);
+            let pinned = v.picker.as_ref().unwrap().commits[1].sha.clone();
+            v.choose_result(1, w, cx);
             assert_eq!(
                 v.revision_labels(RefSide::Source),
                 ("feature", Some(pinned.as_str()))
@@ -1312,6 +1324,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         w.draw(cx).clear();
     });
     assert!(cx.debug_bounds("loading-segment-1").is_some());
+    assert!(cx.debug_bounds("Loaded revisions").is_none());
     assert_eq!(cx.debug_bounds("Diff pane").unwrap(), pane);
     cx.run_until_parked();
     click(cx, "Source");
@@ -1338,6 +1351,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         w.draw(cx).clear();
     });
     assert!(cx.debug_bounds("loading-segment-0").is_some());
+    assert!(cx.debug_bounds("Loaded revisions").is_none());
     assert_eq!(cx.debug_bounds("Diff pane").unwrap(), pane);
     cx.run_until_parked();
     assert_eq!(cx.debug_bounds("Diff pane").unwrap(), pane);
@@ -2244,6 +2258,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     });
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).shown.is_empty()));
+    advance_animation(cx, 251);
     assert_eq!(State::load(data.path()).unwrap().exclude, "*.ts");
     cx.simulate_keystrokes("cmd-p");
     assert!(cx.update(|_, cx| view.read(cx).picker.as_ref().unwrap().results.is_empty()));
@@ -2266,6 +2281,8 @@ fn finish_transition(cx: &mut gpui::VisualTestContext, duration: std::time::Dura
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
 }
+
+const WORKSPACE_MS: u64 = crate::motion::PANEL_DURATION.as_millis() as u64;
 
 fn advance_animation(cx: &mut gpui::VisualTestContext, ms: u64) {
     cx.executor()
@@ -2631,7 +2648,9 @@ fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
             "folder-deeply/nested/repository/directory/with/a/long/path/that/should/truncate",
         )
         .unwrap();
-    assert!(name.right() <= counts.left() && counts.right() <= narrow_row.right());
+    assert_eq!(name.left() - narrow_row.left(), px(10. + 16. + 8.));
+    assert!(name.right() <= counts.left());
+    assert_eq!(narrow_row.right() - counts.right(), px(10.));
     let indent = cx.debug_bounds("sidebar-name-0").unwrap().left()
         - cx.debug_bounds("sidebar-0").unwrap().left();
     // The compacted folder contributes one level between the row inset and the file icon.
@@ -2917,7 +2936,10 @@ fn first_comparison_uses_the_saved_layout_while_loading(cx: &mut gpui::TestAppCo
         assert!((illustration.size.width - px(130. * zoom)).abs() <= px(1.));
         assert!((illustration.size.height - px(96. * zoom)).abs() <= px(1.));
         assert!((label.top() - illustration.bottom() - px(4. * zoom)).abs() <= px(1.));
-        assert!((label.size.height - px(18. * zoom)).abs() <= px(1.));
+        assert!(
+            (label.size.height - px(18. * zoom)).abs() <= px(1.),
+            "{message} {label:?} at {zoom}"
+        );
         assert!((label.center().x - illustration.center().x).abs() <= px(1.));
     };
     let repo = tempfile::tempdir().unwrap();
@@ -3307,7 +3329,7 @@ fn narrow_file_trees_scroll_only_vertically(cx: &mut gpui::TestAppContext) {
                         v.state.zoom
                     })
                 });
-                advance_animation(cx, 150);
+                advance_animation(cx, WORKSPACE_MS);
                 let track = cx.debug_bounds("tree-bar").unwrap();
                 let divider = cx.debug_bounds("Resize sidebar").unwrap();
                 let indicator = cx.debug_bounds("Resize indicator").unwrap();
@@ -3320,24 +3342,28 @@ fn narrow_file_trees_scroll_only_vertically(cx: &mut gpui::TestAppContext) {
                 let label = cx
                     .debug_bounds(if files { "tracked-name-0" } else { "counts-0" })
                     .unwrap();
-                // GPUI rounds layout edges to physical pixels at fractional zoom.
+                // GPUI snaps each edge independently at fractional zoom.
                 let snapped = |points| (zoom.px(points) * scale).round() / scale;
+                let divider_x = width + 2.;
+                let track_x = divider_x - 8.;
                 assert!(label.right() <= track.right() - zoom.px(12.));
-                assert_eq!(track.size.width, snapped(8.));
+                assert_eq!(track.left(), snapped(track_x));
                 assert_eq!(track.right(), divider.left());
+                assert_eq!(divider.left(), snapped(divider_x));
                 assert_eq!(indicator.origin, divider.origin);
-                assert_eq!(indicator.size, size(snapped(2.), divider.size.height));
+                assert_eq!(indicator.right(), snapped(divider_x + 2.));
+                assert_eq!(indicator.size.height, divider.size.height);
                 assert_eq!(row.right(), track.left());
                 if !files {
-                    assert_eq!(row.right() - label.right(), snapped(8.));
+                    assert_eq!(label.right(), snapped(track_x - 10.));
                     let filter = cx.debug_bounds("Filter options").unwrap();
                     let filter_track = cx.debug_bounds("filters-bar").unwrap();
                     assert_eq!(filter.right(), row.right());
                     assert_eq!(filter_track.left(), track.left());
                     assert_eq!(filter_track.right(), track.right());
                 }
-                assert_eq!(divider.size.width, snapped(12.));
                 assert_eq!(divider.right(), pane.left());
+                assert_eq!(pane.left(), snapped(width + 12.));
                 if width == 220. {
                     let drag = |cx: &mut gpui::VisualTestContext, from, to| {
                         cx.simulate_mouse_move(from, None, Default::default());
@@ -3514,10 +3540,7 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
     finish_transition(cx, crate::motion::PANEL_DURATION);
     let wide = cx.debug_bounds("Diff pane").unwrap();
     assert_eq!(wide.left(), px(crate::viewer::PANE_GAP));
-    assert_eq!(
-        initial.left() - wide.left(),
-        px(300. + crate::viewer::RESIZE_HANDLE - crate::viewer::PANE_GAP)
-    );
+    assert_eq!(initial.left() - wide.left(), px(300.));
     let show = cx.debug_bounds("Show file sidebar (⌘B)").unwrap();
     cx.simulate_click(show.center(), Default::default());
     finish_transition(cx, crate::motion::PANEL_DURATION);
@@ -3625,15 +3648,15 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
                     }
                     if expected == 1 {
                         let handle = cx
-                            .update(|_, cx| view.read(cx).picker.as_ref().unwrap().scroll_handle());
+                            .update(|_, cx| view.read(cx).picker.as_ref().unwrap().scroll.clone());
                         let results = handle.bounds();
                         assert_eq!(results.left(), popup.left());
                         assert_eq!(results.right(), popup.right());
                         let viewport = cx.debug_bounds("Picker viewport").unwrap();
                         assert_eq!(viewport.top(), search.bottom());
                         assert_eq!(viewport.bottom(), popup.bottom());
-                        assert_eq!(results.top(), search.bottom() + px(8.));
-                        assert!((results.bottom() + px(8.) - popup.bottom()).abs() <= px(1.));
+                        assert_eq!(results, viewport);
+                        assert_eq!(handle.max_offset().height, px(0.));
                         if keyboard {
                             cx.simulate_keystrokes("enter");
                         } else {
@@ -3787,8 +3810,8 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
             let search = cx.debug_bounds("Picker search").unwrap();
             cx.update(|_, cx| {
                 let p = view.read(cx).picker.as_ref().unwrap();
-                assert_eq!(p.scroll_handle().bounds().top(), search.bottom() + px(8.));
-                assert_eq!(p.scroll_handle().bounds().bottom() + px(8.), popup.bottom());
+                assert_eq!(p.scroll.bounds().top(), search.bottom());
+                assert_eq!(p.scroll.bounds().bottom(), popup.bottom());
                 assert_eq!(p.counts.get(&10), Some(&Some((40 * 42, 0))));
             });
             if keyboard {
@@ -3811,7 +3834,7 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
                     let p = v.picker.as_ref().unwrap();
                     assert!(!p.loading_history);
                     assert!(std::sync::Arc::ptr_eq(&p.commits, &cached_history));
-                    assert_eq!(p.selected, 11);
+                    assert_eq!(p.selected, 10);
                     assert_eq!(p.counts.get(&10), Some(&Some((40 * 42, 0))));
                     v.pick_revision(kind, w, cx);
                 })
@@ -3858,7 +3881,7 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
     cx.update(|_, cx| {
         let v = view.read(cx);
         let p = v.picker.as_ref().unwrap();
-        assert_eq!(p.branch_tip.as_ref().unwrap().sha, v.review.head);
+        assert_eq!(p.commits[0].sha, v.review.head);
         assert_eq!(p.commits[0].subject, "new tip");
     });
 }
@@ -3867,8 +3890,12 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
 fn icon_strokes_and_note_button_contrast() {
     use crate::icons::TablerAssets;
     use gpui::AssetSource;
-    for (size, stroke) in [(12, "3"), (16, "2.25")] {
-        let path = format!("tabler/{size}/file-plus.svg");
+    for (name, size, stroke) in [
+        ("file-plus", 12, "3"),
+        ("file-plus", 16, "2.25"),
+        ("alert-triangle", 12, "3"),
+    ] {
+        let path = format!("tabler/{size}/{name}.svg");
         let loaded = TablerAssets.load(&path).unwrap().unwrap();
         assert!(
             std::str::from_utf8(&loaded)
@@ -3876,6 +3903,13 @@ fn icon_strokes_and_note_button_contrast() {
                 .contains(&format!("stroke-width=\"{stroke}\""))
         );
     }
+    assert!(
+        TablerAssets
+            .list("tabler")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.as_ref() == "tabler/12/alert-triangle.svg")
+    );
     let busy_icon = TablerAssets
         .load("tabler/24/loader-2.svg")
         .unwrap()
@@ -4268,6 +4302,7 @@ fn folded_context_and_persisted_annotation(cx: &mut gpui::TestAppContext) {
             );
             assert!(v.shown.is_empty());
         });
+        advance_animation(cx, 251);
         assert_eq!(State::load(data.path()).unwrap().exclude, "*.ts,*.tsx");
         if width == 1600. {
             let position = |cx: &mut gpui::VisualTestContext| {
@@ -4346,10 +4381,28 @@ fn folded_context_and_persisted_annotation(cx: &mut gpui::TestAppContext) {
 }
 
 #[test]
+fn ziff_prefers_diffuse_to_wallet_and_keeps_its_own_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let diffuse = temp.path().join("Diffuse");
+    let ziff = temp.path().join("Ziff");
+    let wallet = temp.path().join("Wallet Diff Viewer");
+    State::default().save(&wallet).unwrap();
+    let previous = State {
+        theme: "Dracula".into(),
+        ..State::default()
+    };
+    previous.save(&diffuse).unwrap();
+    assert_eq!(State::load(&ziff).unwrap().theme, previous.theme);
+    State::default().save(&ziff).unwrap();
+    assert_eq!(State::load(&ziff).unwrap().theme, State::default().theme);
+    assert_eq!(State::load(&diffuse).unwrap().theme, previous.theme);
+}
+
+#[test]
 fn migrate_legacy_review_once() {
     let temp = tempfile::tempdir().unwrap();
     let old = temp.path().join("Wallet Diff Viewer");
-    let new = temp.path().join("Diffuse");
+    let new = temp.path().join("Ziff");
     fs::create_dir(&old).unwrap();
     let json = serde_json::json!({"theme": "Monokai", "notes":[{"repo":"/repo","source":"feature","target":"main","rev":"abc","path":"a.rs","side":"Source","first":1,"last":1,"start_col":0,"end_col":1,"excerpt":"x","full_lines":["x"],"preceding":null,"following":null,"comment":"Keep this note","resolved":false}]});
     fs::write(old.join("review.json"), json.to_string()).unwrap();
@@ -4939,13 +4992,13 @@ fn diff_context_menu_and_floating_find(cx: &mut gpui::TestAppContext) {
     cx.simulate_keystrokes("cmd-shift-f");
     assert_eq!(
         cx.update(|_, cx| view.read(cx).ui.find.read(cx).value().to_string()),
-        "changed"
+        ""
     );
     cx.simulate_input("my query");
     cx.simulate_keystrokes("cmd-shift-f");
     assert_eq!(
         cx.update(|_, cx| view.read(cx).ui.find.read(cx).value().to_string()),
-        "changedmy query"
+        "my query"
     );
     // A focus-only invocation keeps the insertion point. Explicit seeds use their
     // final escaped bytes, including the final line of a multi-line UTF-8 string.
@@ -5572,6 +5625,13 @@ fn symbol_hover_follows_the_pointer_and_revision(cx: &mut gpui::TestAppContext) 
     });
     let view = view.unwrap();
     cx.simulate_resize(size(px(1200.), px(680.)));
+    cx.run_until_parked();
+    // The fixture supplies a verified archive in place of a network download.
+    cx.update(|_, cx| {
+        view.read(cx).language_servers[&crate::lsp::LanguageAdapter::TypeScript]
+            .clone()
+            .update(cx, |s, cx| s.install(cx));
+    });
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_millis(301));
     cx.run_until_parked();

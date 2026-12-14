@@ -32,6 +32,8 @@ impl Viewer {
                             frames.push((v.active_file, v.sidebar_scroll.offset().y));
                         }
                         v.observe_blame_files(&cards, cx);
+                        v.observe_visible_source(&cards, viewport, cx);
+                        v.observe_diff_scripts(&cards, cx);
                         let endpoint = v.selection_point.take();
                         let action = (endpoint.is_some()
                             && v.inline_draft.is_none()
@@ -117,9 +119,7 @@ impl Viewer {
                 if active {
                     view.update(cx, |v, cx| {
                         v.center_search_result(viewport, draft.as_ref().map(|(_, b)| *b), w, cx);
-                        if let Some(card) = cards.first() {
-                            v.sync_tree_after_layout(card.file, w, cx);
-                        }
+                        v.sync_tree_after_layout(&cards, viewport, w, cx);
                     });
                 }
                 (pinned, floating, draft, cards, backdrop)
@@ -146,8 +146,26 @@ impl Viewer {
         .inset_0()
     }
 
-    fn sync_tree_after_layout(&self, file: usize, w: &mut Window, cx: &mut Context<Self>) {
+    fn sync_tree_after_layout(
+        &self,
+        cards: &[CardFrame],
+        viewport: Bounds<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = cards.first().map(|card| card.file) else {
+            return;
+        };
         if self.center_match.is_some() || self.active_file == Some(file) {
+            return;
+        }
+        // A jump near the end can be clamped before the selected header reaches
+        // the top. Keep that selection until the viewport moves away from the end.
+        if let Some(last) = cards.last()
+            && last.bounds.bottom() <= viewport.bottom() + px(0.5)
+            && self.rows.last().is_some_and(|row| row.file() == last.file)
+            && cards.iter().any(|card| Some(card.file) == self.active_file)
+        {
             return;
         }
         // The tree has already painted. Only follow this header if its layout is still current.

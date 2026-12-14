@@ -6,16 +6,16 @@ mod projects;
 use super::{LanguageAdapter as Adapter, Revision, SessionKey};
 use anyhow::{Result, ensure};
 use git2::{Oid, Repository, Tree};
+use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     fs,
     io::Write,
-    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -37,31 +37,51 @@ fn tree<'a>(repo: &'a Repository, revision: &Revision) -> Result<Tree<'a>> {
 }
 
 pub fn project_root(revision: &Revision, path: &Path, adapter: Adapter) -> Result<PathBuf> {
+    let repo = Repository::open(&revision.repo)?;
+    let tree = tree(&repo, revision)?;
+    let regular = |path: &Path| {
+        tree.get_path(path)
+            .ok()
+            .filter(|e| matches!(e.filemode(), 0o100644 | 0o100755))
+    };
+    locate_project(
+        path,
+        adapter,
+        |marker| regular(marker).is_some(),
+        |parent, member| {
+            let Some(entry) = regular(&parent.join("Cargo.toml")) else {
+                return false;
+            };
+            repo.find_blob(entry.id())
+                .ok()
+                .and_then(|blob| {
+                    toml::from_str::<Value>(std::str::from_utf8(blob.content()).ok()?).ok()
+                })
+                .is_some_and(|config| projects::workspace_member(&config["workspace"], member))
+        },
+    )
+}
+
+fn locate_project(
+    path: &Path,
+    adapter: Adapter,
+    tracked: impl Fn(&Path) -> bool,
+    rust_member: impl Fn(&Path, &Path) -> bool,
+) -> Result<PathBuf> {
     ensure!(
         path.components()
             .all(|part| matches!(part, Component::Normal(_))),
         "Invalid document path"
     );
-    let repo = Repository::open(&revision.repo)?;
-    let tree = tree(&repo, revision)?;
-    let has = |dir: &Path, name: &str| {
-        tree.get_path(&dir.join(name))
-            .is_ok_and(|e| matches!(e.filemode(), 0o100644 | 0o100755))
-    };
     for dir in path.ancestors().skip(1) {
-        if adapter.markers().iter().any(|name| has(dir, name)) {
+        if adapter
+            .markers()
+            .iter()
+            .any(|name| tracked(&dir.join(name)))
+        {
             if adapter == Adapter::Rust {
                 for parent in dir.ancestors().skip(1) {
-                    if let Ok(entry) = tree.get_path(&parent.join("Cargo.toml"))
-                        && matches!(entry.filemode(), 0o100644 | 0o100755)
-                        && let Ok(blob) = repo.find_blob(entry.id())
-                        && let Ok(text) = std::str::from_utf8(blob.content())
-                        && let Ok(config) = toml::from_str::<Value>(text)
-                        && projects::workspace_member(
-                            &config["workspace"],
-                            dir.strip_prefix(parent)?,
-                        )
-                    {
+                    if rust_member(parent, dir.strip_prefix(parent)?) {
                         return Ok(parent.to_owned());
                     }
                 }
@@ -90,7 +110,87 @@ pub fn project_root(revision: &Revision, path: &Path, adapter: Adapter) -> Resul
 // Shared only by sessions for one (repository, reviewed commit). A cancelled
 // builder never publishes its partial result to another startup.
 #[derive(Default)]
-pub(super) struct Discovery(Mutex<Option<Arc<Catalog>>>);
+pub(super) struct Discovery {
+    listing: Option<crate::snapshot::ListingRequest>,
+    catalog: Mutex<Option<Arc<Catalog>>>,
+}
+
+impl Discovery {
+    pub(super) fn from_listing(listing: crate::snapshot::ListingRequest) -> Self {
+        Self {
+            listing: Some(listing),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn project_root(
+        &self,
+        revision: &Revision,
+        path: &Path,
+        adapter: Adapter,
+    ) -> Result<PathBuf> {
+        // Never block the dispatcher on a listing or another worker's scan.
+        // After the first export, even a new directory needs no Git I/O.
+        let ready = self.catalog.try_lock().ok().and_then(|cache| cache.clone());
+        if let Some(catalog) = ready {
+            return locate_project(
+                path,
+                adapter,
+                |marker| catalog.files.contains_key(marker),
+                |parent, member| {
+                    projects::workspace_member(
+                        &catalog.get(parent, "Cargo.toml")["workspace"],
+                        member,
+                    )
+                },
+            );
+        }
+        if adapter != Adapter::Rust
+            && let Some(listing) = self.listing.as_ref().and_then(|request| request.ready())
+        {
+            return locate_project(
+                path,
+                adapter,
+                |marker| {
+                    listing
+                        .entry(marker)
+                        .and_then(|e| e.regular_oid())
+                        .is_some()
+                },
+                |_, _| false,
+            );
+        }
+        project_root(revision, path, adapter)
+    }
+
+    fn get(
+        &self,
+        repo: &Repository,
+        revision: &Revision,
+        stopped: &AtomicBool,
+    ) -> Result<Arc<Catalog>> {
+        let mut cache = self.catalog.lock().unwrap();
+        check(stopped)?;
+        if let Some(catalog) = cache.as_ref() {
+            return Ok(catalog.clone());
+        }
+        let entries = match &self.listing {
+            Some(listing) => {
+                let (root, commit) = listing.revision();
+                ensure!(
+                    root == &revision.repo && commit == &revision.commit,
+                    "Stale source listing"
+                );
+                listing.shared_entries().map_err(anyhow::Error::msg)?
+            }
+            None => crate::snapshot::entries(&revision.repo, &revision.commit)?.into(),
+        };
+        let catalog = Arc::new(Catalog::scan(repo, &entries, stopped)?);
+        check(stopped)?;
+        *cache = Some(catalog.clone());
+        Ok(catalog)
+    }
+}
 
 #[derive(Default)]
 struct Catalog {
@@ -107,69 +207,71 @@ fn check(stopped: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+fn excluded_directory(dir: &OsStr) -> bool {
+    [
+        ".git",
+        "node_modules",
+        ".gradle",
+        ".cargo",
+        ".venv",
+        ".idea",
+        ".build",
+        "__pycache__",
+        ".swiftpm",
+    ]
+    .iter()
+    .any(|name| dir.as_encoded_bytes().eq_ignore_ascii_case(name.as_bytes()))
+}
+
 impl Catalog {
     fn scan(
-        &mut self,
         repo: &Repository,
-        tree: &Tree<'_>,
-        dir: &Path,
+        entries: &[crate::snapshot::Entry],
         stopped: &AtomicBool,
-    ) -> Result<()> {
-        for entry in tree {
+    ) -> Result<Self> {
+        let mut catalog = Self::default();
+        for entry in entries {
             check(stopped)?;
-            let name = Path::new(OsStr::from_bytes(entry.name_bytes()));
+            let Some(oid) = entry.regular_oid() else {
+                continue;
+            };
+            let path = &entry.path;
             ensure!(
-                name.file_name() == Some(name.as_os_str()),
+                path.components().all(|c| matches!(c, Component::Normal(_))),
                 "Invalid Git tree path"
             );
-            let path = dir.join(name);
-            let file = name.to_str().unwrap_or("");
-            match entry.filemode() {
-                0o040000 => {
-                    if !matches!(
-                        file.to_ascii_lowercase().as_str(),
-                        ".git"
-                            | "node_modules"
-                            | ".gradle"
-                            | ".cargo"
-                            | ".venv"
-                            | ".idea"
-                            | ".build"
-                            | "__pycache__"
-                            | ".swiftpm"
-                    ) {
-                        self.scan(repo, &repo.find_tree(entry.id())?, &path, stopped)?;
+            if path
+                .parent()
+                .is_some_and(|parent| parent.iter().any(excluded_directory))
+            {
+                continue;
+            }
+            catalog.files.insert(path.clone(), Oid::from_str(oid)?);
+            let file = path.file_name().and_then(OsStr::to_str).unwrap_or("");
+            let config = match file {
+                "go.mod" | "go.work" => {
+                    if let Some(text) = catalog.text(repo, path) {
+                        catalog.go.insert(path.clone(), text);
                     }
+                    continue;
                 }
-                0o100644 | 0o100755 => {
-                    self.files.insert(path.clone(), entry.id());
-                    let config = match file {
-                        "go.mod" | "go.work" => {
-                            if let Some(text) = self.text(repo, &path) {
-                                self.go.insert(path, text);
-                            }
-                            continue;
-                        }
-                        "Cargo.toml" | "pyproject.toml" | "ty.toml" => self
-                            .text(repo, &path)
-                            .and_then(|s| toml::from_str::<Value>(&s).ok()),
-                        "pnpm-workspace.yaml" => self
-                            .text(repo, &path)
-                            .and_then(|s| serde_yaml::from_str(&s).ok()),
-                        "package.json" | "rush.json" | "tsconfig.json" | "jsconfig.json"
-                        | "pyrightconfig.json" => {
-                            self.text(repo, &path).and_then(|s| javascript::jsonc(&s))
-                        }
-                        _ => continue,
-                    };
-                    if let Some(config) = config {
-                        self.manifests.insert(path, config);
-                    }
+                "Cargo.toml" | "pyproject.toml" | "ty.toml" => catalog
+                    .text(repo, path)
+                    .and_then(|s| toml::from_str::<Value>(&s).ok()),
+                "pnpm-workspace.yaml" => catalog
+                    .text(repo, path)
+                    .and_then(|s| serde_yaml::from_str(&s).ok()),
+                "package.json" | "rush.json" | "tsconfig.json" | "jsconfig.json"
+                | "pyrightconfig.json" => {
+                    catalog.text(repo, path).and_then(|s| javascript::jsonc(&s))
                 }
-                _ => {}
+                _ => continue,
+            };
+            if let Some(config) = config {
+                catalog.manifests.insert(path.clone(), config);
             }
         }
-        Ok(())
+        Ok(catalog)
     }
     fn text(&self, repo: &Repository, path: &Path) -> Option<String> {
         let id = *self.files.get(path)?;
@@ -288,19 +390,37 @@ struct SourceExport<'a> {
     stopped: &'a AtomicBool,
 }
 
+// All windows and language sessions share the same four export workers.
+static EXPORT_POOL: LazyLock<Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>> =
+    LazyLock::new(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .thread_name(|n| format!("lsp-export-{n}"))
+            .build()
+    });
+
 impl SourceExport<'_> {
     fn write_sources(&self, repo: &Repository, files: &[(&Path, Oid)]) -> Result<()> {
-        let mut created = HashSet::new();
-        for &(path, id) in files {
-            check(self.stopped)?;
-            let parent = path.parent().unwrap();
-            if created.insert(parent) {
-                fs::create_dir_all(self.directory.join(parent))?;
-            }
-            let blob = repo.find_blob(id)?;
-            fs::File::create_new(self.directory.join(path))?.write_all(blob.content())?;
-        }
-        Ok(())
+        let db = repo.odb()?;
+        let pool = EXPORT_POOL
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        pool.install(|| {
+            files.par_chunks(32).try_for_each(|batch| {
+                let mut created = HashSet::new();
+                for &(path, id) in batch {
+                    check(self.stopped)?;
+                    let parent = path.parent().unwrap();
+                    if created.insert(parent) {
+                        fs::create_dir_all(self.directory.join(parent))?;
+                    }
+                    let blob = db.read(id)?;
+                    ensure!(blob.kind() == git2::ObjectType::Blob, "Invalid source blob");
+                    fs::File::create_new(self.directory.join(path))?.write_all(blob.data())?;
+                }
+                Ok(())
+            })
+        })
     }
 }
 
@@ -322,20 +442,14 @@ impl Workspace {
                 .all(|c| matches!(c, Component::Normal(_))),
             "Invalid project"
         );
+        #[cfg(test)]
+        let started = std::time::Instant::now();
         let repo = Repository::open(&key.revision.repo)?;
-        let catalog = {
-            let mut cache = discovery.0.lock().unwrap();
-            if cache.is_none() {
-                let mut catalog = Catalog::default();
-                catalog.scan(&repo, &tree(&repo, &key.revision)?, Path::new(""), stopped)?;
-                *cache = Some(Arc::new(catalog));
-            }
-            cache.as_ref().unwrap().clone()
-        };
+        let catalog = discovery.get(&repo, &key.revision, stopped)?;
         check(stopped)?;
         let plan = Plan::build(key, &catalog, &repo, stopped)?;
         let dir = tempfile::Builder::new()
-            .prefix("diffuse-lsp-")
+            .prefix("ziff-lsp-")
             .tempdir_in(std::env::temp_dir().canonicalize()?)?;
         let root = dir.path().join(&key.project);
         fs::create_dir_all(&root)?;
@@ -356,6 +470,8 @@ impl Workspace {
                 files.push((path.as_path(), *id));
             }
         }
+        #[cfg(test)]
+        let export_started = std::time::Instant::now();
         export.write_sources(&repo, &files)?;
         for (path, text) in plan.generated {
             check(stopped)?;
@@ -367,6 +483,17 @@ impl Workspace {
         let mut imports = plan.imports;
         for deps in imports.values_mut() {
             deps.retain(|_, file| sources.contains(file));
+        }
+        check(stopped)?;
+        #[cfg(test)]
+        if std::env::var_os("DIFFUSE_TEST_TSGO").is_some() {
+            eprintln!(
+                "workspace ({} files) discovery + planning {:?}, export + indexing {:?}, total {:?}",
+                sources.len(),
+                export_started.duration_since(started),
+                export_started.elapsed(),
+                started.elapsed()
+            );
         }
         Ok(Self {
             dir,

@@ -55,7 +55,7 @@ fn main() {
         }
     });
     app.run(move |cx| {
-        fonts::register(cx).expect("Load bundled Diffuse fonts");
+        fonts::register(cx).expect("Load bundled Ziff fonts");
         gpui_component::init(cx);
         bind_review_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -82,7 +82,7 @@ fn main() {
                     ..Default::default()
                 },
                 |w, cx| {
-                    w.set_window_title("Diffuse");
+                    w.set_window_title("Ziff");
                     let checkout = requests.try_recv().ok();
                     let view = cx.new(|cx| Viewer::for_checkout(store::support(), checkout, w, cx));
                     view.read(cx).state.shortcuts.clone().install(cx);
@@ -90,7 +90,7 @@ fn main() {
                     cx.new(|cx| Root::new(view, w, cx))
                 },
             )
-            .expect("open Diffuse window");
+            .expect("open Ziff window");
         let owner = owner.unwrap();
         cx.spawn(async move |cx| {
             while let Ok(path) = requests.recv().await {

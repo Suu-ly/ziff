@@ -243,8 +243,19 @@ while True:
     method=msg.get('method','')
     args=msg.get('params',{})
     print(method,file=log)
+    if method=='textDocument/didOpen':
+        print('opened '+args['textDocument']['uri'].rsplit('/',1)[-1],file=log)
     if method=='initialize':
-        send(id=msg['id'],result={'capabilities':{'hoverProvider':True,'definitionProvider':True}})
+        send(id=msg['id'],result={'capabilities':{'hoverProvider':True,'definitionProvider':True,'diagnosticProvider':{'interFileDependencies':True,'workspaceDiagnostics':False}}})
+    elif method=='textDocument/diagnostic':
+        assert 'position' not in args
+        uri=args['textDocument']['uri']
+        if uri.endswith('/slow.ts'): continue
+        def item(tag,start,end):
+            return {'tags':[tag],'range':{'start':{'line':2,'character':start},'end':{'line':2,'character':end}}}
+        items=[item(1,0,3)]
+        if '@deprecated' in pathlib.Path('main.ts').read_text(): items.append(item(2,4,10))
+        send(id=msg['id'],result={'kind':'full','items':items})
     elif method=='textDocument/hover':
         line=args['position']['line']
         if line==3: continue
@@ -280,7 +291,7 @@ while True:
     Tools::new(file)
 }
 
-fn wait_for(log: &Path, method: &str) -> Duration {
+pub(crate) fn wait_for(log: &Path, method: &str) -> Duration {
     let start = Instant::now();
     while !fs::read_to_string(log)
         .unwrap_or_default()
@@ -291,6 +302,76 @@ fn wait_for(log: &Path, method: &str) -> Duration {
         thread::sleep(Duration::from_millis(1));
     }
     start.elapsed()
+}
+
+#[test]
+fn a_click_promotes_the_visible_documents_startup() {
+    let data = tempfile::tempdir().unwrap();
+    let tools = mock_server(data.path());
+    let (_dir, rev) = fixture(&[("main.ts", "answer"), ("target.ts", "const answer = 42")]);
+    let mut sessions = ServerRegistry::default();
+    let item = symbol(&rev, "main.ts", 0, 0);
+    let warm = sessions.warm(&tools, item.document.clone());
+    let click = sessions.definitions(&tools, item);
+    // Cancelling speculative jobs must leave the promoted worker alone.
+    sessions.cancel_preparation();
+    let target = click.recv_blocking().unwrap().unwrap();
+    warm.recv_blocking().unwrap().unwrap();
+    assert_eq!(target[0].path, Path::new("target.ts"));
+    let records = fs::read_to_string(data.path().join("mock-server.log")).unwrap();
+    assert_eq!(records.matches("initialize\n").count(), 1);
+    assert_eq!(records.matches("opened main.ts").count(), 1);
+}
+
+#[test]
+fn definition_cache_is_bounded_and_retired_with_the_session() {
+    let data = tempfile::tempdir().unwrap();
+    let tools = mock_server(data.path());
+    let log = data.path().join("mock-server.log");
+    let (_dir, rev) = fixture(&[
+        ("main.ts", &"answer ".repeat(129)),
+        ("target.ts", "const answer = 42"),
+    ]);
+    let mut sessions = ServerRegistry::default();
+    let count = || {
+        fs::read_to_string(&log)
+            .unwrap()
+            .matches("textDocument/definition")
+            .count()
+    };
+    let resolve = |sessions: &mut ServerRegistry, index: usize| {
+        let mut item = symbol(&rev, "main.ts", 0, index * 7);
+        item.range.end.utf16 += 5;
+        item.position.utf16 += index % 6;
+        let result = sessions
+            .definitions(&tools, item)
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result[0].path, Path::new("target.ts"));
+    };
+    for index in 0..129 {
+        resolve(&mut sessions, index);
+    }
+    resolve(&mut sessions, 128);
+    assert_eq!(count(), 129);
+    resolve(&mut sessions, 0);
+    assert_eq!(count(), 130);
+    sessions.remove(Adapter::TypeScript);
+    resolve(&mut sessions, 0);
+    assert_eq!(count(), 131);
+    sessions.retain(&rev.repo, ["other", "base"]);
+    resolve(&mut sessions, 0);
+    assert_eq!(count(), 132);
+    for _ in 0..2 {
+        let missing = sessions
+            .definitions(&tools, symbol(&rev, "target.ts", 0, 6))
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert!(missing.is_empty());
+    }
+    assert_eq!(count(), 134);
 }
 
 #[test]
@@ -315,6 +396,19 @@ fn dispatch_cancels_stale_requests_and_preserves_healthy_sessions() {
     assert_eq!(definition.len(), 1);
     assert_eq!(definition[0].path, Path::new("target.ts"));
     assert_eq!(definition[0].range.start.utf16, 6);
+    let repeated = sessions
+        .definitions(&tools, symbol(&rev, "main.ts", 1, 0))
+        .recv_blocking()
+        .unwrap()
+        .unwrap();
+    assert_eq!(repeated[0].path, definition[0].path);
+    assert_eq!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .matches("textDocument/definition")
+            .count(),
+        1
+    );
     drop(first);
     assert!(
         !fs::read_to_string(&log)
@@ -414,6 +508,11 @@ fn closes_least_recently_used_documents_and_restarts_after_exit() {
 }
 
 fn test_tools(adapter: Adapter, data: &tempfile::TempDir, packages: Option<&PathBuf>) -> Tools {
+    if adapter == Adapter::TypeScript
+        && let Some(path) = std::env::var_os("DIFFUSE_TEST_TSGO")
+    {
+        return Tools::new(path.into());
+    }
     let archive = packages.map(|root| {
         root.join(if adapter == Adapter::Kotlin {
             "kotlin"
@@ -843,4 +942,75 @@ fn ts_solution_keeps_referenced_settings_separate() {
     assert_eq!(child["compilerOptions"]["paths"]["@src/*"][0], "./src/*");
     assert!(child["compilerOptions"]["plugins"].is_null());
     assert_eq!(child["include"][0], "./src");
+}
+
+#[test]
+fn diagnostics_cancel_and_yield_to_interactive_requests() {
+    let data = tempfile::tempdir().unwrap();
+    let tools = mock_server(data.path());
+    let (_dir, revision) = fixture(&[
+        (
+            "main.ts",
+            "/** @deprecated */\nconst legacy = 1;\nuse(legacy)",
+        ),
+        ("slow.ts", "slow"),
+    ]);
+    let mut sessions = ServerRegistry::default();
+    let log = data.path().join("mock-server.log");
+    let slow = sessions.deprecated(&tools, symbol(&revision, "slow.ts", 0, 0).document);
+    wait_for(&log, "textDocument/diagnostic");
+    let item = symbol(&revision, "main.ts", 2, 5);
+    let hover = sessions
+        .hover(&tools, item.clone())
+        .recv_blocking()
+        .unwrap()
+        .unwrap();
+    assert!(!hover.is_empty());
+    drop(slow);
+    wait_for(&log, "$/cancelRequest");
+    let found = sessions
+        .deprecated(&tools, item.document)
+        .recv_blocking()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        found.as_ref(),
+        &[Position { line: 2, utf16: 4 }..Position { line: 2, utf16: 10 }]
+    );
+}
+
+#[test]
+#[ignore = "requires tsgo or a local tsgo archive"]
+fn real_typescript_deprecation_imports_and_shadowing() {
+    let data = tempfile::tempdir().unwrap();
+    let packages = std::env::var_os("DIFFUSE_TEST_LSP_PACKAGES").map(PathBuf::from);
+    let tools = test_tools(Adapter::TypeScript, &data, packages.as_ref());
+    let code = "import {legacy as alias} from './api';\nconsole.log(alias);\nfunction f(alias: string) { return alias; }";
+    let (_dir, revision) = fixture(&[
+        ("api.ts", "/** @deprecated */\nexport const legacy = 123;"),
+        ("main.ts", code),
+        ("tsconfig.json", "{}"),
+    ]);
+    let mut sessions = ServerRegistry::default();
+    let found = sessions
+        .deprecated(&tools, symbol(&revision, "main.ts", 0, 0).document)
+        .recv_blocking()
+        .unwrap()
+        .unwrap();
+    let marks = crate::syntax::deprecated::references(
+        code,
+        &tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        &found,
+    );
+    assert_eq!(
+        marks
+            .line(0)
+            .iter()
+            .map(|m| m.bytes.clone())
+            .collect::<Vec<_>>(),
+        [8..14, 18..23],
+        "{found:?}"
+    );
+    assert_eq!(marks.line(1)[0].bytes, 12..17);
+    assert!(marks.line(2).is_empty());
 }

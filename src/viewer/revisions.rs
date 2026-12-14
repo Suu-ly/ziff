@@ -28,11 +28,15 @@ impl HistoryKey {
     fn prepare(&self) -> anyhow::Result<PreparedHistory> {
         let history =
             history::history_at(&self.repo, &self.branch, &self.tip, self.default.as_ref())?;
-        let count = history.commits.len();
+        // A nonempty topo-ordered log already starts with the tip. A merged
+        // branch or an unknown default branch still needs a Latest row.
+        let mut commits = history.commits;
+        if commits.is_empty() {
+            commits.push(history.tip);
+        }
         Ok(PreparedHistory {
-            order: std::iter::once(count).chain(0..count).collect(),
-            commits: history.commits.into(),
-            tip: history.tip,
+            order: (0..commits.len()).collect(),
+            commits: commits.into(),
             notice: history.notice,
         })
     }
@@ -40,7 +44,6 @@ impl HistoryKey {
 
 struct PreparedHistory {
     commits: Arc<[history::Commit]>,
-    tip: history::Commit,
     notice: Option<String>,
     order: Arc<[usize]>,
 }
@@ -55,18 +58,16 @@ impl CachedHistory {
     fn apply(&self, picker: &mut FilePicker, query: &str, pin: Option<&str>) {
         picker.loading_history = false;
         picker.commits = self.history.commits.clone();
-        picker.branch_tip = Some(self.history.tip.clone());
         picker.default_results = self.history.order.clone();
         picker.history_message = self.history.notice.clone();
         picker.counts.clone_from(&self.counts);
         picker.loading_counts = self.loading_counts;
-        picker.search_commits(query);
+        picker.show_all();
         if query.is_empty()
             && let Some(sha) = pin
             && let Some(i) = picker.commits.iter().position(|commit| commit.sha == sha)
         {
-            picker.selected = i + 1;
-            picker.scroll.scroll_to_item(i + 1, ScrollStrategy::Center);
+            picker.select_pinned_commit(i);
         }
     }
 }
@@ -205,11 +206,11 @@ impl Viewer {
                         if let Some(side) = side
                             && let Some(picker) = &mut v.picker
                         {
-                            cached.apply(
-                                picker,
-                                &v.ui.commits.read(cx).value(),
-                                side.pin(&v.review.pins),
-                            );
+                            let query = v.ui.commits.read(cx).value();
+                            cached.apply(picker, &query, side.pin(&v.review.pins));
+                            if !query.is_empty() {
+                                v.match_picker(&query, cx);
+                            }
                         }
                         v.histories.ready.push_front((key, cached));
                         v.histories.ready.truncate(4);
@@ -241,15 +242,10 @@ impl Viewer {
         if picker.loading_counts {
             return;
         }
-        let mut requested = HashSet::new();
         let workset: Vec<_> = picker.results[range]
             .iter()
-            .copied()
-            .map(|id| picker.commit_choice(id))
-            .filter(|choice| {
-                !picker.counts.contains_key(&choice.index) && requested.insert(choice.index)
-            })
-            .map(|choice| (choice.index, choice.commit.clone()))
+            .filter(|id| !picker.counts.contains_key(id))
+            .map(|&id| (id, picker.commits[id].clone()))
             .collect();
         if workset.is_empty() {
             return;

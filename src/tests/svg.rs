@@ -355,7 +355,7 @@ fn raster_comparison_playback_and_file_cache(cx: &mut gpui::TestAppContext) {
     let current = cx.update(|_, cx| view.read(cx).previews.cached_ids());
     assert_eq!(current.len(), 2);
     assert!(ids.iter().all(|id| current.contains(id)));
-    advance_animation(cx, 150);
+    advance_animation(cx, WORKSPACE_MS);
     let tab = cx.update(|_, cx| view.read(cx).files.tab().unwrap().id);
     assert!(cx.update(|_, cx| view.read(cx).previews.running(Location::Tab(tab))));
     cx.update(|w, cx| view.update(cx, |v, cx| v.switch_view(false, w, cx)));
@@ -366,7 +366,7 @@ fn raster_comparison_playback_and_file_cache(cx: &mut gpui::TestAppContext) {
         assert!(!v.previews.running(Location::Tab(tab)));
         assert_eq!(v.previews.cached_ids().len(), 2);
     });
-    advance_animation(cx, 125);
+    advance_animation(cx, WORKSPACE_MS - 25);
     assert_eq!(paused(cx), Some(true));
     click(cx, "Play animation");
     assert_eq!(paused(cx), Some(false));

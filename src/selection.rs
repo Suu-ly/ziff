@@ -89,11 +89,6 @@ fn word_range(text: &str, byte: usize) -> Range<usize> {
     run_at_boundary(text, byte, word_class(first))
 }
 
-pub(crate) fn word_at_caret(text: &str, byte: usize) -> Option<&str> {
-    let range = run_at_boundary(text, grapheme_start(text, byte), WordClass::Identifier);
-    (!range.is_empty()).then(|| &text[range])
-}
-
 fn run_at_boundary(text: &str, byte: usize, class: WordClass) -> Range<usize> {
     let same_class = |g: &&str| word_class(g) == class;
     let left: usize = text[..byte]
@@ -151,19 +146,6 @@ impl SelectionDrag {
 mod tests {
     use super::*;
 
-    #[test]
-    fn find_uses_the_word_touching_either_side_of_the_caret() {
-        let text = "  κόσμος_cafe\u{301}::other";
-        let end = text.find(':').unwrap();
-        for byte in [2, 4, end] {
-            assert_eq!(word_at_caret(text, byte), Some(&text[2..end]));
-        }
-        assert_eq!(word_at_caret(text, 1), None);
-        assert_eq!(word_at_caret(text, end + 1), None);
-        assert_eq!(word_at_caret(text, end + 2), Some("other"));
-        assert_eq!(word_at_caret(text, text.len()), Some("other"));
-        assert_eq!(word_at_caret("", 0), None);
-    }
     #[test]
     fn words_follow_identifier_space_and_punctuation_runs() {
         let text = "  camelCase::snake_case2 + κόσμος_cafe\u{301}  👩‍💻";

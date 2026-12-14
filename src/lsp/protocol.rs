@@ -21,6 +21,7 @@ pub struct LspClient {
     shutdown: mpsc::Receiver<()>,
     pub hover: bool,
     pub definition: bool,
+    pub diagnostics: bool,
     #[cfg(test)]
     hover_requests: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -91,17 +92,24 @@ impl LspClient {
             shutdown,
             hover: false,
             definition: false,
+            diagnostics: false,
             #[cfg(test)]
             hover_requests: tools.hover_requests.clone(),
         };
         let settings = adapter.settings();
-        client.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-            "processId":std::process::id(),"rootUri":uri.as_str(),"workspaceFolders":folders,
-            "initializationOptions":settings,
-            "capabilities":{"general":{"positionEncodings":["utf-16"]},
-                "workspace":{"configuration":true,"workspaceFolders":true},
-                "textDocument":{"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true}}}
-        }}))?;
+        let mut document_caps = json!({"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true}});
+        if adapter == LanguageAdapter::TypeScript {
+            document_caps["diagnostic"] = json!({"dynamicRegistration":false,"relatedDocumentSupport":false,"tagSupport":{"valueSet":[1,2]}});
+        }
+        client.send(
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "processId":std::process::id(),"rootUri":uri.as_str(),"workspaceFolders":folders,
+                "initializationOptions":settings,
+                "capabilities":{"general":{"positionEncodings":["utf-16"]},
+                    "workspace":{"configuration":true,"workspaceFolders":true},
+                    "textDocument":document_caps}
+            }}),
+        )?;
         let deadline = Instant::now() + Duration::from_secs(30);
         let response = loop {
             ensure!(!stopped.load(Ordering::Acquire), "Startup cancelled");
@@ -126,6 +134,8 @@ impl LspClient {
         let supported = |key: &str| caps[key] == true || caps[key].is_object();
         client.hover = supported("hoverProvider");
         client.definition = supported("definitionProvider");
+        client.diagnostics =
+            adapter == LanguageAdapter::TypeScript && supported("diagnosticProvider");
         ensure!(
             client.hover || client.definition,
             "Server provides neither hover nor definitions"

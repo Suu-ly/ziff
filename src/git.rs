@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::OsString,
     ops::Range,
@@ -14,18 +14,66 @@ pub enum Kind {
     Context,
     Hunk,
 }
-pub type Tokens = Vec<(Range<usize>, usize)>;
+pub type Token = (Range<usize>, usize);
+pub type Tokens = Vec<Token>;
+
+/// Lines borrow a byte range in the same immutable revision searched by Find.
+#[derive(Clone)]
+pub struct LineText {
+    source: std::sync::Arc<str>,
+    range: Range<usize>,
+}
+
+impl LineText {
+    pub fn slice(source: std::sync::Arc<str>, range: Range<usize>) -> Self {
+        Self { source, range }
+    }
+    pub fn as_str(&self) -> &str {
+        &self.source[self.range.clone()]
+    }
+}
+impl From<&str> for LineText {
+    fn from(s: &str) -> Self {
+        Self::slice(s.into(), 0..s.len())
+    }
+}
+impl std::ops::Deref for LineText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+impl std::fmt::Debug for LineText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_str().fmt(f)
+    }
+}
+impl<T: AsRef<str>> PartialEq<T> for LineText {
+    fn eq(&self, other: &T) -> bool {
+        self.as_str() == other.as_ref()
+    }
+}
+impl From<LineText> for gpui::SharedString {
+    fn from(t: LineText) -> Self {
+        if t.range == (0..t.source.len()) {
+            Self::new(t.source)
+        } else {
+            Self::new(t.as_str())
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct Line {
     pub kind: Kind,
     pub old: Option<usize>,
     pub new: Option<usize>,
-    pub text: String,
+    pub text: LineText,
     pub tokens: Tokens,
-    pub base_tokens: Option<Box<[(Range<usize>, usize)]>>,
+    #[cfg(test)]
+    pub base_tokens: Option<Box<[Token]>>,
 }
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct File {
     pub path: PathBuf,
     pub before: PathBuf,
@@ -184,16 +232,51 @@ pub struct Review {
     pub pins: RevisionPins,
     pub head: String,
     pub base: String,
-    pub refs: Vec<Branch>,
+    pub refs: std::sync::Arc<[Branch]>,
     pub default_branch: Option<DefaultBranch>,
     pub source_worktree: Option<PathBuf>,
     pub files: Vec<File>,
+}
+impl Review {
+    // The sidebar needs Git identities, modes and counts, never the patch buffers.
+    pub fn tree_snapshot(&self, files: &[File]) -> Self {
+        Self {
+            root: self.root.clone(),
+            source: self.source.clone(),
+            target: self.target.clone(),
+            pins: self.pins.clone(),
+            head: self.head.clone(),
+            base: self.base.clone(),
+            files: files
+                .iter()
+                .map(|file| File {
+                    path: file.path.clone(),
+                    before: file.before.clone(),
+                    versions: file.versions.clone(),
+                    status: file.status,
+                    added: file.added,
+                    removed: file.removed,
+                    binary: file.binary,
+                    compact: file.compact.as_ref().map(|diff| diff.summary()),
+                    ..File::default()
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
 }
 pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["-c", "color.ui=false", "-c", "core.quotePath=true"])
+        .args([
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "core.quotePath=true",
+        ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
@@ -226,17 +309,59 @@ pub fn compare(root: &Path, source: &str, target: &str) -> Result<Review> {
     compare_revisions(root, source, target, RevisionPins::default())
 }
 
+#[cfg(test)]
 pub fn compare_revisions(
     root: &Path,
     source: &str,
     target: &str,
     pins: RevisionPins,
 ) -> Result<Review> {
+    let mut review = compare_with_progress(
+        Comparison {
+            root,
+            source,
+            target,
+            pins,
+            loaded: None,
+        },
+        || true,
+        |_, _| {},
+    )?;
+    for file in &mut review.files {
+        crate::syntax::highlight(file);
+    }
+    Ok(review)
+}
+
+pub struct Comparison<'a> {
+    pub root: &'a Path,
+    pub source: &'a str,
+    pub target: &'a str,
+    pub pins: RevisionPins,
+    pub loaded: Option<(&'a Path, &'a str, &'a str)>,
+}
+pub fn compare_with_progress(
+    Comparison {
+        root,
+        source,
+        target,
+        pins,
+        loaded,
+    }: Comparison<'_>,
+    current: impl Fn() -> bool,
+    publish: impl FnOnce(&Review, &[File]),
+) -> Result<Review> {
+    let check = || -> Result<()> {
+        ensure!(current(), "Comparison cancelled");
+        Ok(())
+    };
+    check()?;
     let mut path = git(root, &["rev-parse", "--show-toplevel"])?;
     if path.last() == Some(&b'\n') {
         path.pop();
     }
     let root = PathBuf::from(OsString::from_vec(path));
+    check()?;
     let (refs, default_branch) = branches(&root)?;
     let source = if source.is_empty() {
         value(&root, &["symbolic-ref", "--short", "HEAD"]).unwrap_or_else(|_| "HEAD".into())
@@ -273,7 +398,56 @@ pub fn compare_revisions(
         value(&root, &["merge-base", &tip, &head])
             .context("The selected branches need a common ancestor")?
     };
+    check()?;
+    let unchanged = loaded == Some((root.as_path(), head.as_str(), base.as_str()));
+    let mut review = Review {
+        default_branch,
+        root,
+        source,
+        target,
+        pins,
+        head,
+        base,
+        refs: refs.into(),
+        ..Review::default()
+    };
+    let (files, source_worktree) = std::thread::scope(|scope| -> Result<_> {
+        let worktrees = scope.spawn(|| {
+            crate::worktrees::matching(&crate::worktrees::WorktreeQuery {
+                repository: &review.root,
+                branch: &review.source,
+                revision: &review.head,
+                historical: review.pins.source.is_some(),
+            })
+            .ok()
+            .and_then(|trees| trees.into_iter().next())
+            .filter(|tree| tree.linked)
+            .map(|t| t.path)
+        });
+        let files = if unchanged {
+            Vec::new()
+        } else {
+            comparison_files(&review, check, publish)?
+        };
+        Ok((
+            files,
+            worktrees.join().expect("Git worktree lookup panicked"),
+        ))
+    })?;
+    check()?;
+    review.files = files;
+    review.source_worktree = source_worktree;
+    Ok(review)
+}
+
+fn comparison_files(
+    review: &Review,
+    check: impl Fn() -> Result<()>,
+    publish: impl FnOnce(&Review, &[File]),
+) -> Result<Vec<File>> {
+    let root = &review.root;
     let diff = |format: &[&str]| {
+        check()?;
         let mut args = vec![
             "diff",
             "--no-ext-diff",
@@ -286,8 +460,8 @@ pub fn compare_revisions(
             "--line-prefix=",
         ];
         args.extend_from_slice(format);
-        args.extend([base.as_str(), head.as_str(), "--"]);
-        git(&root, &args)
+        args.extend([review.base.as_str(), review.head.as_str(), "--"]);
+        git(root, &args)
     };
     let metadata = diff(&["--raw", "--no-abbrev", "-z"])?;
     let mut fields = metadata.split(|b| *b == 0);
@@ -345,6 +519,8 @@ pub fn compare_revisions(
                 f.removed = std::str::from_utf8(dels)?.parse()?;
             }
         }
+        check()?;
+        publish(review, &files);
         let patch = diff(&[
             "--patch",
             // Keep immutable line IDs for annotations, including initially folded context.
@@ -358,6 +534,7 @@ pub fn compare_revisions(
         let mut chunks = text.split("\ndiff --git ");
         let objects = std::cell::OnceCell::new();
         for file in &mut files {
+            check()?;
             let patch = chunks.next().context("Missing Git patch")?;
             parse_patch(file, patch)?;
             if file.status == 'T'
@@ -369,38 +546,18 @@ pub fn compare_revisions(
                 parse_patch(file, chunks.next().context("Missing type-change addition")?)?;
             }
             if file.lines.is_empty() && !file.binary && matches!(file.status, 'R' | 'C' | 'M') {
-                load_unchanged_blob(file, &root, &objects)?;
+                load_unchanged_blob(file, root, &objects)?;
             }
             file.compact = crate::whitespace::WhitespaceDiff::build(file)?;
             file.gaps = context_gaps(&file.lines, |l| l.kind);
             file.paired = paired_rows(&file.lines, |l| l.kind);
-            crate::syntax::highlight(file);
         }
         ensure!(chunks.next().is_none(), "Unexpected number of file patches");
     }
-    let source_worktree = crate::worktrees::matching(&crate::worktrees::WorktreeQuery {
-        repository: &root,
-        branch: &source,
-        revision: &head,
-        historical: pins.source.is_some(),
-    })
-    .ok()
-    .and_then(|trees| trees.into_iter().next())
-    .filter(|tree| tree.linked)
-    .map(|t| t.path);
-    Ok(Review {
-        default_branch,
-        source_worktree,
-        root,
-        source,
-        target,
-        pins,
-        head,
-        base,
-        refs,
-        files,
-    })
+    check()?;
+    Ok(files)
 }
+
 // Git omits the hunk for a pure rename or mode change. Its text is still part of Find.
 fn load_unchanged_blob(
     file: &mut File,
@@ -439,29 +596,37 @@ fn load_unchanged_blob(
             kind: Kind::Context,
             old: Some(i + 1),
             new: Some(i + 1),
-            text: text.to_owned(),
+            text: text.into(),
             tokens: vec![],
+            #[cfg(test)]
             base_tokens: None,
         })
         .collect();
     Ok(())
 }
+fn hunk_coordinates(field: Option<&str>, sign: char) -> Result<(usize, usize)> {
+    let field = field
+        .and_then(|s| s.strip_prefix(sign))
+        .context("Invalid Git hunk")?;
+    let (start, len) = field.split_once(',').unwrap_or((field, "1"));
+    Ok((start.parse()?, len.parse()?))
+}
+
 fn parse_patch(file: &mut File, patch: &str) -> Result<()> {
     let (mut old, mut new) = (0, 0);
     let mut active = false;
+    let mut remaining = (0usize, 0usize);
     for line in patch.lines() {
         if line.starts_with("@@ ") {
             let mut fields = line.split_whitespace().skip(1);
-            let number = |field: Option<&str>| -> Result<usize> {
-                field
-                    .and_then(|s| s.get(1..))
-                    .and_then(|s| s.split(',').next())
-                    .ok_or_else(|| anyhow!("Invalid Git hunk"))?
-                    .parse()
-                    .map_err(Into::into)
-            };
-            old = number(fields.next())?;
-            new = number(fields.next())?;
+            ensure!(
+                remaining == (0, 0),
+                "Incomplete Git hunk in {}",
+                file.path.display()
+            );
+            (old, remaining.0) = hunk_coordinates(fields.next(), '-')?;
+            (new, remaining.1) = hunk_coordinates(fields.next(), '+')?;
+            ensure!(fields.next() == Some("@@"), "Invalid Git hunk");
             active = true;
             if !file.whole() {
                 file.lines.push(Line {
@@ -470,6 +635,7 @@ fn parse_patch(file: &mut File, patch: &str) -> Result<()> {
                     new: None,
                     text: line.into(),
                     tokens: vec![],
+                    #[cfg(test)]
                     base_tokens: None,
                 });
             }
@@ -493,11 +659,25 @@ fn parse_patch(file: &mut File, patch: &str) -> Result<()> {
             new: b,
             text: line[1..].into(),
             tokens: vec![],
+            #[cfg(test)]
             base_tokens: None,
         });
+        remaining.0 = remaining
+            .0
+            .checked_sub(usize::from(a.is_some()))
+            .context("Extra base line in Git hunk")?;
+        remaining.1 = remaining
+            .1
+            .checked_sub(usize::from(b.is_some()))
+            .context("Extra source line in Git hunk")?;
         old += usize::from(a.is_some());
         new += usize::from(b.is_some());
     }
+    ensure!(
+        remaining == (0, 0),
+        "Incomplete Git hunk in {}",
+        file.path.display()
+    );
     Ok(())
 }
 #[derive(Debug)]
@@ -606,4 +786,29 @@ pub(crate) fn paired_rows<T>(
         }
     }
     result
+}
+
+#[cfg(test)]
+#[test]
+fn incomplete_or_overlong_hunks_are_rejected() {
+    for patch in [
+        "@@ -1,2 +1,2 @@\n one\n",
+        "@@ -1 +1 @@\n one\n two\n",
+        "@@ -1,2 +1,2 @@\n one\n@@ -5 +5 @@\n five\n",
+    ] {
+        let mut file = File {
+            path: "changes.txt".into(),
+            before: "changes.txt".into(),
+            status: 'M',
+            versions: String::new(),
+            added: 0,
+            removed: 0,
+            binary: false,
+            lines: vec![],
+            gaps: vec![],
+            compact: None,
+            paired: vec![],
+        };
+        assert!(parse_patch(&mut file, patch).is_err());
+    }
 }

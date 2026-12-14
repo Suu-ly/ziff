@@ -1,8 +1,12 @@
 mod definition;
+mod deprecations;
 mod files;
 mod find;
+mod highlighting;
 mod hover;
+mod loading;
 mod revisions;
+mod server_notices;
 mod workspace;
 use crate::search::{Index, Options, Results};
 use crate::{
@@ -19,6 +23,7 @@ use gpui_component::{
     Theme, ThemeMode, VirtualListScrollHandle,
     input::{InputEvent, InputState},
 };
+pub(crate) use server_notices::ServerToast;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -40,7 +45,7 @@ pub(crate) enum SelectionOrigin {
 
 pub const SUPPORT_WIDTH: f32 = 360.;
 pub const PANE_GAP: f32 = 12.;
-pub const RESIZE_HANDLE: f32 = PANE_GAP;
+pub const RESIZE_HANDLE: f32 = 10.;
 pub const FLOATING_INSET: f32 = 4.;
 
 pub use crate::menus::*;
@@ -150,6 +155,9 @@ pub struct Viewer {
     pub(crate) hover: hover::HoverState,
     definition_jump: Option<Task<()>>,
     preparing_file: std::sync::Weak<()>,
+    pub(crate) server_notices: server_notices::ServerNotices,
+    pub(crate) editor_warning: Option<(crate::editor::Mismatch, usize)>,
+    editor_request: usize,
     pub(crate) language_servers:
         HashMap<crate::lsp::LanguageAdapter, Entity<crate::lsp::install::Installation>>,
     pub open_swatches: Option<ColorSetting>,
@@ -192,7 +200,7 @@ pub struct Viewer {
     pub reveal_line: Option<usize>,
     pub copied: HashMap<Option<usize>, u64>,
     copy_sequence: u64,
-    pub(crate) definition_notice: Option<Task<()>>,
+    pub(crate) definition_notice: Option<definition::DefinitionNotice>,
     status_timer: Option<Task<()>>,
     pub shown: Vec<usize>,
     pub reviewed: HashSet<usize>,
@@ -203,6 +211,8 @@ pub struct Viewer {
     note_projection: Option<RangeProjection>,
     pub tree: FileTree,
     pub picker: Option<FilePicker>,
+    window: AnyWindowHandle,
+    review_paths: crate::navigation::ReviewPaths,
     pub shortcut_panel: Option<crate::shortcuts::ShortcutPanel>,
     pub branch_bounds: [Rc<Cell<Bounds<Pixels>>>; 4],
     pub segment_focus: [FocusHandle; 4],
@@ -212,7 +222,14 @@ pub struct Viewer {
     pub collapsed: HashSet<usize>,
     pub active_file: Option<usize>,
     pub(crate) tree_layout: u64,
-    search_index: Arc<Index>,
+    pub(crate) search_index: Arc<Index>,
+    pub(crate) syntax: highlighting::Highlighting,
+    pub(crate) incoming: Option<loading::IncomingTree>,
+    #[cfg(test)]
+    pub(crate) comparison_gate: Option<async_channel::Receiver<()>>,
+    #[cfg(test)]
+    pub(crate) picker_gate: Option<async_channel::Receiver<()>>,
+    comparison_generation: Arc<AtomicU64>,
     pub(crate) search_generation: Arc<AtomicU64>,
     pub search_options: Options,
     #[cfg(test)]
@@ -225,7 +242,7 @@ pub struct Viewer {
     pub find_gate: Option<async_channel::Receiver<()>>,
     #[cfg(test)]
     pub highlight_gate: Option<async_channel::Receiver<()>>,
-    search_pending: bool,
+    pub(crate) search_pending: bool,
     pub search_error: Option<String>,
     pub find_slide: Slide,
     pub find_height: Cell<Pixels>,
@@ -248,10 +265,14 @@ pub struct Viewer {
     pub inline_draft: Option<Anchor>,
     pub error: String,
     pub filter_error: String,
+    pub(crate) hidden_indentation: bool,
+    filter_save: Option<Task<()>>,
     pub status: String,
+    pub(crate) status_warning: bool,
     pub pending: Option<ComparisonRequest>,
     opened_at: Instant,
     data_dir: PathBuf,
+    saved_repo: PathBuf,
     generation: usize,
     _subscriptions: Vec<Subscription>,
     pub saved_ok: bool,
@@ -275,6 +296,7 @@ impl Viewer {
             .unwrap_or_default();
         let saved_ok = loaded.is_ok();
         let mut state = loaded.unwrap_or_default();
+        let saved_repo = state.repo.clone();
         if let Some(checkout) = checkout {
             state.repo = checkout;
         }
@@ -290,11 +312,11 @@ impl Viewer {
             })
         };
         let ui = Inputs {
-            quick: input("Find a file", String::new()),
+            quick: input("", String::new()),
             include: input(Inputs::INCLUDE_HINT, state.include.clone()),
             exclude: input(Inputs::EXCLUDE_HINT, state.exclude.clone()),
-            commits: input("Find a commit by message, author, or SHA", String::new()),
-            branches: input("Find a branch", String::new()),
+            commits: input("", String::new()),
+            branches: input("", String::new()),
             find: cx.new(|cx| {
                 InputState::new(window, cx)
                     .auto_grow(1, 3)
@@ -306,6 +328,14 @@ impl Viewer {
                     .placeholder(Inputs::NOTE_HINT)
             }),
         };
+        let filter_error = Filter::new(&state)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        if !filter_error.is_empty() {
+            state.include.clear();
+            state.exclude.clear();
+        }
         let mut subscriptions = Vec::new();
         let mut field_edits = HashMap::new();
         for entity in [
@@ -356,32 +386,27 @@ impl Viewer {
                     let value = input.read(cx).value().to_string();
                     match field {
                         Field::Quick => {
-                            this.refresh_file_picker(cx);
+                            if this
+                                .picker
+                                .as_ref()
+                                .is_some_and(|p| p.kind == PickerKind::Files)
+                            {
+                                this.match_picker(&value, cx);
+                            }
                         }
                         Field::Find => {
                             this.search(&value, true, cx);
                         }
                         Field::Include | Field::Exclude => {
-                            if field == Field::Include {
-                                this.state.include = value
-                            } else {
-                                this.state.exclude = value
-                            }
-                            this.refilter(cx);
-                            this.save();
+                            this.edit_filter(cx);
                         }
-                        Field::Commits => {
-                            if let Some(picker) = &mut this.picker
-                                && matches!(picker.kind, PickerKind::Commit(_))
-                            {
-                                picker.search_commits(&value);
-                            }
-                        }
-                        Field::Branches => {
-                            if let Some(picker) = &mut this.picker
-                                && matches!(picker.kind, PickerKind::Branch(_))
-                            {
-                                picker.search_branches(&this.review.refs, &value);
+                        Field::Commits | Field::Branches => {
+                            if matches!(
+                                (field, this.picker.as_ref().map(|p| p.kind)),
+                                (Field::Commits, Some(PickerKind::Commit(_)))
+                                    | (Field::Branches, Some(PickerKind::Branch(_)))
+                            ) {
+                                this.match_picker(&value, cx);
                             }
                         }
                     }
@@ -428,10 +453,16 @@ impl Viewer {
             })
             .collect();
         subscriptions.push(cx.on_app_quit(|v: &mut Self, _| {
+            if v.filter_save.take().is_some() {
+                v.save();
+            }
             v.hover.sessions.shutdown();
             async {}
         }));
         let mut this = Self {
+            server_notices: server_notices::ServerNotices::new(),
+            editor_warning: None,
+            editor_request: 0,
             language_servers,
             definition_jump: None,
             preparing_file: Default::default(),
@@ -501,6 +532,8 @@ impl Viewer {
             note_projection: None,
             tree: FileTree::default(),
             picker: None,
+            window: window.window_handle(),
+            review_paths: Default::default(),
             shortcut_panel: None,
             branch_bounds: Default::default(),
             segment_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
@@ -511,6 +544,13 @@ impl Viewer {
             active_file: None,
             tree_layout: 0,
             search_index: Default::default(),
+            syntax: Default::default(),
+            incoming: None,
+            #[cfg(test)]
+            comparison_gate: None,
+            #[cfg(test)]
+            picker_gate: None,
+            comparison_generation: Default::default(),
             search_generation: Default::default(),
             search_options: Default::default(),
             #[cfg(test)]
@@ -545,18 +585,24 @@ impl Viewer {
             note_index: NoteIndex::default(),
             inline_draft: None,
             error,
-            filter_error: String::new(),
+            filter_error,
+            hidden_indentation: false,
+            filter_save: None,
             status: String::new(),
+            status_warning: false,
             pending: None,
             opened_at: Instant::now(),
             data_dir,
+            saved_repo,
             generation: 0,
             _subscriptions: subscriptions,
             saved_ok,
         };
         this.set_theme(window, cx);
         window.focus(&this.focus);
-        this.reload(String::new(), String::new(), cx);
+        if !this.state.repo.as_os_str().is_empty() {
+            this.reload(String::new(), String::new(), cx);
+        }
         this
     }
     pub fn set_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -614,7 +660,12 @@ impl Viewer {
         self.set_theme(w, cx);
         self.save();
     }
+    fn warn(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.message(message, cx);
+        self.status_warning = true;
+    }
     fn message(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.status_warning = false;
         self.status = message.into();
         self.status_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(4)).await;
@@ -626,10 +677,11 @@ impl Viewer {
         cx.notify();
     }
     pub fn save(&mut self) {
-        if self.saved_ok
-            && let Err(e) = self.state.save(&self.data_dir)
-        {
-            self.error = format!("Could not save review data: {e}");
+        if self.saved_ok {
+            match self.state.save(&self.data_dir) {
+                Ok(()) => self.saved_repo.clone_from(&self.state.repo),
+                Err(e) => self.error = format!("Could not save review data: {e}"),
+            }
         }
     }
     pub fn reload(&mut self, source: String, target: String, cx: &mut Context<Self>) {
@@ -644,6 +696,10 @@ impl Viewer {
         );
     }
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.state.repo.as_os_str().is_empty() {
+            self.pick_repo(cx);
+            return;
+        }
         if self.pending.is_some() {
             return;
         }
@@ -658,16 +714,22 @@ impl Viewer {
         );
     }
     pub fn revision_labels(&self, side: RefSide) -> (&str, Option<&str>) {
+        if let Some(next) = &self.incoming {
+            return (side.name(&next.review), side.pin(&next.review.pins));
+        }
         if let Some(request) = &self.pending {
             let branch = match side {
                 RefSide::Source => &request.source,
                 RefSide::Target => &request.target,
             };
-            if !branch.is_empty() {
+            if !branch.is_empty() || request.trigger == LoadTrigger::Repository {
                 return (branch, side.pin(&request.pins));
             }
         }
         (side.name(&self.review), side.pin(&self.review.pins))
+    }
+    pub(crate) fn comparison_id(&self) -> usize {
+        self.generation
     }
     pub fn is_loading(&self, trigger: LoadTrigger) -> bool {
         self.pending
@@ -675,15 +737,35 @@ impl Viewer {
             .is_some_and(|request| request.trigger == trigger)
     }
     pub fn startup_elapsed(&self) -> Option<Duration> {
-        (self.generation == 1 && self.pending.is_some()).then(|| self.opened_at.elapsed())
+        (self.is_loading(LoadTrigger::Repository)
+            || (self.files.enabled && self.files.opening_repository())
+            || (self.pending.is_some()
+                && (self.incoming.is_some()
+                    || (self.review.head.is_empty() && !self.is_loading(LoadTrigger::Refresh)))))
+        .then(|| self.opened_at.elapsed())
     }
     fn reload_revisions(&mut self, request: ComparisonRequest, cx: &mut Context<Self>) {
+        if request.trigger == LoadTrigger::Repository {
+            self.opened_at = Instant::now();
+            self.workspace.reset(self.mode());
+            self.diff_menu = None;
+        }
         self.picker = None;
         for motion in &mut self.segment_motion {
             motion.set(false);
         }
+        self.editor_warning = None;
+        self.editor_request += 1;
         self.generation += 1;
         let generation = self.generation;
+        let versions = self.comparison_generation.clone();
+        versions.store(generation as u64, Ordering::Release);
+        self.incoming = None;
+        self.syntax.pause();
+        self.hover.deprecations.pause();
+        if request.trigger != LoadTrigger::Refresh {
+            self.hover.cancel_preparation();
+        }
         let root = self.state.repo.clone();
         self.hover.reset();
         self.definition_notice = None;
@@ -693,27 +775,105 @@ impl Viewer {
         if self.saved_ok {
             self.error.clear()
         }
-        let work = cx.background_executor().spawn(async move {
-            git::compare_revisions(&root, &request.source, &request.target, request.pins).map(
-                |review| {
-                    let search = Arc::new(Index::new(&review.files));
-                    (review, search)
-                },
+        let refresh = request.trigger == LoadTrigger::Refresh;
+        let loaded = refresh.then(|| {
+            (
+                self.review.root.clone(),
+                self.review.head.clone(),
+                self.review.base.clone(),
             )
+        });
+        let tree_stage = if self.state.show_whitespace {
+            loading::TreeStage::GitStats
+        } else {
+            loading::TreeStage::WhitespaceAnalyzed
+        };
+        #[cfg(test)]
+        let gate = self.comparison_gate.take();
+        let (send, metadata) = async_channel::bounded(1);
+        cx.spawn(async move |this, cx| {
+            if let Ok(preview) = metadata.recv().await {
+                let _ = this.update(cx, |v, cx| {
+                    if generation == v.generation && v.pending.is_some() {
+                        v.publish_tree(preview, tree_stage, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+        let work = cx.background_spawn(async move {
+            let current = || versions.load(Ordering::Acquire) == generation as u64;
+            let mut review = git::compare_with_progress(
+                git::Comparison {
+                    root: &root,
+                    source: &request.source,
+                    target: &request.target,
+                    pins: request.pins,
+                    loaded: loaded
+                        .as_ref()
+                        .map(|(root, head, base)| (root.as_path(), head.as_str(), base.as_str())),
+                },
+                current,
+                |review, files| {
+                    if tree_stage == loading::TreeStage::GitStats {
+                        let _ = send.try_send(review.tree_snapshot(files));
+                    }
+                },
+            )?;
+            anyhow::ensure!(current(), "Comparison cancelled");
+            if tree_stage == loading::TreeStage::WhitespaceAnalyzed && !review.files.is_empty() {
+                let _ = send.try_send(review.tree_snapshot(&review.files));
+            }
+            drop(send);
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.recv()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Comparison interrupted"))?;
+            }
+            let index = Arc::new(
+                Index::prepare(&mut review.files, current)
+                    .ok_or_else(|| anyhow::anyhow!("Comparison cancelled"))?,
+            );
+            anyhow::ensure!(current(), "Comparison cancelled");
+            Ok::<_, anyhow::Error>((review, index))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 if generation != this.generation {
+                    cx.background_spawn(async move { drop(result) }).detach();
                     return;
                 }
                 this.pending = None;
+
                 match result {
                     Ok((review, index)) => {
-                        this.search_index = index;
-                        this.install_comparison(review, cx);
+                        let preserve = refresh
+                            && review.root == this.review.root
+                            && review.head == this.review.head
+                            && review.base == this.review.base;
+                        if preserve {
+                            this.workspace.reset(this.mode());
+                            // Commit contents are immutable. Keep the measured list and its folds.
+                            this.review.refs = review.refs;
+                            this.review.default_branch = review.default_branch;
+                            this.review.source_worktree = review.source_worktree;
+                            this.schedule_histories(cx);
+                            cx.background_spawn(async move { drop((review.files, index)) })
+                                .detach();
+                            this.schedule_highlights(cx);
+                        } else {
+                            let old = std::mem::replace(&mut this.search_index, index);
+                            cx.background_spawn(async move { drop(old) }).detach();
+                            this.install_comparison(review, cx);
+                        }
                     }
                     Err(e) => {
+                        if this.incoming.take().is_some() {
+                            this.refresh_file_picker(cx);
+                        }
+                        this.schedule_highlights(cx);
                         this.error = format!("{e:#}");
                         if !this.review.root.as_os_str().is_empty()
                             && this.state.repo != this.review.root
@@ -731,11 +891,7 @@ impl Viewer {
     }
     fn install_comparison(&mut self, review: Review, cx: &mut Context<Self>) {
         self.workspace.reset(self.mode());
-        if (&review.root, &review.source, &review.target)
-            != (&self.review.root, &self.review.source, &self.review.target)
-        {
-            self.tree = FileTree::default();
-        }
+        let same_branches = self.same_branches(&review);
         let file_selection = (self.selection, self.selected_diff);
         self.files.diff_selection = Default::default();
         self.diff_menu = None;
@@ -749,7 +905,10 @@ impl Viewer {
         self.check_started.clear();
         self.hover.accept_revision(&review);
         self.previews.reset(&self.review, &review);
-        self.review = review;
+        let previous = std::mem::replace(&mut self.review, review);
+        let tables = self.syntax.reset(self.review.files.len());
+        cx.background_spawn(async move { drop((previous, tables)) })
+            .detach();
         self.schedule_histories(cx);
         self.note_transfers.clear();
         self.note_sizes.clear();
@@ -768,9 +927,20 @@ impl Viewer {
         }
         self.sync_snapshot(cx);
         self.anchors();
-        self.refilter(cx);
-        self.scroll.scroll_to(ListOffset::default());
-        self.save();
+        if let Some(next) = self.incoming.take() {
+            self.install_tree(next, cx);
+        } else {
+            if !same_branches {
+                self.tree = FileTree::default();
+            }
+            self.review_paths = loading::review_paths(&self.review);
+            self.refilter(cx);
+            self.scroll.scroll_to(ListOffset::default());
+        }
+        // Switching revisions in the same repository changes no stored preference.
+        if self.saved_repo != self.state.repo {
+            self.save();
+        }
     }
     pub fn anchors(&mut self) {
         self.anchors = self
@@ -787,31 +957,44 @@ impl Viewer {
             .collect();
         self.note_index = NoteIndex::build(&self.review, &self.state.notes, &self.anchors);
     }
+    fn edit_filter(&mut self, cx: &mut Context<Self>) {
+        let include = self.ui.include.read(cx).value();
+        let exclude = self.ui.exclude.read(cx).value();
+        match Filter::patterns(&include, &exclude, self.state.presets) {
+            Err(e) => self.filter_error = e.to_string(),
+            Ok(filter) => {
+                self.filter_error.clear();
+                self.state.include = include.to_string();
+                self.state.exclude = exclude.to_string();
+                self.apply_filter(filter, cx);
+                let delay = cx.background_executor().timer(Duration::from_millis(250));
+                self.filter_save = Some(cx.spawn(async move |view, cx| {
+                    delay.await;
+                    let _ = view.update(cx, |v, cx| {
+                        v.filter_save = None;
+                        v.save();
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+    }
     pub fn refilter(&mut self, cx: &mut Context<Self>) {
+        match Filter::new(&self.state) {
+            Ok(filter) => self.apply_filter(filter, cx),
+            Err(e) => {
+                self.filter_error = e.to_string();
+                cx.notify();
+            }
+        }
+    }
+    fn apply_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.note_file = None;
         self.note_projection = None;
         self.search_projection = None;
-        match Filter::new(&self.state) {
-            Ok(filter) => {
-                self.filter_error.clear();
-                self.shown = self
-                    .review
-                    .files
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, f)| {
-                        filter.accepts(&f.path)
-                            && (self.state.show_whitespace || f.visible_without_whitespace())
-                            && (self.state.show_reviewed || !self.reviewed.contains(i))
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-            }
-            Err(e) => {
-                self.filter_error = e.to_string();
-                self.shown.clear();
-            }
-        }
+        self.filter_incoming(&filter);
+        (self.shown, self.hidden_indentation) =
+            loading::filtered_files(&self.review, &self.reviewed, &self.state, &filter);
         if !self.files.enabled {
             self.selected_diff = None;
             self.selection = None;
@@ -833,7 +1016,12 @@ impl Viewer {
             self.blame = None;
         }
         self.update_sidebar();
+        self.display_filtered(cx);
+    }
+
+    fn display_filtered(&mut self, cx: &mut Context<Self>) {
         self.rebuild();
+        self.queue_highlights(cx);
         if !self.files.enabled {
             self.search(&self.ui.find.read(cx).value(), false, cx);
         }
@@ -893,12 +1081,15 @@ impl Viewer {
             && (self.shown.contains(&file) || self.note_file == Some(file))
         {
             self.active_file = Some(file);
+            self.schedule_highlights(cx);
             self.reveal_in_tree(file);
-            self.warm_active_hover(cx);
             cx.notify();
         }
     }
     pub fn open_picker(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.is_loading(LoadTrigger::Repository) && !self.incoming_tree_ready(self.mode()) {
+            return;
+        }
         self.cancel_definition();
         self.dismiss_diff_menu(w, cx);
         self.open_swatches = None;
@@ -910,13 +1101,8 @@ impl Viewer {
             self.dismiss_picker(w, cx);
         }
         if self.picker.is_none() {
-            let mut picker = FilePicker::new(w.focused(cx));
-            if self.files.enabled {
-                picker.search_snapshot(self.files.entries(), self.files.tree.matches(), "");
-            } else {
-                picker.search(&self.review.files, &self.shown, "");
-            }
-            self.picker = Some(picker);
+            self.picker = Some(FilePicker::new(w.focused(cx)));
+            self.match_picker("", cx);
             self.set_field(self.ui.quick.clone(), "", w, cx);
         }
         self.ui.quick.update(cx, |s, cx| s.focus(w, cx));
@@ -938,11 +1124,11 @@ impl Viewer {
         }
         w.focus(&self.focus);
         if self.files.enabled {
-            if let Some(entry) = self.files.entries().get(fi) {
+            if let Some(entry) = self.sidebar_snapshot().entries().get(fi) {
                 self.open_snapshot_file(&entry.path.clone(), false, cx);
             }
         } else {
-            self.jump(fi, None, cx);
+            self.select_tree_file(fi, SelectionOrigin::Navigation, cx);
         }
     }
     pub(crate) fn projection(&self, file: usize) -> Option<&crate::whitespace::WhitespaceDiff> {
@@ -1073,6 +1259,14 @@ impl Viewer {
         rows.push(Row::End(file));
     }
     pub fn rebuild(&mut self) {
+        self.update_rows(None);
+    }
+
+    fn rebuild_file(&mut self, file: usize) {
+        self.update_rows(Some(file));
+    }
+
+    fn update_rows(&mut self, changed_file: Option<usize>) {
         self.cancel_definition();
         self.tree_layout += 1;
         self.hover.reset();
@@ -1093,22 +1287,43 @@ impl Viewer {
             offset = px(0.);
         }
         self.reveal_line = None;
-        let mut rows = std::mem::take(&mut self.rows);
-        rows.clear();
-        for &file in crate::navigation::displayed_files(&self.shown, self.note_file).iter() {
-            self.append_file_rows(file, &mut rows);
+        let range = changed_file.map(|file| {
+            self.rows.partition_point(|r| r.file() < file)
+                ..self.rows.partition_point(|r| r.file() <= file)
+        });
+        let mut rows = Vec::new();
+        if let Some(file) = changed_file {
+            if self.shown.binary_search(&file).is_ok() || self.note_file == Some(file) {
+                self.append_file_rows(file, &mut rows);
+            }
+        } else {
+            rows = std::mem::take(&mut self.rows);
+            rows.clear();
+            for &file in crate::navigation::displayed_files(&self.shown, self.note_file).iter() {
+                self.append_file_rows(file, &mut rows);
+            }
         }
-        self.rows = rows;
         self.note_index.add_rows(
-            &mut self.rows,
+            &mut rows,
             self.inline_draft
                 .zip(self.draft.as_ref())
                 .map(|(anchor, (i, _))| (anchor, *i)),
         );
+        if let Some(range) = range {
+            self.scroll.splice(range.clone(), rows.len());
+            self.rows.splice(range, rows);
+            // GPUI preserves the logical offset outside of the replaced range.
+            if anchor.is_some_and(|a| Some(a.file()) != changed_file) && self.inline_draft.is_none()
+            {
+                return;
+            }
+        } else {
+            self.rows = rows;
+            self.scroll.reset(self.rows.len());
+        }
         self.draft_row = self
             .inline_draft
             .and_then(|(file, _, _)| self.rows.iter().position(|r| *r == Row::Draft(file)));
-        self.scroll.reset(self.rows.len());
         if let Some(anchor) = anchor {
             let ix = self
                 .rows
@@ -1140,6 +1355,7 @@ impl Viewer {
             return;
         };
         let previous = self.note_file.replace(file);
+        self.queue_highlights(cx);
         let file_set_changed = previous != Some(file)
             && (!self.shown.contains(&file) || previous.is_some_and(|i| !self.shown.contains(&i)));
         if previous != Some(file) {
@@ -1160,7 +1376,6 @@ impl Viewer {
             self.close_panel(w, cx);
         }
         self.active_file = Some(file);
-        self.warm_active_hover(cx);
         self.reveal_in_tree(file);
         // The overlay measures the sticky header and only scrolls an obscured anchor.
         self.reveal_line = self.rows.iter().position(|row| {
@@ -1169,6 +1384,7 @@ impl Viewer {
         });
         cx.notify();
     }
+    #[cfg(test)]
     pub fn jump(&mut self, fi: usize, li: Option<usize>, cx: &mut Context<Self>) {
         self.jump_from(fi, li, SelectionOrigin::Navigation, cx)
     }
@@ -1182,18 +1398,17 @@ impl Viewer {
         self.cancel_definition();
         self.center_match = None;
         if !self.shown.contains(&fi) && self.note_file != Some(fi) {
-            self.message("This file is hidden by the active filters.", cx);
+            self.warn("This file is hidden by the active filters.", cx);
             return;
         }
         self.active_file = Some(fi);
-        self.warm_active_hover(cx);
         match origin {
             SelectionOrigin::Navigation => self.reveal_in_tree(fi),
             SelectionOrigin::TreeClick => self.tree.follow(None),
         }
         let revealed = li.is_some_and(|line| self.reveal_original(fi, line..line + 1));
         if self.collapsed.remove(&fi) || revealed {
-            self.rebuild()
+            self.rebuild_file(fi)
         }
         let index = self.rows.iter().position(|&row| match (row, li) {
             (Row::Header(f), None) => f == fi,
@@ -1226,7 +1441,7 @@ impl Viewer {
             .projection(fi)
             .and_then(|d| d.unified[first].0.or(d.unified[first].1))
             .unwrap_or(first);
-        self.rebuild();
+        self.rebuild_file(fi);
         if at_gap
             && (removed || matches!(from, git::RevealFrom::Above))
             && let Some(ix) = self.rows.iter().position(
@@ -1258,7 +1473,7 @@ impl Viewer {
                 self.selection_drag = None;
                 self.selection_point.set(None);
             }
-            self.rebuild();
+            self.rebuild_file(file);
             cx.notify();
         }
     }
@@ -1266,7 +1481,7 @@ impl Viewer {
         if !self.collapsed.remove(&i) {
             self.collapsed.insert(i);
         }
-        self.rebuild()
+        self.rebuild_file(i)
     }
     pub fn switch_layout(&mut self, split: bool, cx: &mut Context<Self>) {
         self.state.split = split;
@@ -1286,7 +1501,7 @@ impl Viewer {
     pub fn dock_panel(&self, w: &Window) -> bool {
         let width = w.viewport_size().width;
         let left = if self.sidebar_slide.is_open() {
-            self.sidebar_size(width) + self.state.zoom.px(RESIZE_HANDLE)
+            self.sidebar_size(width) + self.state.zoom.px(PANE_GAP)
         } else {
             self.state.zoom.px(PANE_GAP)
         };
@@ -1302,6 +1517,12 @@ impl Viewer {
         w.set_rem_size(zoom.px(16.));
         self.tree.show_whitespace = self.state.show_whitespace;
         self.tree.set_zoom(zoom);
+        if let Some(next) = &mut self.incoming {
+            next.tree.set_zoom(zoom);
+            if let Some(files) = &mut next.snapshot {
+                files.tree.set_zoom(zoom);
+            }
+        }
         self.files.tree.set_zoom(zoom);
         self.reveal_active_tab(cx);
         for tab in &self.files.tabs {
@@ -1370,7 +1591,7 @@ impl Viewer {
         cx.notify();
     }
     pub fn toggle_panel(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
-        if self.files.enabled && page == Page::Notes {
+        if page == Page::Notes && (self.files.enabled || self.is_loading(LoadTrigger::Repository)) {
             return;
         }
         self.dismiss_diff_menu(w, cx);
@@ -1385,6 +1606,7 @@ impl Viewer {
             self.return_focus = w.focused(cx);
         }
         self.hovered_font = None;
+        self.server_notices.reveal = None;
         self.page = page;
         self.open_swatches = None;
         self.panel_content = page;
@@ -1395,6 +1617,7 @@ impl Viewer {
     }
     pub fn close_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.hovered_font = None;
+        self.server_notices.reveal = None;
         self.page = Page::Review;
         self.open_swatches = None;
         self.panel_slide
@@ -1488,13 +1711,14 @@ impl Viewer {
         .find(|field| field.read(cx).focus_handle(cx).is_focused(w))
     }
     pub fn open_checkout(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.state.repo == path
-            || (self
-                .state
-                .repo
-                .canonicalize()
-                .ok()
-                .is_some_and(|current| Some(current) == path.canonicalize().ok()))
+        if !self.review.root.as_os_str().is_empty()
+            && (self.state.repo == path
+                || (self
+                    .state
+                    .repo
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|current| Some(current) == path.canonicalize().ok())))
         {
             return;
         }
@@ -1658,7 +1882,7 @@ impl Viewer {
     pub fn save_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let comment = self.ui.note.read(cx).value().trim().to_owned();
         if comment.is_empty() {
-            self.message("Enter a review note first.", cx);
+            self.warn("Enter a review note first.", cx);
             return;
         }
         if let Some((index, mut n)) = self.draft.take() {
@@ -1688,7 +1912,7 @@ impl Viewer {
             .map(|(i, n)| n.format(r, self.anchors[i]))
             .collect();
         if notes.is_empty() {
-            self.message("No open notes to copy.", cx);
+            self.warn("No open notes to copy.", cx);
             return;
         }
         let text = format!(
@@ -1738,12 +1962,53 @@ impl Viewer {
         target: crate::editor::EditorTarget,
         cx: &mut Context<Self>,
     ) {
-        let editor = self.state.editor.clone();
+        self.editor_request += 1;
+        self.editor_warning = None;
+        let id = self.editor_request;
         let data_dir = self.data_dir.clone();
-        let label = editor.clone();
-        let pending = cx
-            .background_executor()
-            .spawn(async move { crate::editor::open(&editor, &target, &data_dir) });
+        let line = target.line;
+        let pending = cx.background_spawn(async move { target.destination(&data_dir) });
+        cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            let _ = this.update(cx, |v, cx| {
+                if id != v.editor_request {
+                    return;
+                }
+                match result {
+                    Ok(crate::editor::Destination::Open(path)) => v.open_path(path, line, cx),
+                    Ok(crate::editor::Destination::Choose(choice)) => {
+                        v.editor_warning = Some((choice, line))
+                    }
+                    Err(e) => v.error = format!("Could not locate the reviewed file: {e:#}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_editor_choice(&mut self, snapshot: bool, cx: &mut Context<Self>) {
+        if let Some((choice, line)) = self.editor_warning.take() {
+            self.open_path(
+                if snapshot {
+                    choice.snapshot
+                } else {
+                    choice.local
+                },
+                line,
+                cx,
+            );
+        }
+    }
+
+    fn open_path(&mut self, path: PathBuf, line: usize, cx: &mut Context<Self>) {
+        let label = self.state.editor.clone();
+        let file = crate::editor::OpenFile {
+            editor: label.clone(),
+            path,
+            line,
+        };
+        let pending = cx.background_spawn(async move { crate::editor::open(file) });
         cx.spawn(async move |this, cx| {
             let result = pending.await;
             let _ = this.update(cx, |this, cx| {

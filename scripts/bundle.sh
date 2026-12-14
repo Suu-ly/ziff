@@ -3,9 +3,9 @@ set -eu
 cd "$(dirname "$0")/.."
 cargo build --locked --release
 . ./scripts/app-staging.sh
-stage_app "$PWD/dist/Diffuse.app"
+stage_app "$PWD/dist/Ziff.app"
 mkdir -p "$app/Contents/MacOS"
-install -m 755 target/release/diffuse "$app/Contents/MacOS/Diffuse"
+install -m 755 target/release/ziff "$app/Contents/MacOS/Ziff"
 install -m 644 Info.plist "$app/Contents/Info.plist"
 mkdir -p "$app/Contents/Resources/Font Licenses"
 rsync -a --delete --include='*-LICENSE.txt' --exclude='*' assets/fonts/ "$app/Contents/Resources/Font Licenses/"

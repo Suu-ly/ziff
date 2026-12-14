@@ -2,16 +2,18 @@ use crate::{
     git::{Branch, File, Review, RevisionPins},
     history::Commit,
 };
-use gpui::{FocusHandle, Pixels, ScrollStrategy, Size, px, size};
+use gpui::{FocusHandle, Pixels, ScrollHandle, Size, point, px, size};
 use nucleo_matcher::{
     Config, Matcher, Utf32Str,
     pattern::{AtomKind, CaseMatching, Normalization, Pattern},
 };
 use std::{
     borrow::Cow,
+    cell::Cell,
     cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
+    ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -111,10 +113,18 @@ pub struct FileTree {
     contents: PreparedTree,
     toggled_folders: Arc<HashSet<PathBuf>>,
     initially_closed: bool,
-    pending_reveal: std::cell::Cell<Option<usize>>,
+    pending_reveal: Cell<Option<usize>>,
 }
 
 impl FileTree {
+    pub fn with_folder_state(&self) -> Self {
+        Self {
+            toggled_folders: self.toggled_folders.clone(),
+            initially_closed: self.initially_closed,
+            ..Default::default()
+        }
+    }
+
     pub fn rows(&self) -> &[TreeRow] {
         &self.contents.rows
     }
@@ -147,6 +157,9 @@ impl FileTree {
             self.contents.root.insert(id, &f.path, contribution);
         }
         self.flatten();
+    }
+    pub fn take_contents(&mut self) -> PreparedTree {
+        std::mem::take(&mut self.contents)
     }
     pub fn install(&mut self, contents: PreparedTree) {
         self.pending_reveal.set(None);
@@ -325,17 +338,98 @@ impl PickerKind {
 }
 
 pub struct CommitChoice<'a> {
-    pub index: usize,
     pub commit: &'a Commit,
     pub pinned_sha: Option<&'a str>,
 }
 
+pub type ReviewPaths = Arc<[(PathBuf, Option<PathBuf>)]>;
+
+pub enum Candidates {
+    Snapshot(Arc<[crate::snapshot::Entry]>),
+    Changes(ReviewPaths, Vec<usize>),
+    Branches(Arc<[Branch]>),
+    Commits(Arc<[Commit]>),
+}
+impl Candidates {
+    pub fn rank(self, query: &str, current: impl Fn() -> bool) -> Vec<usize> {
+        match self {
+            Self::Snapshot(entries) => rank_paths(
+                0..entries.len(),
+                query,
+                |i| (&entries[i].path, None),
+                current,
+            ),
+            Self::Changes(paths, shown) => rank_paths(
+                shown.into_iter(),
+                query,
+                |i| (&paths[i].0, paths[i].1.as_deref()),
+                current,
+            ),
+            Self::Branches(refs) => matching_branches(&refs, query, current),
+            Self::Commits(commits) => matching_commits(&commits, query, current),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct PendingMatch {
+    pub token: Arc<()>,
+    pub steps: Vec<isize>,
+    pub enter: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct PickerLayout {
+    pub row_height: Pixels,
+    pub gap: Pixels,
+    pub viewport: Pixels,
+}
+
+impl PickerLayout {
+    pub fn row_top(self, index: usize) -> Pixels {
+        self.gap + self.row_height * index
+    }
+
+    pub fn content_height(self, count: usize) -> Pixels {
+        self.row_top(count) + self.gap
+    }
+
+    fn visible_rows(self, offset: Pixels, count: usize) -> Range<usize> {
+        // GPUI rounds the content and viewport edges independently at layout.
+        let max = (self.content_height(count) - self.viewport).max(px(0.));
+        let offset = offset.clamp(px(0.), max);
+        let top = offset - self.gap;
+        let start = ((top - px(1.)).max(px(0.)) / self.row_height).floor() as usize;
+        let end = ((top + self.viewport + px(1.)) / self.row_height).ceil() as usize;
+        start.min(count)..end.min(count)
+    }
+
+    fn reveal(self, index: usize, offset: Pixels, target: Reveal) -> Pixels {
+        let top = self.row_top(index);
+        let at_top = top - self.gap;
+        let at_bottom = top + self.row_height + self.gap - self.viewport;
+        if at_bottom <= offset && offset <= at_top {
+            return offset;
+        }
+        match target {
+            Reveal::Center => top + (self.row_height - self.viewport) / 2.,
+            Reveal::Nearest => offset.max(at_bottom).min(at_top),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Reveal {
+    Center,
+    Nearest,
+}
+
 pub struct FilePicker {
+    pub pending: Option<PendingMatch>,
     pub edge: crate::motion::ScrollEdge,
     pub kind: PickerKind,
     pub commits: Arc<[Commit]>,
     pub default_results: Arc<[usize]>,
-    pub branch_tip: Option<Commit>,
     pub loading_history: bool,
     pub history_message: Option<String>,
     pub counts: Rc<HashMap<usize, Option<(usize, usize)>>>,
@@ -343,16 +437,18 @@ pub struct FilePicker {
     pub results: Arc<[usize]>,
     pub selected: usize,
     pub return_focus: Option<FocusHandle>,
-    pub scroll: gpui::UniformListScrollHandle,
+    pub scroll: ScrollHandle,
+    last_row_height: Cell<Pixels>,
+    pending_reveal: Cell<Option<Reveal>>,
 }
 
 impl FilePicker {
     pub fn new(return_focus: Option<FocusHandle>) -> Self {
         Self {
+            pending: None,
             kind: PickerKind::Files,
             commits: Default::default(),
             default_results: Default::default(),
-            branch_tip: None,
             loading_history: false,
             history_message: None,
             counts: Default::default(),
@@ -361,133 +457,61 @@ impl FilePicker {
             selected: 0,
             edge: Default::default(),
             return_focus,
-            scroll: gpui::UniformListScrollHandle::new(),
+            scroll: ScrollHandle::new(),
+            last_row_height: Cell::default(),
+            pending_reveal: Cell::default(),
         }
-    }
-    pub fn search(&mut self, files: &[File], shown: &[usize], query: &str) {
-        self.set_results(ranked_files(files, shown, query.trim()));
     }
     pub fn search_branches(&mut self, refs: &[Branch], query: &str) {
-        let query = query.trim();
-        if query.is_empty() {
-            self.set_results((0..refs.len()).collect());
-            return;
-        }
-        let pattern = Pattern::new(
-            query,
-            CaseMatching::Ignore,
-            Normalization::Smart,
-            AtomKind::Fuzzy,
-        );
-        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
-        let mut scratch = Vec::new();
-        // Git supplies each group in recency order. Search only narrows it.
-        let matches = refs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, branch)| {
-                pattern
-                    .score(Utf32Str::new(&branch.name, &mut scratch), &mut matcher)
-                    .map(|_| i)
-            })
-            .collect();
-        self.set_results(matches);
+        self.set_results(matching_branches(refs, query.trim(), || true));
     }
-    // Commit IDs are their history indices. The extra Latest row follows the tip on refresh.
+    // Row zero follows the branch even when found by SHA or subject.
     pub fn commit_choice(&self, id: usize) -> CommitChoice<'_> {
-        let latest = id == self.commits.len();
-        let index = if latest { 0 } else { id };
-        let commit = if latest {
-            self.branch_tip.as_ref().expect("Latest has a resolved tip")
-        } else {
-            &self.commits[index]
-        };
+        let commit = &self.commits[id];
         CommitChoice {
-            index,
             commit,
-            pinned_sha: (!latest).then_some(commit.sha.as_str()),
+            pinned_sha: (id != 0).then_some(commit.sha.as_str()),
         }
     }
 
-    pub fn search_commits(&mut self, query: &str) {
-        let query = query.trim();
-        if query.is_empty() {
-            self.reset_results(self.default_results.clone());
-            return;
-        }
-        let pattern = Pattern::new(
-            query,
-            CaseMatching::Ignore,
-            Normalization::Smart,
-            AtomKind::Fuzzy,
-        );
-        let mut matcher = Matcher::new(Config::DEFAULT);
-        let mut scratch = Vec::new();
-        let mut ranked: Vec<_> = self
-            .commits
-            .iter()
-            .enumerate()
-            .filter_map(|(i, commit)| {
-                let score = [&commit.subject, &commit.author, &commit.sha]
-                    .into_iter()
-                    .filter_map(|text| {
-                        pattern.score(Utf32Str::new(text, &mut scratch), &mut matcher)
-                    })
-                    .max()?;
-                Some((Reverse((commit.sha.starts_with(query), score)), i))
-            })
-            .collect();
-        ranked.sort_unstable();
-        let latest = self.branch_tip.is_some() && "latest".starts_with(&query.to_lowercase());
-        self.set_results(
-            latest
-                .then_some(self.commits.len())
-                .into_iter()
-                .chain(ranked.into_iter().map(|(_, i)| i))
-                .collect(),
-        );
+    pub fn show_all(&mut self) {
+        self.reset_results(self.default_results.clone());
     }
 
-    pub fn search_snapshot(
-        &mut self,
-        entries: &[crate::snapshot::Entry],
-        shown: &[usize],
-        query: &str,
-    ) {
-        self.set_results(rank_paths(shown, query.trim(), |i| {
-            (&entries[i].path, None)
-        }));
-    }
-    fn set_results(&mut self, results: Vec<usize>) {
+    pub fn set_results(&mut self, results: Vec<usize>) {
         self.reset_results(results.into());
     }
     fn reset_results(&mut self, results: Arc<[usize]>) {
+        self.pending = None;
         self.results = results;
         self.selected = 0;
-        self.scroll_handle().set_offset(Default::default());
-        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.scroll.set_offset(Default::default());
+        self.pending_reveal.set(None);
     }
 
-    pub fn scroll_handle(&self) -> gpui::ScrollHandle {
-        self.scroll.0.borrow().base_handle.clone()
+    pub fn select_pinned_commit(&mut self, index: usize) {
+        self.selected = index;
+        self.pending_reveal.set(Some(Reveal::Center));
     }
 
-    // Keep the same logical top row as the picker scales, including a
-    // previously pinned commit far down the list. New queries reset to zero.
-    pub fn scroll_for_height(&self, row_height: Pixels) -> gpui::UniformListScrollHandle {
-        let state = self.scroll.0.borrow();
-        let height = row_height * self.results.len();
-        if let Some(last) = state.last_item_size
-            && last.contents.height > px(0.)
-            && last.contents.height != height
-        {
-            let offset = state.base_handle.offset();
-            state.base_handle.set_offset(gpui::point(
-                offset.x,
-                offset.y * (height / last.contents.height),
-            ));
+    pub fn prepare_viewport(&self, layout: PickerLayout) -> Range<usize> {
+        if layout.viewport <= px(0.) || self.results.is_empty() {
+            return 0..0;
         }
-        self.scroll.clone()
+        // Preserve the logical page through zoom and the entrance animation.
+        let previous = self.last_row_height.replace(layout.row_height);
+        let current = -self.scroll.offset().y;
+        let mut offset = current;
+        if previous > px(0.) && previous != layout.row_height {
+            offset *= layout.row_height / previous;
+        }
+        if let Some(target) = self.pending_reveal.take() {
+            offset = layout.reveal(self.selected, offset, target);
+        }
+        if offset != current {
+            self.scroll.set_offset(point(px(0.), -offset));
+        }
+        layout.visible_rows(offset, self.results.len())
     }
 
     pub fn step(&mut self, delta: isize) {
@@ -496,32 +520,92 @@ impl FilePicker {
             .saturating_add_signed(delta)
             .min(self.results.len().saturating_sub(1));
         if !self.results.is_empty() {
-            let edge = if delta < 0 {
-                ScrollStrategy::Top
-            } else {
-                ScrollStrategy::Bottom
-            };
-            self.scroll.scroll_to_item(self.selected, edge);
+            self.pending_reveal.set(Some(Reveal::Nearest));
         }
     }
 }
 
+fn matching_branches(refs: &[Branch], query: &str, current: impl Fn() -> bool) -> Vec<usize> {
+    if query.is_empty() {
+        return (0..refs.len()).collect();
+    }
+    let pattern = Pattern::new(
+        query,
+        CaseMatching::Ignore,
+        Normalization::Smart,
+        AtomKind::Fuzzy,
+    );
+    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+    let mut scratch = Vec::new();
+    // Git supplies each group in recency order. Search only narrows it.
+    refs.iter()
+        .enumerate()
+        .take_while(|(i, _)| i % 128 != 0 || current())
+        .filter_map(|(i, branch)| {
+            pattern
+                .score(Utf32Str::new(&branch.name, &mut scratch), &mut matcher)
+                .map(|_| i)
+        })
+        .collect()
+}
+
+fn matching_commits(commits: &[Commit], query: &str, current: impl Fn() -> bool) -> Vec<usize> {
+    let pattern = Pattern::new(
+        query,
+        CaseMatching::Ignore,
+        Normalization::Smart,
+        AtomKind::Fuzzy,
+    );
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let mut scratch = Vec::new();
+    let latest = !commits.is_empty() && "latest".starts_with(&query.to_lowercase());
+    let mut ranked: Vec<_> = commits
+        .iter()
+        .enumerate()
+        .skip(usize::from(latest))
+        .take_while(|(i, _)| i % 128 != 0 || current())
+        .filter_map(|(i, commit)| {
+            let score = [&commit.subject, &commit.author, &commit.sha]
+                .into_iter()
+                .filter_map(|text| pattern.score(Utf32Str::new(text, &mut scratch), &mut matcher))
+                .max()?;
+            Some((Reverse((commit.sha.starts_with(query), score)), i))
+        })
+        .collect();
+    if !current() {
+        return Vec::new();
+    }
+    ranked.sort_unstable();
+    latest
+        .then_some(0)
+        .into_iter()
+        .chain(ranked.into_iter().map(|(_, i)| i))
+        .collect()
+}
+
+#[cfg(test)]
 pub fn ranked_files(files: &[File], shown: &[usize], query: &str) -> Vec<usize> {
-    rank_paths(shown, query, |i| {
-        let f = &files[i];
-        (
-            f.path.as_path(),
-            (f.status == 'R').then_some(f.before.as_path()),
-        )
-    })
+    rank_paths(
+        shown.iter().copied(),
+        query,
+        |i| {
+            let f = &files[i];
+            (
+                f.path.as_path(),
+                (f.status == 'R').then_some(f.before.as_path()),
+            )
+        },
+        || true,
+    )
 }
 fn rank_paths<'a>(
-    shown: &[usize],
+    shown: impl Iterator<Item = usize>,
     query: &str,
     paths: impl Fn(usize) -> (&'a Path, Option<&'a Path>),
+    current: impl Fn() -> bool,
 ) -> Vec<usize> {
     if query.is_empty() {
-        return shown.to_vec();
+        return shown.collect();
     }
     let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
     let pattern = Pattern::new(
@@ -543,8 +627,9 @@ fn rank_paths<'a>(
         ))
     };
     let mut hits: Vec<_> = shown
-        .iter()
-        .filter_map(|&i| {
+        .enumerate()
+        .take_while(|(i, _)| i % 128 != 0 || current())
+        .filter_map(|(_, i)| {
             let (path, before) = paths(i);
             let mut rank = score(path);
             if let Some(before) = before {
@@ -553,6 +638,9 @@ fn rank_paths<'a>(
             Some((Reverse(rank?), path, i))
         })
         .collect();
+    if !current() {
+        return Vec::new();
+    }
     hits.sort_unstable();
     hits.into_iter().map(|(_, _, id)| id).collect()
 }

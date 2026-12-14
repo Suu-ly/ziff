@@ -1340,53 +1340,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "diffuse"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel 2.5.0",
- "block2",
- "chrono",
- "git2",
- "globset",
- "gpui",
- "gpui-component",
- "image",
- "markdown",
- "nucleo-matcher",
- "objc2",
- "objc2-app-kit",
- "regex",
- "resvg",
- "rust-embed",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha2 0.10.9",
- "tempfile",
- "toml 0.8.23",
- "tree-sitter",
- "tree-sitter-bash",
- "tree-sitter-css",
- "tree-sitter-go",
- "tree-sitter-highlight",
- "tree-sitter-html",
- "tree-sitter-javascript",
- "tree-sitter-json",
- "tree-sitter-kotlin-ng",
- "tree-sitter-md",
- "tree-sitter-python",
- "tree-sitter-rust",
- "tree-sitter-swift",
- "tree-sitter-typescript",
- "tree-sitter-yaml",
- "unicode-ident",
- "unicode-linebreak",
- "unicode-segmentation",
- "url",
-]
-
-[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8018,6 +7971,54 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "ziff"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-channel 2.5.0",
+ "block2",
+ "chrono",
+ "git2",
+ "globset",
+ "gpui",
+ "gpui-component",
+ "image",
+ "markdown",
+ "nucleo-matcher",
+ "objc2",
+ "objc2-app-kit",
+ "rayon",
+ "regex",
+ "resvg",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml 0.8.23",
+ "tree-sitter",
+ "tree-sitter-bash",
+ "tree-sitter-css",
+ "tree-sitter-go",
+ "tree-sitter-highlight",
+ "tree-sitter-html",
+ "tree-sitter-javascript",
+ "tree-sitter-json",
+ "tree-sitter-kotlin-ng",
+ "tree-sitter-md",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-swift",
+ "tree-sitter-typescript",
+ "tree-sitter-yaml",
+ "unicode-ident",
+ "unicode-linebreak",
+ "unicode-segmentation",
+ "url",
 ]
 
 [[package]]

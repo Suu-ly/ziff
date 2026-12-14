@@ -384,7 +384,7 @@ fn config_output(file: &Path) -> PathBuf {
     if matches!(&*name, "tsconfig.json" | "jsconfig.json") {
         file.with_file_name("tsconfig.json")
     } else {
-        file.with_file_name(format!("tsconfig.diffuse-{name}"))
+        file.with_file_name(format!("tsconfig.ziff-{name}"))
     }
 }
 
