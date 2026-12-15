@@ -117,6 +117,7 @@ pub struct ComparisonRequest {
     pub target: String,
     pub pins: git::RevisionPins,
     pub trigger: LoadTrigger,
+    fetch: Option<(RefSide, git::RemoteBranch)>,
 }
 
 pub struct ColorPickerUi {
@@ -229,6 +230,8 @@ pub struct Viewer {
     pub(crate) comparison_gate: Option<async_channel::Receiver<()>>,
     #[cfg(test)]
     pub(crate) picker_gate: Option<async_channel::Receiver<()>>,
+    #[cfg(test)]
+    pub(crate) discovery_gate: Option<async_channel::Receiver<()>>,
     comparison_generation: Arc<AtomicU64>,
     pub(crate) search_generation: Arc<AtomicU64>,
     pub search_options: Options,
@@ -550,6 +553,8 @@ impl Viewer {
             comparison_gate: None,
             #[cfg(test)]
             picker_gate: None,
+            #[cfg(test)]
+            discovery_gate: None,
             comparison_generation: Default::default(),
             search_generation: Default::default(),
             search_options: Default::default(),
@@ -690,6 +695,7 @@ impl Viewer {
                 source,
                 target,
                 pins: Default::default(),
+                fetch: None,
                 trigger: LoadTrigger::Repository,
             },
             cx,
@@ -708,6 +714,7 @@ impl Viewer {
                 source: self.review.source.clone(),
                 target: self.review.target.clone(),
                 pins: self.review.pins.clone(),
+                fetch: None,
                 trigger: LoadTrigger::Refresh,
             },
             cx,
@@ -803,6 +810,15 @@ impl Viewer {
         .detach();
         let work = cx.background_spawn(async move {
             let current = || versions.load(Ordering::Acquire) == generation as u64;
+            let mut request = request;
+            if let Some((side, remote)) = request.fetch {
+                anyhow::ensure!(current(), "Comparison cancelled");
+                let name = remote.fetch(&root)?;
+                match side {
+                    RefSide::Source => request.source = name,
+                    RefSide::Target => request.target = name,
+                }
+            }
             let mut review = git::compare_with_progress(
                 git::Comparison {
                     root: &root,
@@ -1125,7 +1141,11 @@ impl Viewer {
         w.focus(&self.focus);
         if self.files.enabled {
             if let Some(entry) = self.sidebar_snapshot().entries().get(fi) {
-                self.open_snapshot_file(&entry.path.clone(), false, cx);
+                self.open_snapshot_file(
+                    &entry.path.clone(),
+                    crate::snapshot::OpenMode::Permanent,
+                    cx,
+                );
             }
         } else {
             self.select_tree_file(fi, SelectionOrigin::Navigation, cx);
@@ -1639,15 +1659,28 @@ impl Viewer {
     }
 
     pub fn selected_code(&self) -> Option<String> {
-        if self.files.enabled {
-            return self.selected_file_text();
+        if let Some(file) = self.selected_diff {
+            return if self.files.enabled {
+                Some(
+                    self.files
+                        .text()?
+                        .lines
+                        .iter()
+                        .map(|l| l.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            } else {
+                Some(self.diff_text(file))
+            };
         }
-        self.selected_diff
-            .map(|file| self.diff_text(file))
-            .or_else(|| {
-                let (a, b) = self.selection?;
-                Some(Note::from_range(&self.review, a, b)?.excerpt)
-            })
+        let range = self.selection?;
+        let file = if self.files.enabled {
+            self.files.text()?
+        } else {
+            self.review.files.get(range.0.file)?
+        };
+        crate::selection::selected_text(&file.lines, range)
     }
     fn visible_line_ids(&self, file: usize) -> Vec<usize> {
         let f = &self.review.files[file];

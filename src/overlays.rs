@@ -12,20 +12,12 @@ impl Viewer {
         let active = !self.files.enabled;
         canvas(
             move |viewport, w, cx| {
-                let (sticky, action, endpoint, scroll, reveal, mut cards, backdrop) =
+                let (sticky, endpoint, scroll, reveal, mut cards, backdrop) =
                     view.update(cx, |v, cx| {
                         let cards = v.visible_cards(viewport);
                         let sticky = cards.first().and_then(|card| v.pinned_header(card, w, cx));
                         if !active {
-                            return (
-                                sticky,
-                                None,
-                                None,
-                                v.scroll.clone(),
-                                None,
-                                cards,
-                                v.colors.panel,
-                            );
+                            return (sticky, None, v.scroll.clone(), None, cards, v.colors.panel);
                         }
                         #[cfg(test)]
                         if let Some(frames) = &mut v.tree_frames {
@@ -34,17 +26,15 @@ impl Viewer {
                         v.observe_blame_files(&cards, cx);
                         v.observe_visible_source(&cards, viewport, cx);
                         v.observe_diff_scripts(&cards, cx);
-                        let endpoint = v.selection_point.take();
-                        let action = (endpoint.is_some()
-                            && v.inline_draft.is_none()
-                            && v.picker.is_none()
-                            && v.diff_menu.is_none()
-                            && v.selection_drag.is_none()
-                            && v.selection.is_some_and(|(a, b)| a != b))
-                        .then(|| v.add_note_button(cx).into_any_element());
+                        let endpoint = v.selection_point.take().filter(|_| {
+                            v.inline_draft.is_none()
+                                && v.picker.is_none()
+                                && v.diff_menu.is_none()
+                                && v.selection_drag.is_none()
+                                && v.selection.is_some_and(|(a, b)| a != b)
+                        });
                         (
                             sticky,
-                            action,
                             endpoint,
                             v.scroll.clone(),
                             v.reveal_line.take(),
@@ -92,28 +82,21 @@ impl Viewer {
                         w.request_animation_frame();
                     }
                 }
-                if let (Some(mut action), Some(at)) = (action, endpoint)
-                    && viewport.contains(&at)
-                    && at.y >= content_top
-                {
-                    let natural = action.layout_as_root(
-                        size(AvailableSpace::MaxContent, AvailableSpace::MinContent),
-                        w,
-                        cx,
+                if let Some(at) = endpoint.filter(|p| viewport.contains(p) && p.y >= content_top) {
+                    let bounds = Bounds::from_corners(
+                        point(viewport.left(), content_top),
+                        viewport.bottom_right(),
                     );
-                    let dp = |points: f32| w.rem_size() * (points / 16.);
-                    let above = at.y - natural.height - dp(6.);
-                    let y = if above >= content_top {
-                        above
-                    } else {
-                        at.y + dp(22.)
-                    };
-                    let y = y.min(viewport.bottom() - natural.height).max(content_top);
-                    let x = (at.x + dp(4.))
-                        .min(viewport.right() - natural.width)
-                        .max(viewport.left());
-                    action.prepaint_at(point(x, y), w, cx);
-                    floating = Some(action);
+                    let button =
+                        view.update(cx, |v, cx| v.add_note_button(at, w, cx).into_any_element());
+                    let mut layer = div()
+                        .relative()
+                        .size_full()
+                        .child(button)
+                        .into_any_element();
+                    layer.layout_as_root(bounds.size.map(AvailableSpace::Definite), w, cx);
+                    layer.prepaint_at(bounds.origin, w, cx);
+                    floating = Some(layer);
                 }
                 let draft = prepaint_draft(&view, viewport, w, cx);
                 if active {

@@ -33,7 +33,7 @@ fn repository_switch_stages_the_new_tree_and_rolls_back_in_both_views(
             window.update(|w, cx| {
                 view.update(cx, |v, cx| {
                     v.switch_view(true, w, cx);
-                    v.open_snapshot_file(Path::new("file00.txt"), false, cx);
+                    v.open_snapshot_file(Path::new("file00.txt"), OpenMode::Preview, cx);
                 })
             });
             window.run_until_parked();
@@ -123,7 +123,10 @@ fn repository_switch_stages_the_new_tree_and_rolls_back_in_both_views(
             if files {
                 assert_eq!(v.files.tab().unwrap().path, Path::new("file02.txt"));
                 assert!(v.files.text().is_some());
-                assert_eq!(v.files.tabs.len(), 1);
+                // Quick Open kept file01. The sidebar added a preview beside it.
+                assert_eq!(v.files.tabs.len(), 2);
+                assert_eq!(v.files.tabs[0].path, Path::new("file01.txt"));
+                assert_eq!(v.files.preview_tab, Some(v.files.tabs[1].id));
             } else {
                 assert_eq!(v.active_file, Some(2));
             }
@@ -147,7 +150,11 @@ fn automatic_tree_selection_centers_only_clipped_rows(cx: &mut gpui::TestAppCont
             cx.update(|_, cx| {
                 view.update(cx, |v, cx| {
                     if files {
-                        v.open_snapshot_file(Path::new(&format!("file{id:02}.txt")), false, cx);
+                        v.open_snapshot_file(
+                            Path::new(&format!("file{id:02}.txt")),
+                            OpenMode::Preview,
+                            cx,
+                        );
                     } else {
                         v.jump(id, None, cx);
                     }
@@ -313,7 +320,7 @@ fn animation_settings_settle_running_motion_and_persist(cx: &mut gpui::TestAppCo
             v.close_panel(w, cx);
             v.close_find(w, cx);
             assert_eq!((v.panel_slide.value(), v.find_slide.value()), (0., 0.));
-            v.open_snapshot_file(Path::new("file00.txt"), false, cx);
+            v.open_snapshot_file(Path::new("file00.txt"), OpenMode::Permanent, cx);
         })
     });
     cx.run_until_parked();
@@ -703,7 +710,7 @@ fn find_seeds_only_from_selected_code_in_both_views(cx: &mut gpui::TestAppContex
             advance_animation(cx, 500);
             cx.update(|_, cx| {
                 view.update(cx, |v, cx| {
-                    v.open_snapshot_file(Path::new("file00.txt"), false, cx)
+                    v.open_snapshot_file(Path::new("file00.txt"), OpenMode::Preview, cx)
                 })
             });
             cx.run_until_parked();
@@ -969,7 +976,7 @@ fn definition_warnings_share_a_three_second_pill(cx: &mut gpui::TestAppContext) 
             cx.run_until_parked();
             cx.update(|_, cx| {
                 view.update(cx, |v, cx| {
-                    v.open_snapshot_file(Path::new("file00.txt"), false, cx);
+                    v.open_snapshot_file(Path::new("file00.txt"), OpenMode::Preview, cx);
                     v.review.source_worktree = Some(repo.path().to_owned());
                 })
             });

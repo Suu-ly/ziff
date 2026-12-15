@@ -1,0 +1,497 @@
+use super::*;
+use crate::navigation::{PickerKind, RefSide};
+use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, VisualTestContext, point, px, size};
+
+fn click_count(
+    cx: &mut VisualTestContext,
+    position: gpui::Point<gpui::Pixels>,
+    click_count: usize,
+) {
+    cx.simulate_event(MouseDownEvent {
+        position,
+        button: MouseButton::Left,
+        click_count,
+        ..Default::default()
+    });
+    cx.simulate_event(MouseUpEvent {
+        position,
+        button: MouseButton::Left,
+        click_count,
+        ..Default::default()
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn preview_tabs_promote_in_place_and_close_to_empty_file_view(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(4);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, WORKSPACE_MS);
+    let click = |cx: &mut VisualTestContext, id: &'static str, count| {
+        let at = cx.debug_bounds(id).expect(id).center();
+        click_count(cx, at, count);
+    };
+    click(cx, "tracked-0", 1);
+    let first = cx.update(|_, cx| {
+        let files = &view.read(cx).files;
+        assert_eq!(files.preview_tab, Some(files.tabs[0].id));
+        assert!(view.read(cx).file_tabs.read(cx).label_is_italic(0));
+        files.tabs[0].id
+    });
+    click(cx, "tracked-1", 1);
+    let second = cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files.tabs.len(), 1);
+        assert!(v.files.tab_index(first).is_none());
+        v.files.preview_tab.unwrap()
+    });
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, WORKSPACE_MS);
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, WORKSPACE_MS);
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).files.preview_tab),
+        Some(second)
+    );
+    cx.simulate_keystrokes("cmd-w");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.files.enabled && v.files.tabs.is_empty());
+        assert!(v.files.preview_tab.is_none());
+    });
+    cx.simulate_keystrokes("cmd-w");
+    advance_animation(cx, WORKSPACE_MS);
+    assert!(!cx.update(|_, cx| view.read(cx).files.enabled));
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, WORKSPACE_MS);
+    assert!(cx.update(|_, cx| view.read(cx).files.tab().is_none()));
+    click(cx, "tracked-0", 1);
+    click(cx, "code-0-8-source", 3);
+    let (original, document) = cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let Some(crate::snapshot::Document::Text(file, _)) = &v.files.tab().unwrap().document
+            else {
+                panic!("Expected a loaded preview")
+            };
+            v.document_scroll().scroll_to(gpui::ListOffset {
+                item_ix: 6,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+            (v.files.preview_tab.unwrap(), file.clone())
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "tracked-0", 2);
+    cx.update(|w, cx| {
+        let v = view.read(cx);
+        assert!(v.focus.is_focused(w));
+        assert_eq!(v.files.tab().unwrap().id, original);
+        assert!(std::ptr::eq(document.as_ref(), v.files.text().unwrap()));
+        assert_eq!(v.document_scroll().logical_scroll_top().item_ix, 6);
+        assert_eq!(v.selected_code().as_deref(), Some("first\n"));
+        assert!(!v.file_tabs.read(cx).label_is_italic(0));
+        assert!(v.files.preview_tab.is_none());
+    });
+    click(cx, "tracked-1", 1);
+    click(cx, "tracked-0", 1);
+    click(cx, "tracked-2", 1);
+    let at = cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files.tabs.len(), 2);
+        assert_eq!(v.files.tabs[0].id, original);
+        assert_eq!(v.files.tabs[1].path, Path::new("file02.txt"));
+        let scroll = &v.file_tabs.read(cx).scroll;
+        scroll.bounds_for_item(1).unwrap().center() + scroll.offset()
+    });
+    click_count(cx, at, 1);
+    click_count(cx, at, 2);
+    assert!(cx.update(|_, cx| view.read(cx).files.preview_tab.is_none()));
+    click(cx, "tracked-3", 1);
+    cx.simulate_keystrokes("cmd-p");
+    cx.simulate_input("file03");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files.tabs.len(), 3);
+        assert!(v.files.preview_tab.is_none());
+    });
+    cx.simulate_keystrokes("cmd-w cmd-w cmd-w");
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).files.enabled && view.read(cx).files.tabs.is_empty()));
+    cx.simulate_keystrokes("cmd-w");
+    assert!(!cx.update(|_, cx| view.read(cx).files.enabled));
+}
+
+#[gpui::test]
+fn picker_messages_share_the_input_origin(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(510.), px(720.)));
+    for (kind, files, step) in [
+        (PickerKind::Branch(RefSide::Target), false, -1),
+        (PickerKind::Commit(RefSide::Source), false, 0),
+        (PickerKind::Files, false, 1),
+        (PickerKind::Files, true, 1),
+    ] {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.change_zoom(step, w, cx);
+                v.switch_view(files, w, cx);
+                if kind == PickerKind::Files {
+                    v.open_picker(w, cx)
+                } else {
+                    v.pick_revision(kind, w, cx)
+                }
+            })
+        });
+        advance_animation(cx, WORKSPACE_MS);
+        let x = cx.debug_bounds("Picker placeholder").unwrap().left();
+        cx.simulate_input("no-candidate-for-this-query");
+        cx.run_until_parked();
+        let message = cx.debug_bounds("Picker message").expect("empty state");
+        assert!(
+            (message.left() - x).abs() <= px(1.),
+            "{kind:?} at {x:?} vs {message:?}"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    }
+}
+
+fn remote_fixture() -> (tempfile::TempDir, tempfile::TempDir) {
+    let upstream = panels::comparison(1);
+    let local = tempfile::tempdir().unwrap();
+    let path = upstream.path().to_str().unwrap();
+    run(
+        local.path(),
+        &["clone", "-q", "--single-branch", "-b", "main", path, "."],
+    );
+    run(upstream.path(), &["branch", "team/published", "topic"]);
+    run(upstream.path(), &["branch", "team/other", "topic"]);
+    (upstream, local)
+}
+
+#[test]
+fn remote_discovery_respects_tracking_refs_and_only_fetches_the_selected_head() {
+    let (upstream, local) = remote_fixture();
+    let root = local.path();
+    run(
+        root,
+        &["remote", "add", "mirror", upstream.path().to_str().unwrap()],
+    );
+    run(
+        root,
+        &[
+            "remote",
+            "add",
+            "offline",
+            root.join("missing").to_str().unwrap(),
+        ],
+    );
+    let refs = git::compare(root, "main", "main").unwrap().refs;
+    let known = refs.len();
+    let discovery = git::discover_branches(root, refs).unwrap();
+    assert_eq!(discovery.failed, ["offline"]);
+    let added = &discovery.branches[known..];
+    assert_eq!(
+        added.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        [
+            "mirror/main",
+            "mirror/team/other",
+            "mirror/team/published",
+            "mirror/topic",
+            "origin/team/other",
+            "origin/team/published",
+            "origin/topic"
+        ]
+    );
+    let list = || {
+        String::from_utf8(
+            git::git(
+                root,
+                &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let before = list();
+    assert!(!before.contains("team/"));
+    let branch = added
+        .iter()
+        .find(|r| r.name == "origin/team/published")
+        .unwrap();
+    assert_eq!(
+        branch.fetch.as_ref().unwrap().fetch(root).unwrap(),
+        branch.name
+    );
+    assert_eq!(
+        list(),
+        format!("{before}refs/remotes/origin/team/published\n")
+    );
+    assert_eq!(
+        git::git(root, &["symbolic-ref", "--short", "HEAD"]).unwrap(),
+        b"main\n"
+    );
+    assert_eq!(
+        git::git(root, &["config", "remote.origin.fetch"]).unwrap(),
+        b"+refs/heads/main:refs/remotes/origin/main\n"
+    );
+    assert!(
+        git::git(root, &["status", "--porcelain"])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[gpui::test]
+fn remote_branch_results_follow_the_open_picker_and_preserve_review_on_failure(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (upstream, local) = remote_fixture();
+    for i in 0..12 {
+        run(local.path(), &["branch", &format!("local-{i:02}")]);
+    }
+    let (_data, view, cx) = open_view(&local, cx);
+    let open = |cx: &mut VisualTestContext, side| {
+        let (release, gate) = async_channel::bounded(1);
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.discovery_gate = Some(gate);
+                v.pick_revision(PickerKind::Branch(side), w, cx);
+            })
+        });
+        cx.run_until_parked();
+        release
+    };
+    let old = open(cx, RefSide::Target);
+    assert!(cx.debug_bounds("Branch discovery spinner").is_some());
+    cx.simulate_keystrokes("escape");
+    let latest = open(cx, RefSide::Source);
+    old.try_send(()).unwrap();
+    advance_animation(cx, 150);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        let p = v.picker.as_ref().unwrap();
+        assert!(p.discovering.is_some());
+        assert_eq!(p.results.len(), v.review.refs.len());
+    });
+    cx.simulate_input("l");
+    cx.run_until_parked();
+    for _ in 0..10 {
+        cx.simulate_keystrokes("down");
+    }
+    cx.run_until_parked();
+    let page = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let p = view.read(cx).picker.as_ref().unwrap();
+            (p.results[p.selected], p.scroll.offset())
+        })
+    };
+    let before = page(cx);
+    latest.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(page(cx), before);
+    cx.simulate_keystrokes("escape");
+    let release = open(cx, RefSide::Source);
+    cx.simulate_input("team/published");
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).picker.as_ref().unwrap().results.is_empty()));
+    cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.review.pins.target = Some(v.review.head.clone());
+        })
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).picker.is_some()));
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    let previous = cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.review.source, "origin/team/published", "{}", v.error);
+        assert_eq!(v.review.pins.target.as_ref(), Some(&v.review.base));
+        assert_eq!(v.review.files.len(), 1);
+        (v.review.head.clone(), v.review.target.clone())
+    });
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.pick_revision(PickerKind::Commit(RefSide::Source), w, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let picker = view.read(cx).picker.as_ref().unwrap();
+        assert_eq!(picker.commits[0].sha, previous.0);
+    });
+    cx.simulate_keystrokes("escape");
+    let release = open(cx, RefSide::Target);
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    run(upstream.path(), &["branch", "-D", "team/other"]);
+    cx.simulate_input("team/other");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.error.contains("Could not fetch"), "{}", v.error);
+        assert_eq!(v.review.head, previous.0);
+        assert_eq!(v.review.target, previous.1);
+        assert!(v.review.pins.target.is_some());
+    });
+}
+
+#[gpui::test]
+fn whole_lines_and_revisions_follow_the_clicked_side(cx: &mut gpui::TestAppContext) {
+    let repo = repository();
+    let root = repo.path();
+    let common = (1..40).map(|i| format!("shared {i}\n")).collect::<String>();
+    let long = format!("  λ🙂{}\n", "word ".repeat(42));
+    let old = format!("removed\n\nsecond\n{common}before");
+    let new = format!("{long}\nsecond\n{common}after\n");
+    fs::write(root.join("code.txt"), &old).unwrap();
+    commit(root, "before");
+    run(root, &["switch", "-qc", "feature"]);
+    fs::write(root.join("code.txt"), &new).unwrap();
+    commit(root, "after");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let position = |cx: &mut VisualTestContext, side: Side, number: usize| {
+        let id = cx.update(|_, cx| {
+            view.read(cx)
+                .code_file(0)
+                .lines
+                .iter()
+                .position(|l| side.number(l) == Some(number))
+                .unwrap()
+        });
+        let key = Box::leak(format!("code-0-{id}-{}", side.label()).into_boxed_str());
+        let bounds = cx
+            .debug_bounds(key)
+            .unwrap_or_else(|| panic!("missing {key}"));
+        point(bounds.left() + px(3.), bounds.center().y)
+    };
+    let copy = |cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes("cmd-c");
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap())
+    };
+    for (split, files) in [(true, false), (false, false), (false, true)] {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                if !v.state.show_whitespace {
+                    v.toggle_whitespace(cx);
+                }
+                v.switch_layout(split, cx);
+                if files {
+                    v.switch_view(true, w, cx);
+                    v.open_snapshot_file(Path::new("code.txt"), OpenMode::Preview, cx);
+                } else {
+                    assert!(
+                        v.rows
+                            .iter()
+                            .any(|r| matches!(r, crate::viewer::Row::Gap(..)))
+                    );
+                }
+            })
+        });
+        advance_animation(cx, WORKSPACE_MS);
+        let first = position(cx, Side::Source, 1);
+        let blank = position(cx, Side::Source, 2);
+        let third = position(cx, Side::Source, 3);
+        click_count(cx, first, 3);
+        assert_eq!(copy(cx), long);
+        if !files {
+            cx.update(|_, cx| {
+                let v = view.read(cx);
+                let (a, b) = v.selection.unwrap();
+                let note = Note::from_range(&v.review, a, b).unwrap();
+                assert_eq!(
+                    (note.first, note.last, note.end_col),
+                    (1, 1, long.len() - 1)
+                );
+                assert_eq!(note.excerpt, long.trim_end_matches('\n'));
+            });
+        }
+        click_count(cx, blank, 3);
+        assert_eq!(copy(cx), "\n");
+        if !files {
+            cx.update(|_, cx| {
+                let v = view.read(cx);
+                let (a, b) = v.selection.unwrap();
+                let note = Note::from_range(&v.review, a, b).unwrap();
+                assert_eq!((note.first, note.last, note.end_col), (2, 2, 0));
+            });
+        }
+        for (start, end) in [(first, third), (third, first)] {
+            cx.simulate_event(MouseDownEvent {
+                position: start,
+                button: MouseButton::Left,
+                click_count: 3,
+                ..Default::default()
+            });
+            cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            assert_eq!(copy(cx), format!("{long}\nsecond\n"));
+        }
+        if !files {
+            let base = position(cx, Side::Base, 1);
+            click_count(cx, base, 4);
+            assert_eq!(copy(cx), old);
+            cx.simulate_keystrokes("cmd-a");
+            assert_eq!(copy(cx), cx.update(|_, cx| view.read(cx).diff_text(0)));
+            click_count(cx, third, 5);
+            assert_eq!(copy(cx), new);
+        }
+        click_count(cx, first, 4);
+        assert_eq!(copy(cx), new);
+        if split {
+            // Searching the entire selection reveals the fold. Exercise both layouts first.
+            cx.simulate_keystrokes("escape");
+            continue;
+        }
+        cx.simulate_keystrokes("cmd-f");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.ui.find.read(cx).value().as_str(), new);
+            assert_eq!(v.hits.len(), 1);
+        });
+        cx.simulate_keystrokes("escape escape");
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn note_action_uses_the_panel_entrance(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let pos = cx.debug_bounds("code-0-2-source").unwrap().center();
+    let bounds = |cx: &mut VisualTestContext| cx.debug_bounds("Add note").unwrap();
+    click_count(cx, pos, 3);
+    let start = bounds(cx);
+    advance_animation(cx, 75);
+    let mid = bounds(cx);
+    advance_animation(cx, 75);
+    let end = bounds(cx);
+    assert!(start.size.width < mid.size.width && mid.size.width <= end.size.width);
+    assert!((start.size.width - end.size.width * 0.97).abs() <= px(1.5));
+    advance_animation(cx, 180);
+    assert_eq!(bounds(cx), end);
+    assert!(cx.debug_bounds("Diff pane").unwrap().contains(&end.origin));
+    click_count(cx, pos, 1);
+    click_count(cx, pos, 3);
+    assert_eq!(bounds(cx), start);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.toggle_animation(crate::store::Animation::Floating, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(bounds(cx), end);
+    click_count(cx, end.center(), 1);
+    assert!(cx.update(|_, cx| view.read(cx).draft.is_some()));
+}

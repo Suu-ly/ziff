@@ -129,6 +129,7 @@ impl Document {
             lines: (0..block.rows.len())
                 .map(|i| Line {
                     text: git::LineText::slice(block.text.clone(), block.range(i)),
+                    has_newline: i + 1 < block.rows.len(),
                     kind: Kind::Context,
                     new: Some(i + 1),
                     old: None,
@@ -315,6 +316,12 @@ pub struct Selection {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TabId(pub usize);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OpenMode {
+    Preview,
+    Permanent,
+}
+
 // A definition can point to a tab that Files is still loading. Share the
 // background read, highlighted file and search index for the lifetime of that load.
 #[derive(Clone)]
@@ -355,6 +362,21 @@ pub struct Tab {
 }
 
 impl Tab {
+    pub fn text(&self) -> Option<&File> {
+        if self.preview().is_some() {
+            return None;
+        }
+        match self.document.as_ref()? {
+            Document::Text(file, _) => Some(file),
+            Document::Binary | Document::Message(_) | Document::Error(_) => None,
+        }
+    }
+    pub fn tokens(&self, line: usize) -> &[(std::ops::Range<usize>, usize)] {
+        match &self.document {
+            Some(Document::Text(_, data)) => data.tokens(line),
+            _ => &[],
+        }
+    }
     pub fn preview(&self) -> Option<Blob> {
         self.image.filter(|blob| !blob.svg() || !self.show_text)
     }
@@ -399,6 +421,7 @@ pub struct Workspace {
     pub tree_edge: ScrollEdge,
     pub tabs: Vec<Tab>,
     pub active: Option<usize>,
+    pub preview_tab: Option<TabId>,
     next_tab_id: usize,
     tab_indices: HashMap<TabId, usize>,
     tab_paths: HashMap<PathBuf, TabId>,
@@ -421,6 +444,7 @@ impl Default for Workspace {
             tree_edge: Default::default(),
             tabs: Vec::new(),
             active: None,
+            preview_tab: None,
             next_tab_id: 0,
             tab_indices: HashMap::new(),
             tab_paths: HashMap::new(),
@@ -472,6 +496,9 @@ impl Workspace {
         self.tab_indices.clear();
         self.tab_indices
             .extend(self.tabs.iter().enumerate().map(|(ix, t)| (t.id, ix)));
+        self.preview_tab = self
+            .preview_tab
+            .filter(|id| self.tab_indices.contains_key(id));
         self.tab_paths
             .retain(|_, id| self.tab_indices.contains_key(id));
     }
@@ -482,14 +509,7 @@ impl Workspace {
         self.tabs.get_mut(self.active?)
     }
     pub fn text(&self) -> Option<&File> {
-        let tab = self.tab()?;
-        if tab.preview().is_some() {
-            return None;
-        }
-        match tab.document.as_ref()? {
-            Document::Text(file, _) => Some(file),
-            Document::Binary | Document::Message(_) | Document::Error(_) => None,
-        }
+        self.tab()?.text()
     }
     pub(crate) fn highlight_table(&self) -> Option<&crate::syntax::HighlightTable> {
         match self.tab()?.document.as_ref()? {
@@ -498,28 +518,38 @@ impl Workspace {
         }
     }
     pub fn tokens(&self, line: usize) -> &[(std::ops::Range<usize>, usize)] {
-        match self.tab().and_then(|t| t.document.as_ref()) {
-            Some(Document::Text(_, data)) => data.tokens(line),
-            _ => &[],
-        }
+        self.tab().map_or(&[], |tab| tab.tokens(line))
     }
     pub fn activate(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active = Some(index);
         }
     }
-    pub fn open_new(&mut self, path: &Path, append: bool, focus: FocusHandle) {
+    pub fn promote(&mut self, id: TabId) -> bool {
+        if self.preview_tab != Some(id) {
+            return false;
+        }
+        self.preview_tab = None;
+        true
+    }
+
+    /// Return the ID displaced from the preview slot for image player cleanup.
+    pub fn open_new(&mut self, path: &Path, mode: OpenMode, focus: FocusHandle) -> Option<TabId> {
         if let Some(i) = self.tab_for_path(path) {
+            if mode == OpenMode::Permanent {
+                self.promote(self.tabs[i].id);
+            }
             self.activate(i);
-            return;
+            return None;
         }
         let id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
-        let Some(entry) = self.entry(path) else {
-            return;
+        let tab = Tab::new(id, self.entry(path)?, focus);
+        let replaced = match mode {
+            OpenMode::Preview => self.preview_tab.replace(id),
+            OpenMode::Permanent => None,
         };
-        let tab = Tab::new(id, entry, focus);
-        let index = if let Some(i) = self.active.filter(|_| !append) {
+        let index = if let Some(i) = replaced.and_then(|id| self.tab_index(id)) {
             self.tab_indices.remove(&self.tabs[i].id);
             self.tab_paths.remove(&self.tabs[i].path);
             self.tabs[i] = tab;
@@ -531,6 +561,7 @@ impl Workspace {
         self.tab_indices.insert(id, index);
         self.tab_paths.insert(path.to_owned(), id);
         self.activate(index);
+        replaced
     }
     pub fn request_document(&self, path: &Path) -> Option<DocumentRequest> {
         self.listing_data.request(path)
@@ -619,6 +650,7 @@ impl Workspace {
             .is_some_and(|(root, _)| root != &revision.0)
         {
             self.tabs.clear();
+            self.preview_tab = None;
             self.tab_indices.clear();
             self.tab_paths.clear();
             self.active = None;
@@ -676,13 +708,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn preview_identity_survives_promotion_during_load_and_revision_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let focus = || cx.update(|cx| cx.focus_handle());
+        let mut files = Workspace::default();
+        files.begin_listing(("repo".into(), "one".into()));
+        files.accept(listing(&["a", "b", "c"]));
+        files.open_new(Path::new("a"), OpenMode::Preview, focus());
+        let (loading, _) = files.start_load().unwrap();
+        files.open_new(Path::new("a"), OpenMode::Permanent, focus());
+        assert_eq!(files.preview_tab, None);
+        assert_eq!(files.finish_load(loading, Document::Binary), Some(0));
+        files.open_new(Path::new("b"), OpenMode::Preview, focus());
+        files.activate(0);
+        files.open_new(Path::new("c"), OpenMode::Preview, focus());
+        assert_eq!(files.tabs.len(), 2);
+        assert_eq!(files.tabs[0].id, loading.id);
+        let id = files.tabs[1].id;
+        files.begin_listing(("repo".into(), "two".into()));
+        files.accept(listing(&["c"]));
+        assert_eq!(files.preview_tab, Some(id));
+        assert_eq!(files.tab_index(id), Some(0));
+        files.begin_listing(("repo".into(), "three".into()));
+        files.accept(listing(&["a"]));
+        assert!(files.preview_tab.is_none());
+        files.open_new(Path::new("a"), OpenMode::Preview, focus());
+        files.begin_listing(("other".into(), "one".into()));
+        assert!(files.preview_tab.is_none());
+    }
+
+    #[gpui::test]
     fn loads_follow_tab_identity_across_replacement_and_close(cx: &mut gpui::TestAppContext) {
         let mut files = Workspace::default();
         files.accept(listing(&["a/same.rs", "b/same.rs", "c.rs"]));
         let focus = || cx.update(|cx| cx.focus_handle());
-        files.open_new(Path::new("a/same.rs"), true, focus());
+        files.open_new(Path::new("a/same.rs"), OpenMode::Preview, focus());
         let (first, _) = files.start_load().unwrap();
-        files.open_new(Path::new("b/same.rs"), true, focus());
+        files.open_new(Path::new("b/same.rs"), OpenMode::Permanent, focus());
         let (second, entry) = files.start_load().unwrap();
         let for_definition = files.request_document(Path::new("b/same.rs")).unwrap();
         assert!(Arc::ptr_eq(&entry.result, &for_definition.result));
@@ -690,7 +753,7 @@ mod tests {
 
         files.activate(0);
         assert_eq!(files.tab().unwrap().id, first.id);
-        files.open_new(Path::new("c.rs"), false, focus());
+        files.open_new(Path::new("c.rs"), OpenMode::Preview, focus());
         assert_eq!(files.tabs.len(), 2);
         assert_eq!(files.tab_for_path(Path::new("a/same.rs")), None);
         assert_eq!(files.tab_for_path(Path::new("c.rs")), Some(0));
@@ -704,7 +767,7 @@ mod tests {
         assert_eq!(files.tab_for_path(Path::new("c.rs")), None);
         assert_eq!(files.finish_load(second, Document::Binary), Some(0));
 
-        files.open_new(Path::new("c.rs"), true, focus());
+        files.open_new(Path::new("c.rs"), OpenMode::Permanent, focus());
         assert_ne!(files.tab().unwrap().id, replaced.id);
         assert_eq!(files.finish_load(replaced, Document::Binary), None);
         assert!(files.tab().unwrap().document.is_none());
@@ -716,7 +779,11 @@ mod tests {
         files.begin_listing(("repo".into(), "old".into()));
         files.accept(listing(&["a/same.rs", "b/same.rs"]));
         for path in ["a/same.rs", "b/same.rs"] {
-            files.open_new(Path::new(path), true, cx.update(|cx| cx.focus_handle()));
+            files.open_new(
+                Path::new(path),
+                OpenMode::Permanent,
+                cx.update(|cx| cx.focus_handle()),
+            );
         }
         let (old, prior) = files.start_load().unwrap();
         files.begin_listing(("repo".into(), "new".into()));

@@ -8,6 +8,7 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(crate) enum TabEvent {
     Activate(TabId),
+    Promote(TabId),
     Close(TabId),
 }
 
@@ -39,6 +40,7 @@ impl TabHeader {
 pub(crate) struct FileTabStrip {
     tabs: Vec<TabHeader>,
     active: Option<usize>,
+    preview: Option<TabId>,
     colors: Palette,
     pub(crate) focus: FocusHandle,
     pub(crate) scroll: ScrollHandle,
@@ -54,6 +56,7 @@ impl FileTabStrip {
         Self {
             tabs: Vec::new(),
             active: None,
+            preview: None,
             colors,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -80,6 +83,7 @@ impl FileTabStrip {
                 .remove(&tab.id)
                 .unwrap_or_else(|| TabHeader::new(tab))
         }));
+        self.preview = files.preview_tab;
         self.activate(files.active, cx);
     }
 
@@ -165,6 +169,25 @@ impl Render for FileTabStrip {
 }
 
 impl FileTabStrip {
+    fn tab_label(&self, tab: &TabHeader) -> Div {
+        label(tab.name.clone(), self.colors.text)
+            .when(self.preview == Some(tab.id), |l| l.italic())
+            .debug_selector(|| format!("tab-label-{}", tab.hint))
+            .ml_1()
+            .line_height(dp(16.))
+            .whitespace_nowrap()
+            .text_size(dp(12.))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn label_is_italic(&self, index: usize) -> bool {
+        self.tab_label(&self.tabs[index])
+            .text_style()
+            .as_ref()
+            .and_then(|style| style.font_style)
+            == Some(FontStyle::Italic)
+    }
+
     fn file_tab(
         &self,
         tab: &TabHeader,
@@ -214,18 +237,15 @@ impl FileTabStrip {
                     .flex_shrink_0()
                     .debug_selector(|| format!("tab-icon-{}", tab.hint)),
             )
-            .child(
-                label(tab.name.clone(), p.text)
-                    .debug_selector(|| format!("tab-label-{}", tab.hint))
-                    .ml_1()
-                    .line_height(dp(16.))
-                    .whitespace_nowrap()
-                    .text_size(dp(12.)),
-            )
+            .child(self.tab_label(tab))
             .child(close)
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx))
-            .on_click(cx.listener(move |_, _, _, cx| {
-                cx.emit(TabEvent::Activate(id));
+            .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                cx.emit(if event.click_count() > 1 {
+                    TabEvent::Promote(id)
+                } else {
+                    TabEvent::Activate(id)
+                });
             }))
     }
 }

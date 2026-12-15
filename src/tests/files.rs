@@ -438,7 +438,7 @@ fn check_indent_guides(cx: &mut gpui::TestAppContext, files: bool) {
         view.update(cx, |v, cx| {
             if files {
                 v.switch_view(true, w, cx);
-                v.open_snapshot_file(Path::new("src/a.rs"), true, cx);
+                v.open_snapshot_file(Path::new("src/a.rs"), OpenMode::Permanent, cx);
                 v.files.tree.toggle(Path::new("src/nested"));
             } else {
                 v.jump(0, None, cx);
@@ -534,7 +534,7 @@ fn slow_highlighting_keeps_the_same_readable_document(cx: &mut gpui::TestAppCont
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.highlight_gate = Some(gate);
-            v.open_snapshot_file(path, true, cx);
+            v.open_snapshot_file(path, OpenMode::Permanent, cx);
         })
     });
     cx.run_until_parked();
@@ -850,7 +850,8 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
     );
     click(cx, "close-a/same.rs", false);
     assert!(cx.update(|_, cx| view.read(cx).files.tab().is_none()));
-    click(cx, "tracked-0", false);
+    // Both tabs are permanent for the close-to-empty keyboard checks.
+    click(cx, "tracked-0", true);
     click(cx, "folder-b", false);
     click(cx, "tracked-1", true);
     click(cx, "tracked-0", false);
@@ -996,6 +997,9 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
         let find = cx.debug_bounds("Open Find").unwrap();
         assert!(strip.right() <= find.left() && find.right() <= px(width));
     }
+    // Quick Open added a permanent third tab. Return to the original file.
+    cx.simulate_keystrokes("cmd-1");
+    cx.run_until_parked();
     click(cx, "code-0-1-source", false);
     cx.run_until_parked();
     assert_eq!(
@@ -1104,6 +1108,7 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
             v.close_file_tab(v.files.active.unwrap(), w, cx);
+            v.open_snapshot_file(Path::new("a/same.rs"), OpenMode::Permanent, cx);
             v.reload("topic".into(), "main".into(), cx);
         })
     });
@@ -1784,7 +1789,9 @@ fn deprecations_follow_visible_revisions_tabs_and_server_availability(
     cx.run_until_parked();
     let open = |cx: &mut VisualTestContext, name: &str| {
         cx.update(|_, cx| {
-            view.update(cx, |v, cx| v.open_snapshot_file(Path::new(name), false, cx))
+            view.update(cx, |v, cx| {
+                v.open_snapshot_file(Path::new(name), OpenMode::Preview, cx)
+            })
         });
         cx.run_until_parked();
     };

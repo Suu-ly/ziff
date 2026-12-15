@@ -132,7 +132,10 @@ impl Block {
     }
 
     pub fn range(&self, i: usize) -> Range<usize> {
-        self.rows[i].0..self.rows.get(i + 1).map_or(self.text.len(), |r| r.0 - 1)
+        let start = self.rows[i].0;
+        let end = self.rows.get(i + 1).map_or(self.text.len(), |r| r.0);
+        let newline = end > start && self.text.as_bytes()[end - 1] == b'\n';
+        start..end - usize::from(newline)
     }
     pub fn lines(&self) -> impl Iterator<Item = &str> + Clone {
         (0..self.rows.len()).map(|i| &self.text[self.range(i)])
@@ -161,7 +164,11 @@ fn blocks(file: &File, side: Side) -> Vec<Block> {
         text.push_str(&line.text);
         previous = Some(number);
     }
-    if !rows.is_empty() {
+    if let Some(&(_, last)) = rows.last() {
+        // Keep the final line break searchable without adding a synthetic diff row.
+        if file.lines[last].has_newline {
+            text.push('\n');
+        }
         result.push(Block {
             text: text.into(),
             rows,
@@ -194,8 +201,8 @@ fn candidates<'a>(
                     side,
                     first,
                     last,
-                    start: m.start() - from,
-                    end: m.end() - to,
+                    start: (m.start() - from).min(block.range(start).len()),
+                    end: (m.end() - to).min(block.range(end).len()),
                     shared: false,
                 },
                 rows: &block.rows[start..=end],
@@ -376,6 +383,7 @@ mod tests {
             old,
             new,
             text: text.into(),
+            has_newline: false,
             tokens: vec![],
             base_tokens: None,
         })

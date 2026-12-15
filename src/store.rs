@@ -428,9 +428,14 @@ impl Note {
         let head = excerpt.first_mut()?;
         *head = head.get(a.byte..)?.to_string();
         let excerpt = excerpt.join("\n");
-        if excerpt.is_empty() {
-            return None;
-        }
+        let excerpt = if excerpt.is_empty() {
+            if b.byte <= f.lines[b.line].text.len() || !f.lines[b.line].has_newline {
+                return None;
+            }
+            "\n".to_owned()
+        } else {
+            excerpt
+        };
         let nearby = |n: usize| {
             f.lines
                 .iter()
@@ -456,7 +461,7 @@ impl Note {
             first,
             last,
             start_col: a.byte,
-            end_col: b.byte,
+            end_col: b.byte.min(f.lines[b.line].text.len()),
             excerpt,
             full_lines,
             preceding: nearby(first.saturating_sub(1)),

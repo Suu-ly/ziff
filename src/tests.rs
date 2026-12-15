@@ -1,9 +1,11 @@
 mod files;
+mod interactions;
 mod panels;
 mod performance;
 mod svg;
 use super::{
     git::{self, Kind},
+    snapshot::OpenMode,
     store::*,
     theme::{ColorChoice, ColorSetting, InterfaceColors, Palette, THEMES},
 };
@@ -120,7 +122,8 @@ fn branch_picker_keeps_local_and_remote_groups_in_recency_order() {
             .map(|&i| r.refs[i].name.clone())
             .collect::<Vec<_>>()
     };
-    picker.search_branches(&review.refs, "");
+    picker.branches = review.refs.clone();
+    picker.search_branches("");
     let initial = names(&picker, &review);
     assert_eq!(
         initial,
@@ -132,17 +135,18 @@ fn branch_picker_keeps_local_and_remote_groups_in_recency_order() {
             "origin/old-topic"
         ]
     );
-    picker.search_branches(&review.refs, "topic");
+    picker.search_branches("topic");
     let filtered = names(&picker, &review);
     assert_eq!(filtered, initial);
     let rank = |name| filtered.iter().position(|s| s == name).unwrap();
     assert!(rank("topic-z") < rank("topic-a"));
-    picker.search_branches(&review.refs, "  ");
+    picker.search_branches("  ");
     assert_eq!(names(&picker, &review), initial);
     run(root, &["switch", "-q", "topic-a"]);
     commit_at("2024-03-01T00:00:00Z");
     review = git::compare(root, "topic", "topic-z").unwrap();
-    picker.search_branches(&review.refs, "");
+    picker.branches = review.refs.clone();
+    picker.search_branches("");
     assert_eq!(names(&picker, &review)[0], "topic-a");
 }
 
@@ -2864,6 +2868,7 @@ fn annotation_ranges_and_fuzzy_paths() {
         old,
         new,
         text: text.into(),
+        has_newline: false,
         tokens: vec![],
         base_tokens: None,
     })
@@ -5317,7 +5322,7 @@ fn find_centers_wrapped_words_and_reveals_context(cx: &mut gpui::TestAppContext)
         if file_mode {
             cx.update(|_, cx| {
                 view.update(cx, |v, cx| {
-                    v.open_snapshot_file(Path::new("code.ts"), false, cx)
+                    v.open_snapshot_file(Path::new("code.ts"), OpenMode::Preview, cx)
                 })
             });
             cx.run_until_parked();
@@ -5805,7 +5810,7 @@ fn symbol_hover_follows_the_pointer_and_revision(cx: &mut gpui::TestAppContext) 
     cx.run_until_parked();
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
-            v.open_snapshot_file(Path::new("code.ts"), false, cx)
+            v.open_snapshot_file(Path::new("code.ts"), OpenMode::Preview, cx)
         })
     });
     cx.run_until_parked();

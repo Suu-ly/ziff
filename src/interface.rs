@@ -258,6 +258,7 @@ fn review_state_message(state: ReviewState, palette: Palette) -> Div {
         )
 }
 const INPUT_TEXT_SIZE: f32 = 13.;
+const INPUT_INSET: f32 = 16.;
 
 fn input(field: &Entity<InputState>, p: Palette, w: &Window, cx: &App) -> Input {
     let focused = field.read(cx).focus_handle(cx).is_focused(w);
@@ -269,7 +270,7 @@ fn input(field: &Entity<InputState>, p: Palette, w: &Window, cx: &App) -> Input 
         .border_1()
         .border_color(rgb(if focused { p.accent } else { p.layer }))
         .bg(rgb(p.layer))
-        .px(dp(16.))
+        .px(dp(INPUT_INSET))
         .py(dp(7.))
         .min_h(dp(36.))
         .max_h(dp(36.))
@@ -2010,7 +2011,7 @@ impl Viewer {
                     };
                     (a.line <= li && li <= b.line).then_some({
                         (if li == a.line { a.byte } else { 0 })..(if li == b.line {
-                            b.byte
+                            b.byte.min(line.text.len())
                         } else {
                             line.text.len()
                         })
@@ -2029,6 +2030,8 @@ impl Viewer {
         } else {
             self.syntax.tokens(fi, side, line)
         };
+        let empty_selected =
+            line.text.is_empty() && selection.is_some() && saved.range.is_some_and(|(a, b)| a != b);
         let text = StyledText::new(line.text.clone()).with_highlights(styles(
             line,
             tokens,
@@ -2096,7 +2099,14 @@ impl Viewer {
                     .flex_shrink_0()
                     .when(note, |s| s.child(Symbol::Annotation.icon(p.accent))),
             );
-        let content = div().flex_1().min_w_0().whitespace_normal();
+        let content = div()
+            .flex_1()
+            .min_w_0()
+            .whitespace_normal()
+            .when(empty_selected, |s| {
+                s.relative()
+                    .child(div().absolute().w(dp(7.)).h(dp(18.)).bg(rgb(p.tint)))
+            });
         if !active {
             return base.child(content.child(text));
         }
@@ -2104,6 +2114,7 @@ impl Viewer {
             content
                 .on_children_prepainted({
                     let endpoint = self.selection_point.clone();
+                    let line_len = line.text.len();
                     let selected = self.selection.map(|(_, b)| b).filter(|b| {
                         b.file == fi && b.line == li && represented_side.is_none_or(|s| s == b.side)
                     });
@@ -2122,7 +2133,7 @@ impl Viewer {
                     let layout = layout.clone();
                     move |_, _, _| {
                         if let Some(b) = selected {
-                            endpoint.set(layout.position_for_index(b.byte));
+                            endpoint.set(layout.position_for_index(b.byte.min(line_len)));
                         }
                         if let Some(g) = &geometry
                             && g.row == li
@@ -2196,12 +2207,8 @@ impl Viewer {
                         }
                         v.cancel_definition();
                         v.dismiss_hover(cx);
-                        let unit = if e.click_count == 2 {
-                            SelectionUnit::Word
-                        } else {
-                            SelectionUnit::Character
-                        };
-                        let hit = unit.hit(&layout, e.position, &v.code_file(fi).lines[li].text);
+                        let unit = SelectionUnit::from_clicks(e.click_count);
+                        let hit = unit.hit(&layout, e.position, &v.code_file(fi).lines[li]);
                         let start = Pos {
                             file: fi,
                             side,
@@ -2214,14 +2221,14 @@ impl Viewer {
                             end_byte: hit.end,
                         };
                         v.selected_diff = None;
-                        v.selection_drag = Some(gesture);
-                        v.selection = Some((
-                            start,
-                            Pos {
-                                byte: hit.end,
-                                ..start
-                            },
-                        ));
+                        if unit == SelectionUnit::Revision {
+                            v.selection_drag = None;
+                            v.selection =
+                                crate::selection::revision_range(&v.code_file(fi).lines, start);
+                        } else {
+                            v.selection_drag = Some(gesture);
+                            v.selection = Some(gesture.selection_to(start, hit.end));
+                        }
                         w.focus(&v.focus);
                         cx.notify()
                     }),
@@ -2255,16 +2262,16 @@ impl Viewer {
                         let selected_side = represented_side.unwrap_or(current_side);
                         if current_side != selected_side
                             && (split
+                                || gesture.unit == SelectionUnit::Line
                                 || selected_side
                                     .number(&v.code_file(fi).lines[gesture.start.line])
                                     .is_none())
                         {
                             return;
                         }
-                        let hit =
-                            gesture
-                                .unit
-                                .hit(&drag, e.position, &v.code_file(fi).lines[li].text);
+                        let hit = gesture
+                            .unit
+                            .hit(&drag, e.position, &v.code_file(fi).lines[li]);
                         let pos = Pos {
                             file: fi,
                             side: selected_side,

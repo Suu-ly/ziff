@@ -1,18 +1,30 @@
-use crate::store::Pos;
+use crate::{git::Line, store::Pos};
 use gpui::{Pixels, Point, TextLayout};
 use std::ops::Range;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SelectionUnit {
     Character,
     Word,
+    Line,
+    Revision,
 }
 
 impl SelectionUnit {
-    pub fn hit(self, layout: &TextLayout, point: Point<Pixels>, text: &str) -> Range<usize> {
-        let hit = layout.index_for_position(point);
-        match (self, hit) {
+    pub fn from_clicks(count: usize) -> Self {
+        match count {
+            0 | 1 => Self::Character,
+            2 => Self::Word,
+            3 => Self::Line,
+            _ => Self::Revision,
+        }
+    }
+
+    pub fn hit(self, layout: &TextLayout, point: Point<Pixels>, line: &Line) -> Range<usize> {
+        let text = line.text.as_str();
+        match (self, layout.index_for_position(point)) {
+            (Self::Line | Self::Revision, _) => 0..line.selection_end(),
             (Self::Word, Ok(byte)) => word_range(text, byte),
             (Self::Character, Ok(byte)) => {
                 let caret = nearest_caret(layout, point.x, text, byte);
@@ -24,6 +36,65 @@ impl SelectionUnit {
             }
         }
     }
+}
+
+pub fn revision_range(lines: &[Line], at: Pos) -> Option<(Pos, Pos)> {
+    let mut rows = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| at.side.number(l).is_some());
+    let (first, line) = rows.next()?;
+    // A snapshot ending in LF also has an empty editor row after the last newline.
+    let (last, tail) = rows
+        .rfind(|(_, l)| l.selection_end() > 0)
+        .unwrap_or((first, line));
+    Some((
+        Pos {
+            line: first,
+            byte: 0,
+            ..at
+        },
+        Pos {
+            line: last,
+            byte: tail.selection_end(),
+            ..at
+        },
+    ))
+}
+
+/// Extract just the selected revision, including hidden rows but never diff markers.
+pub fn selected_text(lines: &[Line], (a, b): (Pos, Pos)) -> Option<String> {
+    if a.file != b.file || a.side != b.side || a == b {
+        return None;
+    }
+    let (start, end) = if (a.line, a.byte) < (b.line, b.byte) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let mut expected = start.side.number(lines.get(start.line)?)?;
+    let mut result = String::new();
+    for (offset, line) in lines.get(start.line..=end.line)?.iter().enumerate() {
+        let Some(number) = start.side.number(line) else {
+            continue;
+        };
+        if number != expected {
+            return None;
+        }
+        expected += 1;
+        let from = if offset == 0 { start.byte } else { 0 };
+        let last = start.line + offset == end.line;
+        let to = if last {
+            end.byte.min(line.text.len())
+        } else {
+            line.text.len()
+        };
+        result.push_str(line.text.get(from..to)?);
+        if !last || (end.byte > to && line.has_newline) {
+            result.push('\n');
+        }
+    }
+    Some(result)
 }
 
 fn nearest_caret(layout: &TextLayout, x: Pixels, text: &str, hit: usize) -> usize {

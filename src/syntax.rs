@@ -501,6 +501,7 @@ pub fn highlight_snippet(snippet: &str, language: &str) -> Vec<Line> {
             old: None,
             new: Some(i + 1),
             text: text.into(),
+            has_newline: false,
             tokens: Vec::new(),
             #[cfg(test)]
             base_tokens: None,
@@ -641,6 +642,7 @@ mod coverage {
                     old: None,
                     new: Some(i + 1),
                     text: text.into(),
+                    has_newline: false,
                     tokens: vec![],
                     #[cfg(test)]
                     base_tokens: None,

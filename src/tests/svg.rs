@@ -211,7 +211,11 @@ fn svg_files_toggle_preserves_git_source_and_per_tab_selection(cx: &mut gpui::Te
     cx.update(|w, cx| view.update(cx, |v, cx| v.switch_view(true, w, cx)));
     cx.run_until_parked();
     let open = |cx: &mut gpui::VisualTestContext, path: &str| {
-        cx.update(|_, cx| view.update(cx, |v, cx| v.open_snapshot_file(Path::new(path), true, cx)));
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.open_snapshot_file(Path::new(path), OpenMode::Permanent, cx)
+            })
+        });
         cx.run_until_parked();
     };
     open(cx, "a.svg");
@@ -345,7 +349,7 @@ fn raster_comparison_playback_and_file_cache(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
-            v.open_snapshot_file(Path::new("a.GIF"), true, cx)
+            v.open_snapshot_file(Path::new("a.GIF"), OpenMode::Permanent, cx)
         })
     });
     cx.run_until_parked();
@@ -470,7 +474,7 @@ fn svg_preview_retains_the_original_scroll_offset(cx: &mut gpui::TestAppContext)
     cx.run_until_parked();
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
-            v.open_snapshot_file(Path::new("scroll.svg"), true, cx)
+            v.open_snapshot_file(Path::new("scroll.svg"), OpenMode::Permanent, cx)
         })
     });
     cx.run_until_parked();

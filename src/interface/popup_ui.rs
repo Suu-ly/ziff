@@ -32,6 +32,7 @@ pub(super) fn scaled_line(line: &WrappedLine, scale: f32) -> WrappedLine {
 #[derive(Clone, Copy)]
 pub(super) enum Placement {
     TopCenter,
+    Selection(Point<Pixels>),
     Control(Bounds<Pixels>),
     Pointer {
         at: Point<Pixels>,
@@ -88,6 +89,15 @@ impl Placement {
                     control.top() - gap - extent.height
                 };
                 (point(control.left(), top), control.center(), margin)
+            }
+            Self::Selection(at) => {
+                let above = at.y - extent.height - rem * (6. / 16.);
+                let y = if above >= viewport.top() {
+                    above
+                } else {
+                    at.y + rem * (22. / 16.)
+                };
+                (point(at.x + rem * 0.25, y), *at, px(0.))
             }
             Self::Pointer { at, margin } => (*at, *at, *margin),
         };

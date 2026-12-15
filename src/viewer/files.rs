@@ -2,7 +2,7 @@ use super::*;
 use crate::image_preview::Blob;
 use crate::interface::file_tabs::TabEvent;
 use crate::shortcuts::FileTabCommand;
-use crate::snapshot::{Document, Selection};
+use crate::snapshot::{Document, OpenMode, Selection};
 use std::path::Path;
 
 impl Viewer {
@@ -284,7 +284,7 @@ impl Viewer {
                         .as_ref()
                         .map_or_else(|| self.shown.clone(), |next| next.tree.matches().to_vec()),
                 ),
-                PickerKind::Branch(_) => picker.search_branches(&self.review.refs, ""),
+                PickerKind::Branch(_) => picker.search_branches(""),
                 PickerKind::Commit(_) => picker.show_all(),
             }
             return;
@@ -300,7 +300,7 @@ impl Viewer {
                 Some(next) => Candidates::Changes(next.paths.clone(), next.tree.matches().to_vec()),
                 None => Candidates::Changes(self.review_paths.clone(), self.shown.clone()),
             },
-            PickerKind::Branch(_) => Candidates::Branches(self.review.refs.clone()),
+            PickerKind::Branch(_) => Candidates::Branches(picker.branches.clone()),
             PickerKind::Commit(_) if !picker.commits.is_empty() => {
                 Candidates::Commits(picker.commits.clone())
             }
@@ -339,7 +339,20 @@ impl Viewer {
                     let Some(pending) = picker.pending.take() else {
                         return;
                     };
-                    picker.set_results(ids);
+                    // Once local matching has finished, keep keyboard input queued
+                    // while an empty result may still be filled by discovery.
+                    if ids.is_empty() && picker.discovering.is_some() {
+                        picker.set_results(ids);
+                        picker.pending = Some(pending);
+                        cx.notify();
+                        return;
+                    }
+                    if pending.preserve_page {
+                        // Remote-only matches are appended, so existing row indices stay stable.
+                        picker.results = ids.into();
+                    } else {
+                        picker.set_results(ids);
+                    }
                     for step in pending.steps {
                         picker.step(step);
                     }
@@ -364,13 +377,9 @@ impl Viewer {
         if self.files.enabled {
             self.stash_selection();
         }
-        if let Some(index) = self.files.tab_for_path(path) {
-            self.files.activate(index);
-        } else {
-            self.files
-                .open_new(path, true, cx.focus_handle().tab_stop(true));
-            self.sync_tab_headers(cx);
-        }
+        self.files
+            .open_new(path, OpenMode::Permanent, cx.focus_handle().tab_stop(true));
+        self.sync_tab_headers(cx);
         if let Some(document) = document {
             self.files.tab_mut().unwrap().set_document(document);
         }
@@ -409,6 +418,15 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         match *event {
+            TabEvent::Promote(id) => {
+                if let Some(index) = self.files.tab_index(id) {
+                    if self.files.promote(id) {
+                        self.sync_tab_headers(cx);
+                    }
+                    self.activate_tab(index, SelectionOrigin::Navigation, cx);
+                    w.focus(&self.focus);
+                }
+            }
             TabEvent::Activate(id) => {
                 if let Some(index) = self.files.tab_index(id) {
                     self.activate_tab(index, SelectionOrigin::Navigation, cx);
@@ -423,13 +441,13 @@ impl Viewer {
         }
     }
 
-    pub fn open_snapshot_file(&mut self, path: &Path, append: bool, cx: &mut Context<Self>) {
-        self.open_snapshot_from(path, append, SelectionOrigin::Navigation, cx);
+    pub fn open_snapshot_file(&mut self, path: &Path, mode: OpenMode, cx: &mut Context<Self>) {
+        self.open_snapshot_from(path, mode, SelectionOrigin::Navigation, cx);
     }
     pub(crate) fn open_snapshot_from(
         &mut self,
         path: &Path,
-        append: bool,
+        mode: OpenMode,
         origin: SelectionOrigin,
         cx: &mut Context<Self>,
     ) {
@@ -438,7 +456,7 @@ impl Viewer {
             .as_mut()
             .and_then(|next| next.snapshot.as_mut())
         {
-            files.open_new(path, append, cx.focus_handle().tab_stop(true));
+            files.open_new(path, mode, cx.focus_handle().tab_stop(true));
             if origin == SelectionOrigin::Navigation {
                 files.reveal_active_file();
             } else {
@@ -448,15 +466,19 @@ impl Viewer {
             return;
         }
         if let Some(index) = self.files.tab_for_path(path) {
+            if mode == OpenMode::Permanent && self.files.promote(self.files.tabs[index].id) {
+                self.sync_tab_headers(cx);
+            }
             self.activate_tab(index, origin, cx);
             return;
         }
         self.stash_selection();
-        if !append && let Some(tab) = self.files.tab() {
-            self.previews.forget_tab(tab.id);
+        if let Some(id) = self
+            .files
+            .open_new(path, mode, cx.focus_handle().tab_stop(true))
+        {
+            self.previews.forget_tab(id);
         }
-        self.files
-            .open_new(path, append, cx.focus_handle().tab_stop(true));
         self.sync_tab_headers(cx);
         self.active_tab_changed(origin, cx);
     }
@@ -617,41 +639,6 @@ impl Viewer {
             }
             cx.notify();
         }
-    }
-    pub(super) fn selected_file_text(&self) -> Option<String> {
-        let lines = &self.files.text()?.lines;
-        if self.selected_diff.is_some() {
-            return Some(
-                lines
-                    .iter()
-                    .map(|l| l.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
-        }
-        let (a, b) = self.selection?;
-        let (first, last) = if (a.line, a.byte) <= (b.line, b.byte) {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        Some(
-            lines
-                .get(first.line..=last.line)?
-                .iter()
-                .enumerate()
-                .map(|(i, l)| {
-                    let start = if i == 0 { first.byte } else { 0 };
-                    let end = if i + first.line == last.line {
-                        last.byte
-                    } else {
-                        l.text.len()
-                    };
-                    &l.text[start..end]
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
     }
 }
 

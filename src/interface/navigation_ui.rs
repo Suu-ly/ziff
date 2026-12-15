@@ -359,7 +359,11 @@ impl Viewer {
                         .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
                             v.open_snapshot_from(
                                 &path,
-                                e.modifiers().shift,
+                                if e.modifiers().shift || e.click_count() > 1 {
+                                    crate::snapshot::OpenMode::Permanent
+                                } else {
+                                    crate::snapshot::OpenMode::Preview
+                                },
                                 SelectionOrigin::TreeClick,
                                 cx,
                             );
@@ -446,8 +450,8 @@ impl Viewer {
         let p = self.colors;
         let (prefix, contents) = match picker.kind {
             PickerKind::Branch(side) => {
-                let branch = &self.review.refs[id];
-                let current = branch.name == side.name(&self.review);
+                let branch = &picker.branches[id];
+                let current = branch.fetch.is_none() && branch.name == side.name(&self.review);
                 let (icon, kind) = if branch.remote {
                     (Symbol::Cloud, "remote")
                 } else {
@@ -613,7 +617,7 @@ impl Viewer {
                 .hover(move |s| s.bg(rgb(p.layer)))
                 .child(contents)
                 .when(matches!(picker.kind, PickerKind::Branch(_)), |row| {
-                    let name = self.review.refs[id].name.clone();
+                    let name = picker.branches[id].name.clone();
                     row.tooltip(move |w, cx| {
                         let name = name.clone();
                         gpui_component::tooltip::Tooltip::element(move |w, _| {
@@ -715,8 +719,13 @@ impl Viewer {
                 None
             };
             Some(text.message(message, severity, width, p, w))
+        } else if let Some(message) = &picker.branch_warning {
+            Some(text.message(message, Some(Severity::Warning), width, p, w))
         } else if picker.results.is_empty() {
             let message = match kind {
+                PickerKind::Branch(_) if picker.discovering.is_some() => {
+                    "Checking remote branches…"
+                }
                 PickerKind::Branch(_) => "No matching branches",
                 PickerKind::Commit(_) => "No matching commits",
                 PickerKind::Files if self.files.enabled && self.sidebar_snapshot().listing => {
@@ -801,6 +810,9 @@ impl Viewer {
                         // Keep the real editor, cursor and IME in one coordinate
                         // system if typing begins during the first 150 ms.
                         input(field, p, w, cx)
+                            .when(picker.discovering.is_some(), |s| {
+                                s.pr(dp(INPUT_INSET + 24.))
+                            })
                             .text_size(zoom.px(INPUT_TEXT_SIZE))
                             .line_height(zoom.px(18.))
                             .w_full()
@@ -810,6 +822,17 @@ impl Viewer {
                             .rounded_b(dp(0.)),
                     )
                     .children(placeholder)
+                    .when(picker.discovering.is_some(), |s| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .top(dp(10.))
+                                .right(dp(INPUT_INSET))
+                                .size(dp(16.))
+                                .debug_selector(|| "Branch discovery spinner".into())
+                                .child(spinner(p.dim, 16)),
+                        )
+                    })
                     .child(scroll_separator(&picker.edge, picker.scroll.clone(), p).bottom_0()),
             )
             .when(picker.loading_history, |s| {

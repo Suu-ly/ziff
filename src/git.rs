@@ -69,10 +69,19 @@ pub struct Line {
     pub old: Option<usize>,
     pub new: Option<usize>,
     pub text: LineText,
+    pub has_newline: bool,
     pub tokens: Tokens,
     #[cfg(test)]
     pub base_tokens: Option<Box<[Token]>>,
 }
+impl Line {
+    /// Selection offsets count a terminating LF on its own row. Layout and
+    /// annotation columns stop at the last byte of the displayed text.
+    pub fn selection_end(&self) -> usize {
+        self.text.len() + usize::from(self.has_newline)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct File {
     pub path: PathBuf,
@@ -137,10 +146,125 @@ impl DefaultBranch {
     }
 }
 
+#[derive(Clone)]
 pub struct Branch {
     pub tip: String,
     pub name: String,
     pub remote: bool,
+    full: String,
+    pub fetch: Option<RemoteBranch>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteBranch {
+    remote: String,
+    branch: String,
+}
+
+impl RemoteBranch {
+    fn tracking_ref(&self) -> String {
+        format!("refs/remotes/{}/{}", self.remote, self.branch)
+    }
+
+    pub fn fetch(&self, root: &Path) -> Result<String> {
+        let tracking = self.tracking_ref();
+        let spec = format!("refs/heads/{}:{tracking}", self.branch);
+        // Ignore configured ref maps and pruning, including single-branch clones.
+        git(
+            root,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-prune",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                "--refmap=",
+                "--",
+                &self.remote,
+                &spec,
+            ],
+        )
+        .with_context(|| format!("Could not fetch {}/{}", self.remote, self.branch))?;
+        value(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--abbrev-ref",
+                "--end-of-options",
+                &tracking,
+            ],
+        )
+    }
+}
+
+pub struct Discovery {
+    pub branches: std::sync::Arc<[Branch]>,
+    pub failed: Vec<String>,
+}
+
+pub fn discover_branches(root: &Path, known: std::sync::Arc<[Branch]>) -> Result<Discovery> {
+    use rayon::prelude::*;
+    let remotes = value(root, &["remote"])?;
+    let listings: Vec<_> = remotes
+        .par_lines()
+        .map(|remote| {
+            (
+                remote,
+                value(root, &["ls-remote", "--heads", "--refs", "--", remote]),
+            )
+        })
+        .collect();
+    Ok(merge_branches(known, listings))
+}
+
+fn merge_branches(
+    known: std::sync::Arc<[Branch]>,
+    listings: Vec<(&str, Result<String>)>,
+) -> Discovery {
+    let mut failed = vec![];
+    let mut additional = Vec::new();
+    let tracked: std::collections::HashSet<_> = known.iter().map(|b| b.full.as_str()).collect();
+    for (remote, listing) in listings {
+        let Ok(listing) = listing else {
+            failed.push(remote.to_owned());
+            continue;
+        };
+        additional.extend(
+            listing
+                .lines()
+                .filter_map(|line| remote_head(remote, line))
+                .filter(|branch| !tracked.contains(branch.full.as_str())),
+        );
+    }
+    additional.sort_by(|a, b| a.name.cmp(&b.name));
+    additional.dedup_by(|a, b| a.full == b.full);
+    let branches = if additional.is_empty() {
+        known
+    } else {
+        known.iter().cloned().chain(additional).collect()
+    };
+    Discovery { branches, failed }
+}
+
+fn remote_head(remote: &str, line: &str) -> Option<Branch> {
+    let (tip, head) = line.split_once('\t')?;
+    let branch = head.strip_prefix("refs/heads/")?;
+    // Never map a head onto the symbolic default-branch ref.
+    if branch == "HEAD" || !git2::Reference::is_valid_name(head) {
+        return None;
+    }
+    let fetch = RemoteBranch {
+        remote: remote.to_owned(),
+        branch: branch.to_owned(),
+    };
+    Some(Branch {
+        name: format!("{remote}/{branch}"),
+        full: fetch.tracking_ref(),
+        tip: tip.into(),
+        remote: true,
+        fetch: Some(fetch),
+    })
 }
 
 struct BranchRef<'a> {
@@ -216,6 +340,8 @@ fn branches(root: &Path) -> Result<(Vec<Branch>, Option<DefaultBranch>)> {
         .filter(|r| r.target.is_empty())
         .map(|r| Branch {
             name: r.short.to_owned(),
+            full: r.full.to_owned(),
+            fetch: None,
             tip: r.tip.to_owned(),
             remote: r.full.starts_with("refs/remotes/"),
         })
@@ -590,13 +716,14 @@ fn load_unchanged_blob(
         return Ok(());
     }
     file.lines = String::from_utf8_lossy(bytes)
-        .lines()
+        .split_inclusive('\n')
         .enumerate()
         .map(|(i, text)| Line {
             kind: Kind::Context,
             old: Some(i + 1),
             new: Some(i + 1),
-            text: text.into(),
+            text: text.lines().next().unwrap_or_default().into(),
+            has_newline: text.ends_with('\n'),
             tokens: vec![],
             #[cfg(test)]
             base_tokens: None,
@@ -634,6 +761,7 @@ fn parse_patch(file: &mut File, patch: &str) -> Result<()> {
                     old: None,
                     new: None,
                     text: line.into(),
+                    has_newline: false,
                     tokens: vec![],
                     #[cfg(test)]
                     base_tokens: None,
@@ -648,7 +776,14 @@ fn parse_patch(file: &mut File, patch: &str) -> Result<()> {
             Some(b'+') => Kind::Add,
             Some(b'-') => Kind::Delete,
             Some(b' ') => Kind::Context,
-            Some(b'\\') | None => continue,
+            Some(b'\\') => {
+                // Git marks the preceding row when that revision lacks a final LF.
+                if let Some(previous) = file.lines.last_mut() {
+                    previous.has_newline = false;
+                }
+                continue;
+            }
+            None => continue,
             _ => bail!("Unexpected Git hunk line"),
         };
         let a = (kind != Kind::Add).then_some(old);
@@ -658,6 +793,7 @@ fn parse_patch(file: &mut File, patch: &str) -> Result<()> {
             old: a,
             new: b,
             text: line[1..].into(),
+            has_newline: true,
             tokens: vec![],
             #[cfg(test)]
             base_tokens: None,

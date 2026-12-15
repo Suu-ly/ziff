@@ -96,9 +96,11 @@ impl PickerText {
     }
 
     pub fn placeholder(&self, hint: &'static str, color: u32, width: Pixels, w: &Window) -> Div {
-        let mut key = self.label(hint, color).fit(width - self.zoom.px(32.));
+        let mut key = self
+            .label(hint, color)
+            .fit(width - self.zoom.px(2. * INPUT_INSET));
         key.size = self.zoom.px(INPUT_TEXT_SIZE);
-        row().absolute().inset_0().px(dp(16.)).child(
+        row().absolute().inset_0().px(dp(INPUT_INSET)).child(
             self.prepare(key, w)
                 .element()
                 .debug_selector(|| "Picker placeholder".into()),
@@ -116,7 +118,10 @@ impl PickerText {
         let mut run = w.text_style().to_run(message.len());
         run.font = font(self.family);
         run.color = rgb(severity.map_or(p.dim, |level| level.color(p))).into();
-        let inset = self.zoom.px(if severity.is_some() { 36. } else { 16. });
+        let padding = if severity.is_some() { 8. } else { INPUT_INSET };
+        let inset = self
+            .zoom
+            .px(2. * padding + if severity.is_some() { 20. } else { 0. });
         let lines = w
             .text_system()
             .shape_text(
@@ -156,10 +161,10 @@ impl PickerText {
         );
         let body = match severity {
             Some(level) => notice_body(level, body, p, None),
-            None => body,
+            None => body.debug_selector(|| "Picker message".into()),
         };
         (
-            column().w_full().p(dp(8.)).child(body),
+            column().w_full().px(dp(padding)).py(dp(8.)).child(body),
             total + self.zoom.px(16.),
         )
     }

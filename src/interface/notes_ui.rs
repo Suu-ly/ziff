@@ -29,9 +29,14 @@ impl NoteAction {
 }
 
 impl Viewer {
-    pub(crate) fn add_note_button(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(crate) fn add_note_button(
+        &self,
+        at: Point<Pixels>,
+        w: &mut Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let p = self.colors;
-        button_shape("annotate")
+        let button = button_shape("annotate")
             .debug_selector(|| "Add note".into())
             .h(dp(34.))
             .px_3()
@@ -48,7 +53,9 @@ impl Viewer {
             .on_click(cx.listener(|v, _, w, cx| {
                 cx.stop_propagation();
                 v.begin_note(w, cx)
-            }))
+            }));
+        self.entrance("add-note-entry", w, cx)
+            .panel(button, Placement::Selection(at))
     }
 
     pub(super) fn annotation_block(&self, fi: usize, side: Side, card: impl IntoElement) -> Div {

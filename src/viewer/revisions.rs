@@ -112,7 +112,9 @@ impl Viewer {
         picker.kind = kind;
         let field = match kind {
             PickerKind::Branch(_) => {
-                picker.search_branches(&self.review.refs, "");
+                picker.branches = self.review.refs.clone();
+                picker.search_branches("");
+                self.discover_branches(&mut picker, cx);
                 &self.ui.branches
             }
             PickerKind::Commit(side) => {
@@ -135,6 +137,80 @@ impl Viewer {
             s.focus(w, cx);
         });
         cx.notify();
+    }
+
+    fn discover_branches(&mut self, picker: &mut FilePicker, cx: &mut Context<Self>) {
+        let token = Arc::downgrade(picker.discovering.insert(Arc::new(())));
+        let root = self.review.root.clone();
+        let known = picker.branches.clone();
+        #[cfg(test)]
+        let gate = self.discovery_gate.take();
+        let active = token.clone();
+        let work = cx.background_spawn(async move {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.recv().await;
+            }
+            anyhow::ensure!(active.strong_count() > 0, "Branch picker closed");
+            git::discover_branches(&root, known)
+        });
+        cx.spawn(async move |this, cx| {
+            let discovered = work.await;
+            let _ = this.update(cx, |v, cx| {
+                if token.strong_count() == 0 {
+                    return;
+                }
+                v.accept_discovery(discovered, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn accept_discovery(
+        &mut self,
+        discovered: anyhow::Result<git::Discovery>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        picker.discovering = None;
+        cx.notify();
+        let has_new_branches = match discovered {
+            Ok(discovery) => {
+                if !discovery.failed.is_empty() {
+                    picker.branch_warning =
+                        Some(format!("Could not check {}", discovery.failed.join(", ")));
+                }
+                let added = discovery.branches.len() > picker.branches.len();
+                picker.branches = discovery.branches;
+                added
+            }
+            Err(_) => {
+                picker.branch_warning = Some("Could not list Git remotes.".into());
+                false
+            }
+        };
+        // If matching already finished with no local candidates, run
+        // the final query once and consume any queued navigation.
+        if !has_new_branches && (!picker.results.is_empty() || picker.pending.is_none()) {
+            return;
+        }
+        let query = self.ui.branches.read(cx).value();
+        if query.trim().is_empty() {
+            picker.results = (0..picker.branches.len()).collect();
+            return;
+        }
+        let previous = picker.pending.take();
+        self.match_picker(&query, cx);
+        if let Some(pending) = self.picker.as_mut().and_then(|p| p.pending.as_mut()) {
+            if let Some(previous) = previous {
+                pending.steps = previous.steps;
+                pending.enter = previous.enter;
+            } else {
+                pending.preserve_page = true;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -288,6 +364,7 @@ impl Viewer {
         let Some(picker) = &self.picker else {
             return;
         };
+        let mut fetch = None;
         let mut pins = self.review.pins.clone();
         let (mut source, mut target) = (self.review.source.clone(), self.review.target.clone());
         let kind = picker.kind;
@@ -297,7 +374,9 @@ impl Viewer {
                 return;
             }
             PickerKind::Branch(side) => {
-                let branch = self.review.refs[id].name.clone();
+                let selected = &picker.branches[id];
+                fetch = selected.fetch.clone().map(|remote| (side, remote));
+                let branch = selected.name.clone();
                 match side {
                     RefSide::Source => source = branch,
                     RefSide::Target => target = branch,
@@ -318,6 +397,7 @@ impl Viewer {
                 target,
                 pins,
                 trigger: LoadTrigger::Picker(kind),
+                fetch,
             },
             cx,
         );

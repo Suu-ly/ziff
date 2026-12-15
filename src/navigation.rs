@@ -376,6 +376,7 @@ pub struct PendingMatch {
     pub token: Arc<()>,
     pub steps: Vec<isize>,
     pub enter: bool,
+    pub preserve_page: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -428,6 +429,9 @@ pub struct FilePicker {
     pub pending: Option<PendingMatch>,
     pub edge: crate::motion::ScrollEdge,
     pub kind: PickerKind,
+    pub branches: Arc<[Branch]>,
+    pub discovering: Option<Arc<()>>,
+    pub branch_warning: Option<String>,
     pub commits: Arc<[Commit]>,
     pub default_results: Arc<[usize]>,
     pub loading_history: bool,
@@ -447,6 +451,9 @@ impl FilePicker {
         Self {
             pending: None,
             kind: PickerKind::Files,
+            branches: Default::default(),
+            discovering: None,
+            branch_warning: None,
             commits: Default::default(),
             default_results: Default::default(),
             loading_history: false,
@@ -462,8 +469,8 @@ impl FilePicker {
             pending_reveal: Cell::default(),
         }
     }
-    pub fn search_branches(&mut self, refs: &[Branch], query: &str) {
-        self.set_results(matching_branches(refs, query.trim(), || true));
+    pub fn search_branches(&mut self, query: &str) {
+        self.set_results(matching_branches(&self.branches, query.trim(), || true));
     }
     // Row zero follows the branch even when found by SHA or subject.
     pub fn commit_choice(&self, id: usize) -> CommitChoice<'_> {
