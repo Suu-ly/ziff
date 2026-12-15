@@ -194,9 +194,10 @@ fn remote_discovery_respects_tracking_refs_and_only_fetches_the_selected_head() 
     );
     let refs = git::compare(root, "main", "main").unwrap().refs;
     let known = refs.len();
-    let discovery = git::discover_branches(root, refs).unwrap();
+    let discovery = git::discover_branches(root, &[]).unwrap();
     assert_eq!(discovery.failed, ["offline"]);
-    let added = &discovery.branches[known..];
+    let merged = git::merge_branches(&refs, &discovery.heads);
+    let added = &merged[known..];
     assert_eq!(
         added.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
         [
@@ -248,6 +249,165 @@ fn remote_discovery_respects_tracking_refs_and_only_fetches_the_selected_head() 
     );
 }
 
+fn open_gated_picker(
+    cx: &mut VisualTestContext,
+    view: &gpui::Entity<crate::viewer::Viewer>,
+    side: RefSide,
+) -> async_channel::Sender<()> {
+    let (release, gate) = async_channel::bounded(1);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.discovery_gate = Some(gate);
+            v.pick_revision(PickerKind::Branch(side), w, cx);
+        })
+    });
+    cx.run_until_parked();
+    release
+}
+
+fn assert_cached_picker(cx: &mut VisualTestContext, view: &gpui::Entity<crate::viewer::Viewer>) {
+    // GPUI retains debug bounds from earlier frames, so check the render condition directly.
+    cx.update(|_, cx| {
+        let picker = view.read(cx).picker.as_ref().unwrap();
+        assert!(!picker.show_discovery_spinner());
+        assert!(
+            picker
+                .branches
+                .iter()
+                .any(|b| b.name == "origin/team/published")
+        );
+    });
+}
+
+#[gpui::test]
+fn remote_cache_expires_after_completion_and_preserves_the_highlight(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (upstream, local) = remote_fixture();
+    let (_data, view, cx) = open_view(&local, cx);
+    let first = open_gated_picker(cx, &view, RefSide::Source);
+    cx.simulate_keystrokes("escape");
+    advance_animation(cx, 60_000);
+    first.try_send(()).unwrap();
+    cx.run_until_parked();
+    advance_animation(cx, 299_999);
+    let _unused = open_gated_picker(cx, &view, RefSide::Target);
+    assert_cached_picker(cx, &view);
+    cx.simulate_input("team/");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.discovery_gate.is_some());
+        let p = v.picker.as_ref().unwrap();
+        assert_eq!(p.results.len(), 2);
+    });
+    cx.simulate_keystrokes("escape");
+    run(upstream.path(), &["branch", "-D", "team/other"]);
+    run(upstream.path(), &["branch", "team/zulu", "topic"]);
+    advance_animation(cx, 1);
+    let refresh = open_gated_picker(cx, &view, RefSide::Source);
+    assert_cached_picker(cx, &view);
+    cx.simulate_input("team/");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    let selected = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let p = view.read(cx).picker.as_ref().unwrap();
+            p.branches[p.results[p.selected]].name.clone()
+        })
+    };
+    assert_eq!(selected(cx), "origin/team/published");
+    refresh.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(selected(cx), "origin/team/published");
+    cx.update(|_, cx| {
+        let p = view.read(cx).picker.as_ref().unwrap();
+        assert_eq!(
+            p.results
+                .iter()
+                .map(|&i| p.branches[i].name.as_str())
+                .collect::<Vec<_>>(),
+            ["origin/team/published", "origin/team/zulu"]
+        );
+    });
+}
+
+#[gpui::test]
+fn remote_cache_manual_refresh_retains_offline_heads_until_retry(cx: &mut gpui::TestAppContext) {
+    let (upstream, local) = remote_fixture();
+    let root = local.path();
+    let url = upstream.path().to_str().unwrap();
+    run(root, &["remote", "add", "mirror", url]);
+    let (_data, view, cx) = open_view(&local, cx);
+    let open = |cx: &mut VisualTestContext| {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.pick_revision(PickerKind::Branch(RefSide::Source), w, cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let p = view.read(cx).picker.as_ref().unwrap();
+            (
+                p.branch_warning.clone(),
+                p.branches
+                    .iter()
+                    .filter(|b| b.name.ends_with("/team/other"))
+                    .map(|b| b.name.clone())
+                    .collect::<Vec<_>>(),
+            )
+        })
+    };
+    assert_eq!(open(cx).1.len(), 2);
+    cx.simulate_keystrokes("escape");
+    run(
+        root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            root.join("missing").to_str().unwrap(),
+        ],
+    );
+    run(upstream.path(), &["branch", "-D", "team/other"]);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    let offline = open(cx);
+    assert_eq!(offline.0.as_deref(), Some("Could not check origin"));
+    assert_eq!(offline.1, ["origin/team/other"]);
+    cx.simulate_keystrokes("escape");
+    run(root, &["remote", "set-url", "origin", url]);
+    advance_animation(cx, 29_999);
+    assert_eq!(open(cx), offline);
+    cx.simulate_keystrokes("escape");
+    advance_animation(cx, 1);
+    assert_eq!(open(cx), (None, vec![]));
+}
+
+#[gpui::test]
+fn remote_cache_discards_pending_work_on_repository_switch(cx: &mut gpui::TestAppContext) {
+    let (_upstream, local) = remote_fixture();
+    let other = panels::comparison(1);
+    let (_data, view, cx) = open_view(&local, cx);
+    let old = open_gated_picker(cx, &view, RefSide::Source);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.open_checkout(other.path().into(), cx)));
+    cx.run_until_parked();
+    let current = open_gated_picker(cx, &view, RefSide::Source);
+    old.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("Branch discovery spinner").is_some());
+    current.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        let p = v.picker.as_ref().unwrap();
+        assert!(p.discovering.is_none());
+        assert_eq!(p.branches.len(), v.review.refs.len());
+        assert!(!p.branches.iter().any(|b| b.name.contains("team/")));
+    });
+}
+
 #[gpui::test]
 fn remote_branch_results_follow_the_open_picker_and_preserve_review_on_failure(
     cx: &mut gpui::TestAppContext,
@@ -257,22 +417,10 @@ fn remote_branch_results_follow_the_open_picker_and_preserve_review_on_failure(
         run(local.path(), &["branch", &format!("local-{i:02}")]);
     }
     let (_data, view, cx) = open_view(&local, cx);
-    let open = |cx: &mut VisualTestContext, side| {
-        let (release, gate) = async_channel::bounded(1);
-        cx.update(|w, cx| {
-            view.update(cx, |v, cx| {
-                v.discovery_gate = Some(gate);
-                v.pick_revision(PickerKind::Branch(side), w, cx);
-            })
-        });
-        cx.run_until_parked();
-        release
-    };
-    let old = open(cx, RefSide::Target);
+    let first = open_gated_picker(cx, &view, RefSide::Target);
     assert!(cx.debug_bounds("Branch discovery spinner").is_some());
     cx.simulate_keystrokes("escape");
-    let latest = open(cx, RefSide::Source);
-    old.try_send(()).unwrap();
+    let unused = open_gated_picker(cx, &view, RefSide::Source);
     advance_animation(cx, 150);
     cx.update(|_, cx| {
         let v = view.read(cx);
@@ -293,12 +441,17 @@ fn remote_branch_results_follow_the_open_picker_and_preserve_review_on_failure(
         })
     };
     let before = page(cx);
-    latest.try_send(()).unwrap();
+    first.try_send(()).unwrap();
     cx.run_until_parked();
     assert_eq!(page(cx), before);
+    assert!(cx.update(|_, cx| view.read(cx).discovery_gate.is_some()));
+    drop(unused);
     cx.simulate_keystrokes("escape");
-    let release = open(cx, RefSide::Source);
-    cx.simulate_input("team/published");
+    run(upstream.path(), &["branch", "team/new", "topic"]);
+    advance_animation(cx, 300_000);
+    let release = open_gated_picker(cx, &view, RefSide::Source);
+    assert_cached_picker(cx, &view);
+    cx.simulate_input("team/new");
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).picker.as_ref().unwrap().results.is_empty()));
     cx.update(|_, cx| {
@@ -313,7 +466,7 @@ fn remote_branch_results_follow_the_open_picker_and_preserve_review_on_failure(
     cx.run_until_parked();
     let previous = cx.update(|_, cx| {
         let v = view.read(cx);
-        assert_eq!(v.review.source, "origin/team/published", "{}", v.error);
+        assert_eq!(v.review.source, "origin/team/new", "{}", v.error);
         assert_eq!(v.review.pins.target.as_ref(), Some(&v.review.base));
         assert_eq!(v.review.files.len(), 1);
         (v.review.head.clone(), v.review.target.clone())
@@ -329,9 +482,18 @@ fn remote_branch_results_follow_the_open_picker_and_preserve_review_on_failure(
         assert_eq!(picker.commits[0].sha, previous.0);
     });
     cx.simulate_keystrokes("escape");
-    let release = open(cx, RefSide::Target);
-    release.try_send(()).unwrap();
-    cx.run_until_parked();
+    let _unused = open_gated_picker(cx, &view, RefSide::Target);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.discovery_gate.is_some());
+        let picker = v.picker.as_ref().unwrap();
+        let mut new = picker
+            .branches
+            .iter()
+            .filter(|b| b.name == "origin/team/new");
+        assert!(new.next().unwrap().fetch.is_none());
+        assert!(new.next().is_none());
+    });
     run(upstream.path(), &["branch", "-D", "team/other"]);
     cx.simulate_input("team/other");
     cx.simulate_keystrokes("enter");

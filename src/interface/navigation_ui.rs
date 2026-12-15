@@ -723,7 +723,7 @@ impl Viewer {
             Some(text.message(message, Some(Severity::Warning), width, p, w))
         } else if picker.results.is_empty() {
             let message = match kind {
-                PickerKind::Branch(_) if picker.discovering.is_some() => {
+                PickerKind::Branch(_) if picker.show_discovery_spinner() => {
                     "Checking remote branches…"
                 }
                 PickerKind::Branch(_) => "No matching branches",
@@ -810,7 +810,7 @@ impl Viewer {
                         // Keep the real editor, cursor and IME in one coordinate
                         // system if typing begins during the first 150 ms.
                         input(field, p, w, cx)
-                            .when(picker.discovering.is_some(), |s| {
+                            .when(picker.show_discovery_spinner(), |s| {
                                 s.pr(dp(INPUT_INSET + 24.))
                             })
                             .text_size(zoom.px(INPUT_TEXT_SIZE))
@@ -822,7 +822,7 @@ impl Viewer {
                             .rounded_b(dp(0.)),
                     )
                     .children(placeholder)
-                    .when(picker.discovering.is_some(), |s| {
+                    .when(picker.show_discovery_spinner(), |s| {
                         s.child(
                             div()
                                 .absolute()

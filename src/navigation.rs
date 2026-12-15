@@ -425,12 +425,19 @@ enum Reveal {
     Nearest,
 }
 
+pub enum BranchDiscovery {
+    Loading,
+    Refreshing,
+}
+
 pub struct FilePicker {
     pub pending: Option<PendingMatch>,
     pub edge: crate::motion::ScrollEdge,
     pub kind: PickerKind,
     pub branches: Arc<[Branch]>,
-    pub discovering: Option<Arc<()>>,
+    // Keep mounted row indices paired with their original branches until ranking finishes.
+    pub incoming_branches: Option<Arc<[Branch]>>,
+    pub discovering: Option<BranchDiscovery>,
     pub branch_warning: Option<String>,
     pub commits: Arc<[Commit]>,
     pub default_results: Arc<[usize]>,
@@ -452,6 +459,7 @@ impl FilePicker {
             pending: None,
             kind: PickerKind::Files,
             branches: Default::default(),
+            incoming_branches: None,
             discovering: None,
             branch_warning: None,
             commits: Default::default(),
@@ -469,8 +477,32 @@ impl FilePicker {
             pending_reveal: Cell::default(),
         }
     }
+    pub fn show_discovery_spinner(&self) -> bool {
+        matches!(self.discovering, Some(BranchDiscovery::Loading))
+    }
+
+    pub fn branch_candidates(&self) -> &Arc<[Branch]> {
+        self.incoming_branches.as_ref().unwrap_or(&self.branches)
+    }
+
+    pub fn apply_branch_results(&mut self, branches: Arc<[Branch]>, ids: Vec<usize>) {
+        let selected = self
+            .results
+            .get(self.selected)
+            .map(|&id| &self.branches[id].full);
+        self.selected = selected
+            .and_then(|full| ids.iter().position(|&id| branches[id].full == *full))
+            .unwrap_or_else(|| self.selected.min(ids.len().saturating_sub(1)));
+        self.branches = branches;
+        self.results = ids.into();
+    }
+
     pub fn search_branches(&mut self, query: &str) {
-        self.set_results(matching_branches(&self.branches, query.trim(), || true));
+        self.set_results(matching_branches(
+            self.branch_candidates(),
+            query.trim(),
+            || true,
+        ));
     }
     // Row zero follows the branch even when found by SHA or subject.
     pub fn commit_choice(&self, id: usize) -> CommitChoice<'_> {
@@ -486,6 +518,9 @@ impl FilePicker {
     }
 
     pub fn set_results(&mut self, results: Vec<usize>) {
+        if let Some(branches) = self.incoming_branches.take() {
+            self.branches = branches;
+        }
         self.reset_results(results.into());
     }
     fn reset_results(&mut self, results: Arc<[usize]>) {

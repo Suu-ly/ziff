@@ -300,7 +300,7 @@ impl Viewer {
                 Some(next) => Candidates::Changes(next.paths.clone(), next.tree.matches().to_vec()),
                 None => Candidates::Changes(self.review_paths.clone(), self.shown.clone()),
             },
-            PickerKind::Branch(_) => Candidates::Branches(picker.branches.clone()),
+            PickerKind::Branch(_) => Candidates::Branches(picker.branch_candidates().clone()),
             PickerKind::Commit(_) if !picker.commits.is_empty() => {
                 Candidates::Commits(picker.commits.clone())
             }
@@ -347,9 +347,10 @@ impl Viewer {
                         cx.notify();
                         return;
                     }
-                    if pending.preserve_page {
-                        // Remote-only matches are appended, so existing row indices stay stable.
-                        picker.results = ids.into();
+                    if pending.preserve_page
+                        && let Some(branches) = picker.incoming_branches.take()
+                    {
+                        picker.apply_branch_results(branches, ids);
                     } else {
                         picker.set_results(ids);
                     }

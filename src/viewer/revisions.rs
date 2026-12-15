@@ -1,5 +1,5 @@
 use super::*;
-use crate::history;
+use crate::{history, navigation::BranchDiscovery};
 use std::ops::Range;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -90,6 +90,77 @@ impl Histories {
     }
 }
 
+const BRANCH_TTL: Duration = Duration::from_secs(5 * 60);
+const BRANCH_RETRY: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub(super) struct BranchCache {
+    root: PathBuf,
+    snapshot: Option<BranchSnapshot>,
+    next_check: Option<Instant>,
+    warning: Option<String>,
+    pending: Option<Arc<()>>,
+}
+
+struct BranchSnapshot {
+    heads: Arc<[git::Branch]>,
+    refs: Arc<[git::Branch]>,
+    merged: Arc<[git::Branch]>,
+}
+
+impl BranchSnapshot {
+    fn new(heads: Arc<[git::Branch]>, refs: Arc<[git::Branch]>) -> Self {
+        let merged = git::merge_branches(&refs, &heads);
+        Self {
+            heads,
+            refs,
+            merged,
+        }
+    }
+
+    fn branches(&mut self, refs: &Arc<[git::Branch]>) -> Arc<[git::Branch]> {
+        // A comparison may have fetched a previously untracked branch.
+        if !Arc::ptr_eq(&self.refs, refs) {
+            self.merged = git::merge_branches(refs, &self.heads);
+            self.refs = refs.clone();
+        }
+        self.merged.clone()
+    }
+}
+
+impl BranchCache {
+    pub(super) fn invalidate(&mut self) {
+        // Retain the previous heads as a fallback if a remote is offline.
+        self.next_check = None;
+        self.pending = None;
+    }
+
+    fn branches(&mut self, review: &Review) -> Arc<[git::Branch]> {
+        self.snapshot.as_mut().map_or_else(
+            || review.refs.clone(),
+            |snapshot| snapshot.branches(&review.refs),
+        )
+    }
+
+    fn complete(&mut self, result: anyhow::Result<(BranchSnapshot, Vec<String>)>, now: Instant) {
+        self.pending = None;
+        self.warning = match result {
+            Ok((snapshot, failed)) => {
+                self.snapshot = Some(snapshot);
+                (!failed.is_empty()).then(|| format!("Could not check {}", failed.join(", ")))
+            }
+            Err(_) => Some("Could not list Git remotes.".into()),
+        };
+        self.next_check = Some(
+            now + if self.warning.is_some() {
+                BRANCH_RETRY
+            } else {
+                BRANCH_TTL
+            },
+        );
+    }
+}
+
 impl Viewer {
     pub fn pick_revision(&mut self, kind: PickerKind, w: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_diff_menu(w, cx);
@@ -112,9 +183,7 @@ impl Viewer {
         picker.kind = kind;
         let field = match kind {
             PickerKind::Branch(_) => {
-                picker.branches = self.review.refs.clone();
-                picker.search_branches("");
-                self.discover_branches(&mut picker, cx);
+                self.open_branches(&mut picker, cx);
                 &self.ui.branches
             }
             PickerKind::Commit(side) => {
@@ -139,10 +208,39 @@ impl Viewer {
         cx.notify();
     }
 
-    fn discover_branches(&mut self, picker: &mut FilePicker, cx: &mut Context<Self>) {
-        let token = Arc::downgrade(picker.discovering.insert(Arc::new(())));
-        let root = self.review.root.clone();
-        let known = picker.branches.clone();
+    fn open_branches(&mut self, picker: &mut FilePicker, cx: &mut Context<Self>) {
+        let cache = &mut self.branch_cache;
+        if cache.root != self.review.root {
+            *cache = BranchCache {
+                root: self.review.root.clone(),
+                ..Default::default()
+            };
+        }
+        picker.branches = cache.branches(&self.review);
+        picker.branch_warning = cache.warning.clone();
+        picker.search_branches("");
+        if cache
+            .next_check
+            .is_some_and(|next| cx.background_executor().now() < next)
+        {
+            return;
+        }
+        picker.discovering = Some(if cache.snapshot.is_none() {
+            BranchDiscovery::Loading
+        } else {
+            BranchDiscovery::Refreshing
+        });
+        if cache.pending.is_some() {
+            return;
+        }
+        let token = Arc::downgrade(cache.pending.insert(Arc::new(())));
+        let root = cache.root.clone();
+        let refs = self.review.refs.clone();
+        let previous = cache
+            .snapshot
+            .as_ref()
+            .map(|s| s.heads.clone())
+            .unwrap_or_default();
         #[cfg(test)]
         let gate = self.discovery_gate.take();
         let active = token.clone();
@@ -151,8 +249,9 @@ impl Viewer {
             if let Some(gate) = gate {
                 let _ = gate.recv().await;
             }
-            anyhow::ensure!(active.strong_count() > 0, "Branch picker closed");
-            git::discover_branches(&root, known)
+            anyhow::ensure!(active.strong_count() > 0, "Branch discovery cancelled");
+            let discovery = git::discover_branches(&root, &previous)?;
+            Ok((BranchSnapshot::new(discovery.heads, refs), discovery.failed))
         });
         cx.spawn(async move |this, cx| {
             let discovered = work.await;
@@ -160,47 +259,29 @@ impl Viewer {
                 if token.strong_count() == 0 {
                     return;
                 }
-                v.accept_discovery(discovered, cx);
+                v.branch_cache
+                    .complete(discovered, cx.background_executor().now());
+                v.accept_discovery(cx);
             });
         })
         .detach();
     }
 
-    fn accept_discovery(
-        &mut self,
-        discovered: anyhow::Result<git::Discovery>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(picker) = self.picker.as_mut() else {
+    fn accept_discovery(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = self.picker.as_mut().filter(|p| p.discovering.is_some()) else {
             return;
         };
         picker.discovering = None;
+        picker.branch_warning = self.branch_cache.warning.clone();
+        let branches = self.branch_cache.branches(&self.review);
         cx.notify();
-        let has_new_branches = match discovered {
-            Ok(discovery) => {
-                if !discovery.failed.is_empty() {
-                    picker.branch_warning =
-                        Some(format!("Could not check {}", discovery.failed.join(", ")));
-                }
-                let added = discovery.branches.len() > picker.branches.len();
-                picker.branches = discovery.branches;
-                added
-            }
-            Err(_) => {
-                picker.branch_warning = Some("Could not list Git remotes.".into());
-                false
-            }
-        };
-        // If matching already finished with no local candidates, run
-        // the final query once and consume any queued navigation.
-        if !has_new_branches && (!picker.results.is_empty() || picker.pending.is_none()) {
-            return;
-        }
         let query = self.ui.branches.read(cx).value();
         if query.trim().is_empty() {
-            picker.results = (0..picker.branches.len()).collect();
+            let ids = (0..branches.len()).collect();
+            picker.apply_branch_results(branches, ids);
             return;
         }
+        picker.incoming_branches = Some(branches);
         let previous = picker.pending.take();
         self.match_picker(&query, cx);
         if let Some(pending) = self.picker.as_mut().and_then(|p| p.pending.as_mut()) {

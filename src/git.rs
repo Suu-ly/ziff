@@ -151,7 +151,7 @@ pub struct Branch {
     pub tip: String,
     pub name: String,
     pub remote: bool,
-    full: String,
+    pub(crate) full: String,
     pub fetch: Option<RemoteBranch>,
 }
 
@@ -199,11 +199,11 @@ impl RemoteBranch {
 }
 
 pub struct Discovery {
-    pub branches: std::sync::Arc<[Branch]>,
+    pub heads: std::sync::Arc<[Branch]>,
     pub failed: Vec<String>,
 }
 
-pub fn discover_branches(root: &Path, known: std::sync::Arc<[Branch]>) -> Result<Discovery> {
+pub fn discover_branches(root: &Path, previous: &[Branch]) -> Result<Discovery> {
     use rayon::prelude::*;
     let remotes = value(root, &["remote"])?;
     let listings: Vec<_> = remotes
@@ -215,36 +215,52 @@ pub fn discover_branches(root: &Path, known: std::sync::Arc<[Branch]>) -> Result
             )
         })
         .collect();
-    Ok(merge_branches(known, listings))
+    Ok(collect_heads(previous, listings))
 }
 
-fn merge_branches(
-    known: std::sync::Arc<[Branch]>,
-    listings: Vec<(&str, Result<String>)>,
-) -> Discovery {
+fn collect_heads(previous: &[Branch], listings: Vec<(&str, Result<String>)>) -> Discovery {
     let mut failed = vec![];
-    let mut additional = Vec::new();
-    let tracked: std::collections::HashSet<_> = known.iter().map(|b| b.full.as_str()).collect();
+    let mut heads = Vec::new();
     for (remote, listing) in listings {
-        let Ok(listing) = listing else {
-            failed.push(remote.to_owned());
-            continue;
-        };
-        additional.extend(
-            listing
-                .lines()
-                .filter_map(|line| remote_head(remote, line))
-                .filter(|branch| !tracked.contains(branch.full.as_str())),
-        );
+        match listing {
+            Ok(listing) => {
+                heads.extend(listing.lines().filter_map(|line| remote_head(remote, line)))
+            }
+            Err(_) => {
+                failed.push(remote.to_owned());
+                heads.extend(
+                    previous
+                        .iter()
+                        .filter(|branch| branch.fetch.as_ref().is_some_and(|r| r.remote == remote))
+                        .cloned(),
+                );
+            }
+        }
     }
-    additional.sort_by(|a, b| a.name.cmp(&b.name));
-    additional.dedup_by(|a, b| a.full == b.full);
-    let branches = if additional.is_empty() {
-        known
-    } else {
-        known.iter().cloned().chain(additional).collect()
-    };
-    Discovery { branches, failed }
+    heads.sort_by(|a, b| a.name.cmp(&b.name));
+    heads.dedup_by(|a, b| a.full == b.full);
+    Discovery {
+        heads: heads.into(),
+        failed,
+    }
+}
+
+pub fn merge_branches(
+    known: &std::sync::Arc<[Branch]>,
+    heads: &[Branch],
+) -> std::sync::Arc<[Branch]> {
+    if heads.is_empty() {
+        return known.clone();
+    }
+    let tracked: std::collections::HashSet<_> = known.iter().map(|b| b.full.as_str()).collect();
+    let mut additional = heads
+        .iter()
+        .filter(|branch| !tracked.contains(branch.full.as_str()))
+        .peekable();
+    if additional.peek().is_none() {
+        return known.clone();
+    }
+    known.iter().chain(additional).cloned().collect()
 }
 
 fn remote_head(remote: &str, line: &str) -> Option<Branch> {

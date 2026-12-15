@@ -220,6 +220,7 @@ pub struct Viewer {
     pub segment_focus: [FocusHandle; 4],
     pub segment_motion: [Slide; 4],
     histories: revisions::Histories,
+    branch_cache: revisions::BranchCache,
     pub rows: Vec<Row>,
     pub collapsed: HashSet<usize>,
     pub active_file: Option<usize>,
@@ -543,6 +544,7 @@ impl Viewer {
             segment_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             segment_motion: std::array::from_fn(|_| Slide::radius()),
             histories: Default::default(),
+            branch_cache: Default::default(),
             rows: vec![],
             collapsed: HashSet::new(),
             active_file: None,
@@ -704,6 +706,7 @@ impl Viewer {
         if self.pending.is_some() {
             return;
         }
+        self.branch_cache.invalidate();
         self.reload_revisions(
             ComparisonRequest {
                 source: self.review.source.clone(),
@@ -748,6 +751,7 @@ impl Viewer {
     }
     fn reload_revisions(&mut self, request: ComparisonRequest, cx: &mut Context<Self>) {
         if request.trigger == LoadTrigger::Repository {
+            self.branch_cache = Default::default();
             self.opened_at = Instant::now();
             self.workspace.reset(self.mode());
             self.diff_menu = None;
@@ -901,6 +905,9 @@ impl Viewer {
         cx.notify();
     }
     fn install_comparison(&mut self, review: Review, cx: &mut Context<Self>) {
+        if self.review.root != review.root {
+            self.branch_cache = Default::default();
+        }
         self.workspace.reset(self.mode());
         let same_branches = self.same_branches(&review);
         let file_selection = (self.selection, self.selected_diff);
