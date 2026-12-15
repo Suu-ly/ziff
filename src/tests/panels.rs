@@ -766,6 +766,108 @@ fn find_seeds_only_from_selected_code_in_both_views(cx: &mut gpui::TestAppContex
 }
 
 #[gpui::test]
+fn upper_warning_exits_within_its_slot_while_lower_one_is_paused(cx: &mut gpui::TestAppContext) {
+    let repo = comparison(1);
+    let (_, view, cx) = open_view(&repo, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.warn("First", cx);
+            v.warn("Second", cx);
+        })
+    });
+    cx.run_until_parked();
+    advance_animation(cx, 300);
+    let first = cx.debug_bounds("Warning toast 1").unwrap();
+    let second = cx.debug_bounds("Warning toast 2").unwrap();
+    assert!(first.bottom() < second.top());
+    cx.simulate_mouse_move(second.center(), None, Default::default());
+    cx.run_until_parked();
+    advance_animation(cx, 7700);
+    advance_animation(cx, 150);
+    let top = cx.debug_bounds("Warning toast 1").unwrap().top();
+    assert!(top > first.top() && top < first.bottom());
+    assert_eq!(cx.debug_bounds("Warning toast 2"), Some(second));
+    advance_animation(cx, 150);
+    assert_eq!(cx.update(|_, cx| view.read(cx).warnings.ids()), [2]);
+    cx.simulate_mouse_move(point(px(1.), px(1.)), None, Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.toggle_animation(crate::store::Animation::Floating, cx);
+            v.warn("Third", cx);
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.debug_bounds("Warning toast 3").unwrap().bottom(),
+        second.bottom()
+    );
+    advance_animation(cx, 8000);
+    assert!(cx.update(|_, cx| view.read(cx).warnings.ids().is_empty()));
+}
+
+#[gpui::test]
+fn simultaneous_exits_keep_only_the_last_toast_moving_offscreen(cx: &mut gpui::TestAppContext) {
+    let repo = comparison(1);
+    let (_, view, cx) = open_view(&repo, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.warn("First", cx);
+            v.warn("Second", cx);
+            v.warn("First", cx);
+        })
+    });
+    cx.run_until_parked();
+    advance_animation(cx, 300);
+    let lower = cx.debug_bounds("Warning toast 2").unwrap();
+    assert_eq!(cx.update(|_, cx| view.read(cx).warnings.ids()), [1, 2]);
+    advance_animation(cx, 7700);
+    advance_animation(cx, 150);
+    let first = cx.debug_bounds("Warning toast 1").unwrap();
+    let second = cx.debug_bounds("Warning toast 2").unwrap();
+    assert!(first.top() < lower.bottom() && second.top() > lower.bottom());
+    assert_eq!(second.size, lower.size);
+    advance_animation(cx, 150);
+    assert!(cx.update(|_, cx| view.read(cx).warnings.ids().is_empty()));
+}
+
+#[gpui::test]
+fn duplicate_warning_refreshes_pauses_and_reverses(cx: &mut gpui::TestAppContext) {
+    let repo = comparison(1);
+    let (_, view, cx) = open_view(&repo, cx);
+    let show = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.warn("Retry", cx)));
+        cx.run_until_parked();
+    };
+    let card = |cx: &mut gpui::VisualTestContext| cx.debug_bounds("Warning toast 1").unwrap();
+    show(cx);
+    advance_animation(cx, 7000);
+    let full = card(cx);
+    show(cx);
+    assert_eq!(card(cx), full);
+    advance_animation(cx, 7500);
+    assert_eq!(card(cx), full);
+    cx.simulate_mouse_move(full.center(), None, Default::default());
+    cx.run_until_parked();
+    show(cx);
+    advance_animation(cx, 9500);
+    assert_eq!(card(cx), full);
+    cx.simulate_mouse_move(point(px(1.), px(1.)), None, Default::default());
+    cx.run_until_parked();
+    advance_animation(cx, 7999);
+    assert_eq!(card(cx), full);
+    advance_animation(cx, 1);
+    advance_animation(cx, 60);
+    let exiting = card(cx);
+    assert!(exiting.top() > full.top());
+    show(cx);
+    assert_eq!(card(cx), exiting);
+    advance_animation(cx, 300);
+    assert_eq!(card(cx), full);
+    assert_eq!(cx.update(|_, cx| view.read(cx).warnings.ids()), [1]);
+}
+
+#[gpui::test]
 fn missing_server_notices_queue_pause_and_reveal_settings(cx: &mut gpui::TestAppContext) {
     use crate::lsp::{LanguageAdapter::*, install::Status};
     let repo = comparison(1);

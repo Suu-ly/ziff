@@ -188,14 +188,48 @@ impl Viewer {
             ))
     }
 
-    pub(super) fn server_toast(&self, frame: ServerToast, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn toast_stack(
+        &self,
+        missing: Option<ServerToast>,
+        warnings: Vec<WarningToast>,
+        feedback_below: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let zoom = self.state.zoom;
-        let content = self.missing_server_notice(frame, cx);
-        let card = self
-            .feedback_card()
-            .debug_selector(|| "Server toast".into());
-        // The zero-height anchor sits above any other feedback. Lay out at the
-        // final width, then translate paint and hit testing together.
+        let mut cards = Vec::new();
+        if let Some(frame) = missing {
+            let card = self
+                .feedback_card()
+                .debug_selector(|| "Server toast".into())
+                .child(self.missing_server_notice(frame, cx));
+            cards.push((
+                card,
+                frame.progress,
+                ElementId::from(("server-slide", frame.adapter as usize)),
+            ));
+        }
+        for frame in warnings {
+            let id = frame.id;
+            let key = ElementId::from((ElementId::from("review-warning"), frame.message.clone()));
+            let body = column()
+                .id(key.clone())
+                .w_full()
+                .min_w_0()
+                .when(!frame.exiting, |s| {
+                    s.occlude().on_hover(cx.listener(move |v, over, _, cx| {
+                        v.warnings.hover(id, *over);
+                        cx.notify();
+                    }))
+                })
+                .child(warning(frame.message, self.colors));
+            let card = self
+                .feedback_card()
+                .debug_selector(|| format!("Warning toast {id}"))
+                .child(body);
+            cards.push((card, frame.progress, key));
+        }
+        // Measure from the bottom up. Each card contributes its animated height
+        // to the stack, keeping layout, pointer targets and painting together.
         canvas(
             move |anchor, w, cx| {
                 let viewport = w.viewport_size();
@@ -204,18 +238,53 @@ impl Viewer {
                     .min(viewport.width * 0.9)
                     .min(viewport.width - zoom.px(32.))
                     .max(px(1.));
-                let mut toast = card.w(width).child(content).into_any_element();
-                let extent = toast.layout_as_root(
-                    size(AvailableSpace::Definite(width), AvailableSpace::MinContent),
-                    w,
-                    cx,
-                );
-                let top = anchor.top() - extent.height;
-                let y = top + (viewport.height - top) * (1. - frame.progress);
-                toast.prepaint_at(point(anchor.right() - extent.width, y), w, cx);
-                toast
+                let mut bottom = anchor.top();
+                let mut elements = Vec::new();
+                for (card, progress, key) in cards.into_iter().rev() {
+                    let mut toast = card.w(width).into_any_element();
+                    let extent = toast.layout_as_root(
+                        size(AvailableSpace::Definite(width), AvailableSpace::MinContent),
+                        w,
+                        cx,
+                    );
+                    let above = feedback_below || !elements.is_empty();
+                    // Keep the same destination during a reversal or when the
+                    // card below finishes its exit a frame earlier.
+                    let clipped = w.with_global_id(key, |id, w| {
+                        w.with_element_state(id, |previous: Option<bool>, _| {
+                            let clipped = if progress >= 1. {
+                                above
+                            } else {
+                                previous.unwrap_or(above)
+                            };
+                            (clipped, clipped)
+                        })
+                    });
+                    let extra = if clipped {
+                        px(0.)
+                    } else {
+                        viewport.height - anchor.top()
+                    };
+                    let y = bottom - extent.height * progress + extra * (1. - progress);
+                    let mask = ((above || clipped) && progress < 1.).then(|| ContentMask {
+                        bounds: Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(viewport.width, bottom.max(px(0.))),
+                        ),
+                    });
+                    w.with_content_mask(mask.clone(), |w| {
+                        toast.prepaint_at(point(anchor.right() - extent.width, y), w, cx);
+                    });
+                    bottom -= (extent.height + zoom.px(8.)) * progress;
+                    elements.push((toast, mask));
+                }
+                elements
             },
-            |_, mut toast, w, cx| toast.paint(w, cx),
+            |_, mut elements, w, cx| {
+                for (element, mask) in elements.iter_mut().rev() {
+                    w.with_content_mask(mask.take(), |w| element.paint(w, cx));
+                }
+            },
         )
         .size(px(0.))
     }

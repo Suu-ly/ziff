@@ -20,89 +20,67 @@ pub(crate) struct ServerToast {
     pub exiting: bool,
 }
 
-pub(crate) struct ServerNotices {
-    checking: HashSet<LanguageAdapter>,
-    queue: VecDeque<LanguageAdapter>,
+pub(crate) struct WarningToast {
+    pub id: usize,
+    pub message: SharedString,
+    pub progress: f32,
+    pub exiting: bool,
+}
+
+struct ToastClock {
     remaining: Duration,
     timer: Option<(Instant, Task<()>)>,
     hovered: bool,
     phase: Phase,
     slide: Slide,
-    pub(crate) reveal: Option<LanguageAdapter>,
 }
 
-impl ServerNotices {
-    #[cfg(test)]
-    pub(crate) fn current(&self) -> Option<LanguageAdapter> {
-        self.queue.front().copied()
-    }
-
-    pub(super) fn new() -> Self {
+impl Default for ToastClock {
+    fn default() -> Self {
         Self {
-            checking: HashSet::new(),
-            queue: VecDeque::new(),
             remaining: DISPLAY_TIME,
             timer: None,
             hovered: false,
             phase: Phase::Hidden,
             slide: Slide::toast(),
-            reveal: None,
         }
     }
+}
 
-    pub(crate) fn dismiss(&mut self, adapter: LanguageAdapter, cx: &Context<Viewer>) {
-        if self.queue.front() != Some(&adapter) {
-            self.queue.retain(|a| *a != adapter);
-            return;
-        }
-        match self.phase {
-            Phase::Hidden => self.advance(),
-            Phase::Showing => {
-                self.timer = None;
-                self.hovered = false;
-                self.phase = Phase::Exiting;
-                self.slide.set_at(false, cx.background_executor().now());
-            }
-            Phase::Exiting => {}
-        }
-    }
-
-    fn advance(&mut self) {
-        self.queue.pop_front();
+impl ToastClock {
+    fn refresh(&mut self, now: Instant) {
+        // Dropping the task cancels its deadline. A hovered toast starts the
+        // new countdown only after the pointer leaves.
+        self.timer = None;
         self.remaining = DISPLAY_TIME;
-        self.phase = Phase::Hidden;
-        self.slide = Slide::toast();
-    }
-
-    pub(crate) fn hover(&mut self, adapter: LanguageAdapter, over: bool) {
-        if self.phase == Phase::Showing && self.queue.front() == Some(&adapter) {
-            self.hovered = over;
+        if self.phase == Phase::Exiting {
+            self.phase = Phase::Showing;
+            self.slide.set_at(true, now);
         }
     }
 
-    fn frame(&self, now: Instant) -> Option<ServerToast> {
-        Some(ServerToast {
-            adapter: *self.queue.front()?,
-            progress: self.slide.value_at(now) as f32,
-            exiting: self.phase == Phase::Exiting,
-        })
+    fn dismiss(&mut self, now: Instant) {
+        self.timer = None;
+        self.hovered = false;
+        self.phase = Phase::Exiting;
+        self.slide.set_at(false, now);
     }
 
-    pub(crate) fn visible(
+    fn finished(&self, now: Instant, animate: bool) -> bool {
+        self.phase == Phase::Exiting && (!animate || !self.slide.moving_at(now))
+    }
+
+    fn tick(
         &mut self,
         blocked: bool,
         animate: bool,
         cx: &mut Context<Viewer>,
-    ) -> Option<ServerToast> {
+        expire: impl FnOnce(&mut Viewer, &mut Context<Viewer>) + 'static,
+    ) -> Option<f32> {
         let now = cx.background_executor().now();
-        // Opening Settings blocks new notices, but the previous one still slides out.
         if self.phase == Phase::Exiting {
-            if animate && self.slide.moving_at(now) {
-                return self.frame(now);
-            }
-            self.advance();
+            return Some(self.slide.value_at(now) as f32);
         }
-        let adapter = *self.queue.front()?;
         if blocked || self.hovered {
             if let Some((start, _)) = self.timer.take() {
                 self.remaining = self.remaining.saturating_sub(now.duration_since(start));
@@ -117,19 +95,150 @@ impl ServerNotices {
             let task = cx.spawn(async move |view, cx| {
                 delay.await;
                 let _ = view.update(cx, |v, cx| {
-                    v.server_notices.dismiss(adapter, cx);
+                    expire(v, cx);
                     cx.notify();
                 });
             });
             self.timer = Some((now, task));
         }
-        // A paused timer or temporarily hidden notice resumes the same entrance.
         self.phase = Phase::Showing;
         self.slide.set_at(true, now);
         if !animate {
             self.slide.finish();
         }
-        self.frame(now)
+        Some(self.slide.value_at(now) as f32)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ServerNotices {
+    checking: HashSet<LanguageAdapter>,
+    queue: VecDeque<LanguageAdapter>,
+    clock: ToastClock,
+    pub(crate) reveal: Option<LanguageAdapter>,
+}
+
+impl ServerNotices {
+    #[cfg(test)]
+    pub(crate) fn current(&self) -> Option<LanguageAdapter> {
+        self.queue.front().copied()
+    }
+
+    pub(crate) fn dismiss(&mut self, adapter: LanguageAdapter, cx: &Context<Viewer>) {
+        if self.queue.front() != Some(&adapter) {
+            self.queue.retain(|a| *a != adapter);
+            return;
+        }
+        match self.clock.phase {
+            Phase::Hidden => self.advance(),
+            Phase::Showing => self.clock.dismiss(cx.background_executor().now()),
+            Phase::Exiting => {}
+        }
+    }
+
+    fn announce(&mut self, adapter: LanguageAdapter, now: Instant) {
+        if self.queue.front() == Some(&adapter) {
+            self.clock.refresh(now);
+        } else if !self.queue.contains(&adapter) {
+            self.queue.push_back(adapter);
+        }
+    }
+
+    fn advance(&mut self) {
+        self.queue.pop_front();
+        self.clock = ToastClock::default();
+    }
+
+    pub(crate) fn hover(&mut self, adapter: LanguageAdapter, over: bool) {
+        if self.clock.phase == Phase::Showing && self.queue.front() == Some(&adapter) {
+            self.clock.hovered = over;
+        }
+    }
+
+    pub(crate) fn visible(
+        &mut self,
+        blocked: bool,
+        animate: bool,
+        cx: &mut Context<Viewer>,
+    ) -> Option<ServerToast> {
+        if self.clock.finished(cx.background_executor().now(), animate) {
+            self.advance();
+        }
+        let adapter = *self.queue.front()?;
+        let progress = self.clock.tick(blocked, animate, cx, move |v, cx| {
+            v.server_notices.dismiss(adapter, cx)
+        })?;
+        Some(ServerToast {
+            adapter,
+            progress,
+            exiting: self.clock.phase == Phase::Exiting,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Warnings {
+    next: usize,
+    messages: std::collections::BTreeMap<usize, (SharedString, ToastClock)>,
+}
+
+impl Warnings {
+    // The exact text identifies a warning. Its numeric handle only
+    // determines stack order and stays fixed through refresh and reversal.
+    fn show(&mut self, message: SharedString, now: Instant) {
+        if let Some((_, clock)) = self
+            .messages
+            .values_mut()
+            .find(|(text, _)| text == &message)
+        {
+            clock.refresh(now);
+        } else {
+            self.next += 1;
+            self.messages
+                .insert(self.next, (message, ToastClock::default()));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ids(&self) -> Vec<usize> {
+        self.messages.keys().copied().collect()
+    }
+
+    pub(crate) fn hover(&mut self, id: usize, over: bool) {
+        if let Some((_, clock)) = self.messages.get_mut(&id) {
+            clock.hovered = over;
+        }
+    }
+
+    pub(crate) fn frames(&mut self, animate: bool, cx: &mut Context<Viewer>) -> Vec<WarningToast> {
+        let now = cx.background_executor().now();
+        self.messages.retain(|_, (_, c)| !c.finished(now, animate));
+        self.messages
+            .iter_mut()
+            .map(|(&id, (message, clock))| {
+                let progress = clock
+                    .tick(false, animate, cx, move |v, cx| {
+                        if let Some((_, clock)) = v.warnings.messages.get_mut(&id) {
+                            clock.dismiss(cx.background_executor().now());
+                        }
+                    })
+                    .unwrap();
+                WarningToast {
+                    id,
+                    message: message.clone(),
+                    progress,
+                    exiting: clock.phase == Phase::Exiting,
+                }
+            })
+            .collect()
+    }
+}
+
+impl Viewer {
+    pub(crate) fn warn(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.warnings
+            .show(message.into(), cx.background_executor().now());
+        cx.notify();
     }
 }
 
@@ -164,7 +273,8 @@ impl Viewer {
         if self.server_notices.checking.remove(&adapter)
             && server.update(cx, |s, _| s.claim_missing_notice())
         {
-            self.server_notices.queue.push_back(adapter);
+            self.server_notices
+                .announce(adapter, cx.background_executor().now());
         }
     }
 

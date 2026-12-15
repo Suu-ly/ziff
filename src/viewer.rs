@@ -23,7 +23,7 @@ use gpui_component::{
     Theme, ThemeMode, VirtualListScrollHandle,
     input::{InputEvent, InputState},
 };
-pub(crate) use server_notices::ServerToast;
+pub(crate) use server_notices::{ServerToast, WarningToast};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -157,6 +157,7 @@ pub struct Viewer {
     definition_jump: Option<Task<()>>,
     preparing_file: std::sync::Weak<()>,
     pub(crate) server_notices: server_notices::ServerNotices,
+    pub(crate) warnings: server_notices::Warnings,
     pub(crate) editor_warning: Option<(crate::editor::Mismatch, usize)>,
     editor_request: usize,
     pub(crate) language_servers:
@@ -271,7 +272,6 @@ pub struct Viewer {
     pub(crate) hidden_indentation: bool,
     filter_save: Option<Task<()>>,
     pub status: String,
-    pub(crate) status_warning: bool,
     pub pending: Option<ComparisonRequest>,
     opened_at: Instant,
     data_dir: PathBuf,
@@ -463,7 +463,8 @@ impl Viewer {
             async {}
         }));
         let mut this = Self {
-            server_notices: server_notices::ServerNotices::new(),
+            server_notices: Default::default(),
+            warnings: Default::default(),
             editor_warning: None,
             editor_request: 0,
             language_servers,
@@ -594,7 +595,6 @@ impl Viewer {
             hidden_indentation: false,
             filter_save: None,
             status: String::new(),
-            status_warning: false,
             pending: None,
             opened_at: Instant::now(),
             data_dir,
@@ -665,12 +665,7 @@ impl Viewer {
         self.set_theme(w, cx);
         self.save();
     }
-    fn warn(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
-        self.message(message, cx);
-        self.status_warning = true;
-    }
     fn message(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
-        self.status_warning = false;
         self.status = message.into();
         self.status_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(4)).await;

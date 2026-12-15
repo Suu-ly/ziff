@@ -2992,7 +2992,12 @@ impl Viewer {
             .shadow_md()
     }
 
-    fn review_feedback(&self, missing: Option<ServerToast>, cx: &Context<Self>) -> Option<Div> {
+    fn review_feedback(
+        &self,
+        missing: Option<ServerToast>,
+        warnings: Vec<WarningToast>,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
         let p = self.colors;
         let filter_warning =
             !self.filter_error.is_empty() && (!self.filters_open || self.files.enabled);
@@ -3000,7 +3005,7 @@ impl Viewer {
             || !self.error.is_empty()
             || filter_warning
             || !self.status.is_empty();
-        if !other && missing.is_none() {
+        if !other && missing.is_none() && warnings.is_empty() {
             return None;
         }
         Some(
@@ -3011,7 +3016,9 @@ impl Viewer {
                 .items_end()
                 .gap_2()
                 .max_w(relative(0.9))
-                .when_some(missing, |s, toast| s.child(self.server_toast(toast, cx)))
+                .when(missing.is_some() || !warnings.is_empty(), |s| {
+                    s.child(self.toast_stack(missing, warnings, other, cx))
+                })
                 .when(other, |s| {
                     s.child(
                         self.feedback_card()
@@ -3027,11 +3034,7 @@ impl Viewer {
                                 s.child(warning(self.filter_error.clone(), p))
                             })
                             .when(!self.status.is_empty(), |s| {
-                                s.child(if self.status_warning {
-                                    warning(self.status.clone(), p)
-                                } else {
-                                    label(self.status.clone(), p.text)
-                                })
+                                s.child(label(self.status.clone(), p.text))
                             }),
                     )
                 }),
@@ -3059,12 +3062,16 @@ impl Render for Viewer {
             self.state.animations.floating,
             cx,
         );
+        let warnings = self.warnings.frames(self.state.animations.floating, cx);
         self.previews.begin_frame(now);
         self.check_started.retain(|_, started| {
             now.saturating_duration_since(*started) < crate::motion::CHECK_DURATION
         });
         if frame.progress.is_some()
             || missing.is_some_and(|toast| toast.exiting || toast.progress < 1.)
+            || warnings
+                .iter()
+                .any(|toast| toast.exiting || toast.progress < 1.)
             || skeleton.is_some()
             || !self.note_transfers.is_empty()
             || self.find_slide.moving()
@@ -3250,7 +3257,6 @@ impl Render for Viewer {
                     && self.shortcut_panel.is_none(),
                 |root| root.child(self.hover_card(w, cx)),
             )
-            .children(self.review_feedback(missing, cx))
             .when_some(
                 self.definition_notice
                     .as_ref()
@@ -3271,6 +3277,7 @@ impl Render for Viewer {
             .when(self.picker.is_some(), |root| {
                 root.child(self.quick_picker(w, cx))
             })
+            .children(self.review_feedback(missing, warnings, cx))
             .when_some(self.diff_menu.as_ref(), |root, menu| {
                 root.child(self.context_overlay(menu, w, cx))
             });
