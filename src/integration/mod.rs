@@ -85,6 +85,11 @@ pub trait ReviewProvider: Send + Sync {
     /// Stable, profile-safe identifier using ASCII letters, digits, dash or
     /// underscore. The standard profile name is reserved.
     fn id(&self) -> &'static str;
+    /// Only the original source of pre-profile records can interpret them.
+    /// Other integrations start with ordinary settings and local notes.
+    fn owns_legacy_reviews(&self) -> bool {
+        false
+    }
     fn validate(&self, input: &str) -> Result<(), &'static str>;
     fn authenticate(&self, op: &Operation) -> anyhow::Result<SessionChange>;
     fn resolve(&self, request: Request<'_, str>) -> anyhow::Result<Vec<Target>>;

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 struct Fixture {
+    legacy_owner: bool,
     repo: PathBuf,
 }
 
@@ -19,7 +20,14 @@ fn target(number: u64) -> Target {
 
 impl ReviewProvider for Fixture {
     fn id(&self) -> &'static str {
-        "fixture"
+        if self.legacy_owner {
+            "fixture"
+        } else {
+            "alternate"
+        }
+    }
+    fn owns_legacy_reviews(&self) -> bool {
+        self.legacy_owner
     }
     fn validate(&self, input: &str) -> Result<(), &'static str> {
         if input.starts_with("review:") {
@@ -133,7 +141,10 @@ impl IntegrationUi for TestUi {
 
 fn fixture(path: &Path) -> Option<Integration> {
     Some(Integration {
-        provider: Arc::new(Fixture { repo: path.into() }),
+        provider: Arc::new(Fixture {
+            legacy_owner: false,
+            repo: path.into(),
+        }),
         ui: Box::new(TestUi),
     })
 }
@@ -651,7 +662,22 @@ fn profiles_import_once_in_either_order_without_rewriting_legacy_data() {
         fs::create_dir_all(&root).unwrap();
         let path = root.join("review.json");
         fs::write(&path, &legacy).unwrap();
-        let provider = Fixture { repo: root.clone() };
+        let provider = Fixture {
+            legacy_owner: true,
+            repo: root.clone(),
+        };
+        let alternate = Fixture {
+            legacy_owner: false,
+            repo: root.clone(),
+        };
+        let other = load_profile(&root, Some(&alternate)).1.unwrap();
+        assert_eq!(other.notes.len(), 1);
+        assert!(other.deleted_imports.is_empty());
+        assert!(
+            !serde_json::to_string(&other.shortcuts)
+                .unwrap()
+                .contains("External")
+        );
         let read = |private: bool| {
             load_profile(&root, private.then_some(&provider as &dyn ReviewProvider))
         };

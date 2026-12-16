@@ -15,7 +15,8 @@ pub(crate) fn load_profile(
     );
     assert!(provider.is_none() || !name.eq_ignore_ascii_case("standard"));
     let dir = root.join("Profiles").join(name);
-    let result = initialize(root, &dir, provider).and_then(|_| State::load(&dir));
+    let legacy_owner = provider.filter(|p| p.owns_legacy_reviews());
+    let result = initialize(root, &dir, legacy_owner).and_then(|_| State::load(&dir));
     (dir, result)
 }
 

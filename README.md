@@ -63,7 +63,7 @@ The standard launcher calls `ziff::run(ziff::AppConfig::default())`. To add a re
 
 - Implement `ReviewProvider` for your service. Validate links and match remotes locally. Return stable targets and a snapshot containing source, merge base, target tip and normalized discussions. Use the request operation for cancellable subprocesses. Return only errors safe to show in the UI.
 - Implement `IntegrationUi` for the Settings section, command and review modal. Use the supplied `ReviewHost` for submission, refresh and notifications. Keep service-specific views and authentication in the launcher.
-- Choose a stable provider ID. The application uses it for the profile directory and imported comment identities. A profile imports the original saved review once. The standard and integration profiles then evolve independently.
+- Choose a stable provider ID. The application uses it for the profile directory and imported comment identities. A profile imports the original saved review once. Only the original provider should opt into importing legacy discussions and shortcuts through `owns_legacy_reviews`. The standard and integration profiles then evolve independently.
 - Run `sh scripts/verify.sh` to check formatting, test the viewer with and without a synthetic provider, and build the standard launcher. Downstream GPUI tests can enable the `test-support` development feature to use `integration::test_window` with a temporary support directory.
 - Use `sh scripts/bundle-app.sh <executable> <destination.app> [resource-script]` to stage a prebuilt executable. The optional script receives the staged app path before signing. Use `sh scripts/package-app.sh <signed.app> <destination.pkg>` to package that same bundle and verify its expanded contents.
 
