@@ -434,7 +434,9 @@ fn external_latest_follows_the_remote_without_pinning_the_review(cx: &mut gpui::
         cx.run_until_parked();
         cx.update(|w, cx| {
             view.update(cx, |v, cx| {
-                let branches = &v.picker.as_ref().unwrap().branches;
+                let picker = v.picker.as_ref().unwrap();
+                let branches = &picker.branches;
+                assert_eq!(branches[picker.results[picker.selected]].name, branch);
                 let current: Vec<_> = branches
                     .iter()
                     .filter(|b| side.is_current_branch(&v.review, b))
@@ -533,6 +535,56 @@ fn external_history_pins_only_older_commits(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+fn external_refresh_keeps_the_reading_position_after_a_new_snapshot(cx: &mut gpui::TestAppContext) {
+    let (upstream, checkout) = remote_review_checkout();
+    let root = upstream.path();
+    run(root, &["switch", "-q", "topic"]);
+    let body = (0..250).map(|i| format!("row {i}\n")).collect::<String>();
+    let update = |body: &str| {
+        fs::write(root.join("file01.txt"), body).unwrap();
+        commit(root, "update review");
+        run(root, &["branch", "-f", "remote-topic", "topic"]);
+    };
+    update(&body);
+    let (_data, view, cx) = open_with(&checkout, fixture(root), cx);
+    open_remote_review(cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let row = v
+                .rows
+                .iter()
+                .position(|r| {
+                    matches!(
+                        r,
+                        crate::viewer::Row::Code(1, Some(100), _)
+                            | crate::viewer::Row::Code(1, _, Some(100))
+                    )
+                })
+                .unwrap();
+            v.scroll.scroll_to(gpui::ListOffset {
+                item_ix: row,
+                offset_in_item: px(3.),
+            });
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    update(&format!("prefix\n{body}"));
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.session.is_some());
+        let top = v.scroll.logical_scroll_top();
+        assert_eq!(top.offset_in_item, px(3.));
+        assert!(matches!(
+            v.rows[top.item_ix],
+            crate::viewer::Row::Code(1, Some(101), _) | crate::viewer::Row::Code(1, _, Some(101))
+        ));
+    });
+}
+
+#[gpui::test]
 fn external_picker_separates_reviewed_commits_from_moving_remote_heads(
     cx: &mut gpui::TestAppContext,
 ) {
@@ -569,6 +621,13 @@ fn external_picker_separates_reviewed_commits_from_moving_remote_heads(
         (RefSide::Source, &source, "source advanced"),
     ] {
         open(cx, side);
+        for query in ["Latest", ""] {
+            cx.update(|w, cx| {
+                let field = view.read(cx).ui.commits.clone();
+                field.update(cx, |state, cx| state.set_value(query, w, cx));
+            });
+            cx.run_until_parked();
+        }
         cx.update(|_, cx| {
             let v = view.read(cx);
             assert_eq!(v.review.head, source);

@@ -81,6 +81,7 @@ impl FileTabStrip {
         self.tabs.extend(files.tabs.iter().map(|tab| {
             previous
                 .remove(&tab.id)
+                .filter(|header| header.hint.as_ref() == tab.path.to_string_lossy().as_ref())
                 .unwrap_or_else(|| TabHeader::new(tab))
         }));
         self.preview = files.preview_tab;

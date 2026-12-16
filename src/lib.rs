@@ -18,6 +18,7 @@ mod motion;
 mod navigation;
 mod operation;
 mod overlays;
+mod position;
 mod review_state;
 mod search;
 mod selection;

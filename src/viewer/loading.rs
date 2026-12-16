@@ -15,6 +15,7 @@ pub(crate) struct IncomingTree {
     pub tree: FileTree,
     pub scroll: VirtualListScrollHandle,
     pub selected: Option<usize>,
+    pub(super) open_in_files: Option<FileDestination>,
     pub hidden_indentation: bool,
     pub paths: ReviewPaths,
     stage: TreeStage,
@@ -105,10 +106,14 @@ impl Viewer {
             review,
             scroll: VirtualListScrollHandle::new(),
             selected: None,
+            open_in_files: None,
             hidden_indentation: false,
             stage,
         };
         incoming.refilter(&self.state, &filter);
+        if self.is_loading(LoadTrigger::Refresh) {
+            incoming.scroll.set_offset(self.sidebar_scroll.offset());
+        }
         if self.files.enabled
             && self.is_loading(LoadTrigger::Repository)
             && incoming.review.root != self.review.root
@@ -166,20 +171,27 @@ impl Viewer {
         } else {
             self.refilter(cx);
         }
-        let selected = next
-            .selected
-            .filter(|i| self.shown.binary_search(i).is_ok());
+        if let Some(destination) = next.open_in_files {
+            self.open_after_comparison(destination, cx);
+        }
         cx.background_spawn(async move { drop(next.review) })
             .detach();
-        self.scroll.scroll_to(ListOffset::default());
-        if !self.files.enabled {
-            if let Some(file) = selected {
-                self.jump_from(file, None, SelectionOrigin::TreeClick, cx);
-            } else {
-                // Following the initial header would undo manual scrolling and folder toggles.
-                self.active_file = self.shown.first().copied();
-            }
-        }
+    }
+
+    // Window-dependent navigation runs after the comparison and its scroll state are installed.
+    fn open_after_comparison(&self, destination: FileDestination, cx: &mut Context<Self>) {
+        let window = self.window;
+        let generation = self.generation;
+        let view = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, w, cx| {
+                let _ = view.update(cx, |v, cx| {
+                    if generation == v.generation && !v.files.enabled {
+                        v.open_in_file_view(destination, w, cx);
+                    }
+                });
+            });
+        });
     }
 
     pub(super) fn filter_incoming(&mut self, filter: &Filter) {
@@ -213,6 +225,7 @@ impl Viewer {
     ) {
         if let Some(next) = &mut self.incoming {
             if next.tree.matches().binary_search(&file).is_ok() {
+                next.open_in_files = None;
                 next.selected = Some(file);
                 if origin == SelectionOrigin::Navigation {
                     next.tree.reveal(file, &next.review.files[file].path);

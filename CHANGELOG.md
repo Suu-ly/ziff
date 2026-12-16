@@ -1,5 +1,21 @@
 # Ziff changelog
 
+## Unreleased
+
+## 1.3.0 — 2026-12-16
+
+### File navigation
+
+- Right-click a file in either sidebar or the blank area below a short file to open its context menu.
+- Choose **Open in File View** in a diff to open a permanent tab at the corresponding source line.
+- In File view, press **⌘⇧T** to reopen the last closed tab with its position, selection and scroll restored. Reopened tabs stay open alongside the current preview.
+
+### Refresh and revision pickers
+
+- Refresh keeps the file and code you were reading in view as branches advance. Both diff layouts, File view and external reviews support this behavior.
+- The **Refresh** button now shows progress without a second message in the lower-left corner of Diff or File view.
+- Branch and commit pickers highlight the current choice when opened and when you clear a search.
+
 ## 1.2.0 — 2026-12-16
 
 ### Reviewing changes

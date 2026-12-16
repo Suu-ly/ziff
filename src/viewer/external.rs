@@ -36,6 +36,7 @@ struct Ready {
     index: Arc<Index>,
     notes: Vec<Note>,
     comments_missing: bool,
+    mapped: Option<refresh::MappedRefresh>,
 }
 
 enum Step {
@@ -45,7 +46,12 @@ enum Step {
 }
 
 impl Load {
-    fn prepare(self, provider: &dyn ReviewProvider, op: &Operation) -> Result<Step> {
+    fn prepare(
+        self,
+        provider: &dyn ReviewProvider,
+        op: &Operation,
+        position: Option<refresh::Refresh>,
+    ) -> Result<Step> {
         let current = || op.current();
         ensure!(current(), "Cancelled");
         let mut choices = match self.link {
@@ -84,7 +90,9 @@ impl Load {
             target,
             display_pins,
         };
+        let mapped = position.map(|anchor| anchor.map(&review, &index, current));
         Ok(Step::Ready(Box::new(Ready {
+            mapped,
             review,
             session,
             notes,
@@ -216,6 +224,7 @@ impl Viewer {
         let worker = op.clone();
         let window = self.window;
         let refresh = load.refresh;
+        let position = refresh.then(|| refresh::Refresh::capture(self));
         let provider = self
             .integration
             .as_ref()
@@ -227,7 +236,7 @@ impl Viewer {
             let result = (|| {
                 ensure!(worker.current(), "Cancelled");
                 session = provider.authenticate(&worker)?;
-                load.prepare(provider.as_ref(), &worker)
+                load.prepare(provider.as_ref(), &worker, position)
             })();
             (session, result)
         });
@@ -383,6 +392,7 @@ impl Viewer {
             index,
             notes,
             comments_missing,
+            mapped,
         } = ready;
         // A refresh can change the available remote tips without changing the diff.
         if !refresh
@@ -430,7 +440,7 @@ impl Viewer {
             let old = std::mem::replace(&mut self.search_index, index);
             cx.background_spawn(async move { drop(old) }).detach();
             self.session = Some(session);
-            self.install_comparison(review, cx);
+            self.install_comparison(review, mapped, cx);
         }
         if let Some(draft) = draft {
             self.restore_review_draft(draft, was_inline, w, cx);

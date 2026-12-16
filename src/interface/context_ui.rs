@@ -1,11 +1,14 @@
 use super::*;
 use crate::editor::EditorTarget;
+use crate::git::{File, Review};
+use crate::whitespace::{Cells, WhitespaceDiff};
 
 #[derive(Clone, Copy)]
 pub(super) struct DiffLocation {
     pub file: usize,
     pub side: Side,
-    pub line: usize,
+    /// Original patch indices for the visible row. Headers have neither.
+    pub cells: Cells,
 }
 
 impl DiffLocation {
@@ -17,7 +20,7 @@ impl DiffLocation {
             } else {
                 Side::Source
             },
-            line: 1,
+            cells: (None, None),
         }
     }
 
@@ -30,35 +33,142 @@ impl DiffLocation {
 
     pub(super) fn secondary_click_at(
         self,
-        code: Option<(usize, TextLayout)>,
+        layout: Option<TextLayout>,
         cx: &Context<Viewer>,
     ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
-        cx.listener(move |viewer, event: &MouseDownEvent, w, cx| {
-            if event.button == MouseButton::Right
-                || (event.button == MouseButton::Left && event.modifiers.control)
-            {
-                w.prevent_default();
-                cx.stop_propagation();
-                let word = code
-                    .as_ref()
-                    .filter(|_| self.side == Side::Source)
-                    .and_then(|(line, layout)| {
-                        viewer.code_word_at(
-                            Pos {
-                                file: self.file,
-                                side: self.side,
-                                line: *line,
-                                byte: 0,
-                            },
-                            layout,
-                            event.position,
-                        )
-                    })
-                    .filter(|word| viewer.can_define(*word, cx));
-                viewer.open_diff_menu(self, word, event.position, w, cx);
-            }
+        secondary_click(cx, move |viewer, position, w, cx| {
+            let Some(target) = self.document_target(viewer) else {
+                return;
+            };
+            let word = layout
+                .as_ref()
+                .filter(|_| self.side == Side::Source)
+                .and_then(|layout| {
+                    viewer.code_word_at(
+                        Pos {
+                            file: self.file,
+                            side: self.side,
+                            line: self.cells.1?,
+                            byte: 0,
+                        },
+                        layout,
+                        position,
+                    )
+                })
+                .filter(|word| viewer.can_define(*word, cx));
+            viewer.open_diff_menu(target, MenuOrigin::Document(word), position, w, cx);
         })
     }
+
+    fn document_target(self, viewer: &Viewer) -> Option<MenuTarget> {
+        let review = &viewer.review;
+        if viewer.files.enabled {
+            let file = viewer.files.text()?;
+            let line = self
+                .cells
+                .1
+                .and_then(|i| file.lines.get(i)?.new)
+                .unwrap_or(1);
+            return Some(MenuTarget::source(review, &file.path, line));
+        }
+        let file = review.files.get(self.file)?;
+        Some(self.diff_target(review, file, viewer.projection(self.file)))
+    }
+
+    fn diff_target(
+        self,
+        review: &Review,
+        file: &File,
+        projection: Option<&WhitespaceDiff>,
+    ) -> MenuTarget {
+        let row = match self.side {
+            Side::Base => self.cells.0,
+            Side::Source => self.cells.1,
+        };
+        let line = row
+            .and_then(|i| self.side.number(file.lines.get(i)?))
+            .unwrap_or(1);
+        MenuTarget {
+            editor: EditorTarget::from_review(review, file, self.side == Side::Base, line),
+            file_view: (file.status != 'D').then(|| FileDestination {
+                path: file.path.clone(),
+                line: self
+                    .cells
+                    .1
+                    .and_then(|i| file.lines.get(i)?.new)
+                    .or_else(|| paired_source_line(file, projection, self.cells.0?)),
+            }),
+        }
+    }
+}
+
+// Unified replacements use the same alignment as split rows. A pure deletion
+// falls back to the closest surviving row, preferring the next on a tie.
+fn paired_source_line(
+    file: &File,
+    projection: Option<&WhitespaceDiff>,
+    row: usize,
+) -> Option<usize> {
+    let (at, count) = if let Some(diff) = projection {
+        (
+            diff.split
+                .iter()
+                .position(|(_, cells)| cells.0 == Some(row))?,
+            diff.split.len(),
+        )
+    } else {
+        // The first occupied cell of each raw pair follows patch order.
+        (
+            file.paired
+                .binary_search_by_key(&Some(row), |(a, b)| a.or(*b))
+                .ok()?,
+            file.paired.len(),
+        )
+    };
+    let source = |i: usize| {
+        let cells = match projection {
+            Some(diff) => diff.split.get(i)?.1,
+            None => *file.paired.get(i)?,
+        };
+        file.lines[cells.1?].new
+    };
+    (0..count).find_map(|distance| {
+        source(at + distance).or_else(|| at.checked_sub(distance).and_then(source))
+    })
+}
+
+fn secondary_click(
+    cx: &Context<Viewer>,
+    open: impl Fn(&mut Viewer, Point<Pixels>, &mut Window, &mut Context<Viewer>) + 'static,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    cx.listener(move |viewer, event: &MouseDownEvent, w, cx| {
+        if event.button == MouseButton::Right
+            || (event.button == MouseButton::Left && event.modifiers.control)
+        {
+            w.prevent_default();
+            cx.stop_propagation();
+            open(viewer, event.position, w, cx);
+        }
+    })
+}
+
+struct MenuTarget {
+    editor: EditorTarget,
+    file_view: Option<FileDestination>,
+}
+
+impl MenuTarget {
+    fn source(review: &Review, path: &std::path::Path, line: usize) -> Self {
+        Self {
+            editor: EditorTarget::source_file(review, path, line),
+            file_view: None,
+        }
+    }
+}
+
+enum MenuOrigin {
+    Document(Option<CodeWord>),
+    Tree,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +176,7 @@ enum Item {
     Definition,
     Open,
     Path,
+    FileView,
     Find,
     Note,
     Copy,
@@ -73,6 +184,7 @@ enum Item {
 
 pub(crate) struct DiffMenu {
     pub(crate) target: EditorTarget,
+    file_view: Option<FileDestination>,
     word: Option<CodeWord>,
     items: Vec<Item>,
     position: Point<Pixels>,
@@ -101,16 +213,54 @@ impl DiffMenu {
 }
 
 impl Viewer {
+    pub(super) fn tree_secondary_click(
+        &self,
+        mode: WorkspaceMode,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        let generation = self.comparison_id();
+        secondary_click(cx, move |viewer, position, w, cx| {
+            if viewer.mode() != mode || viewer.comparison_id() != generation {
+                return;
+            }
+            let target = match mode {
+                WorkspaceMode::Diff => {
+                    let review = viewer.tree_review();
+                    let Some(file) = review.files.get(index) else {
+                        return;
+                    };
+                    DiffLocation::header(index, file.status).diff_target(review, file, None)
+                }
+                WorkspaceMode::File => {
+                    let Some(entry) = viewer.sidebar_snapshot().entries().get(index) else {
+                        return;
+                    };
+                    let review = viewer
+                        .incoming
+                        .as_ref()
+                        .filter(|next| next.snapshot.is_some())
+                        .map_or(&viewer.review, |next| &next.review);
+                    MenuTarget::source(review, &entry.path, 1)
+                }
+            };
+            viewer.open_diff_menu(target, MenuOrigin::Tree, position, w, cx);
+        })
+    }
+
     fn open_diff_menu(
         &mut self,
-        location: DiffLocation,
-        word: Option<CodeWord>,
+        target: MenuTarget,
+        origin: MenuOrigin,
         position: Point<Pixels>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = self.selected_code().filter(|text| !text.is_empty());
-        let note_range = if self.files.enabled {
+        let (word, text) = match origin {
+            MenuOrigin::Document(word) => (word, self.selected_code().filter(|s| !s.is_empty())),
+            MenuOrigin::Tree => (None, None),
+        };
+        let note_range = if text.is_none() || self.files.enabled {
             None
         } else if self.selected_diff.is_some() {
             self.selected_diff
@@ -125,6 +275,9 @@ impl Viewer {
         } else {
             vec![Item::Find, Item::Note]
         };
+        if text.is_none() && target.file_view.is_some() {
+            items.push(Item::FileView);
+        }
         if word.is_some() {
             items.push(Item::Definition);
         }
@@ -138,12 +291,8 @@ impl Viewer {
         self.hover.reset();
         self.diff_menu = Some(DiffMenu {
             word,
-            target: EditorTarget::from_review(
-                &self.review,
-                self.code_file(location.file),
-                location.side == Side::Base,
-                location.line,
-            ),
+            target: target.editor,
+            file_view: target.file_view,
             items,
             position,
             text,
@@ -178,6 +327,11 @@ impl Viewer {
                 }
             }
             Item::Open => self.open_target(menu.target, cx),
+            Item::FileView => {
+                if let Some(destination) = menu.file_view {
+                    self.open_in_file_view(destination, w, cx);
+                }
+            }
             Item::Path => {
                 cx.write_to_clipboard(ClipboardItem::new_string(
                     menu.target.path.to_string_lossy().into_owned(),
@@ -238,6 +392,7 @@ impl Viewer {
                     Item::Definition => ("Go to Definition", Symbol::SourceCode),
                     Item::Open => ("Open in Editor", Symbol::Open),
                     Item::Path => ("Copy File Path", Symbol::Copy),
+                    Item::FileView => ("Open in File View", Symbol::File),
                     Item::Find => ("Find", Symbol::Find),
                     Item::Note => ("Add Note", Symbol::AddNote),
                     Item::Copy => ("Copy", Symbol::Copy),

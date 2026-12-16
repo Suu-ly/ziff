@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 #[action(namespace = review, no_json)]
 pub enum FileTabCommand {
     Close,
+    Reopen,
     Next,
     Previous,
     Position(usize),
@@ -16,6 +17,7 @@ pub enum FileTabCommand {
 impl FileTabCommand {
     pub const KEYS: &[(&str, Self)] = &[
         ("cmd-w", Self::Close),
+        ("cmd-shift-t", Self::Reopen),
         ("ctrl-tab", Self::Next),
         ("ctrl-shift-tab", Self::Previous),
         ("cmd-shift-]", Self::Next),

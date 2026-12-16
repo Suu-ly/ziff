@@ -249,6 +249,20 @@ fn svg_files_toggle_preserves_git_source_and_per_tab_selection(cx: &mut gpui::Te
             assert_eq!(v.selected_code().as_deref(), Some("svg"));
         })
     });
+    advance_animation(cx, WORKSPACE_MS);
+    cx.simulate_keystrokes("cmd-w");
+    cx.run_until_parked();
+    assert!(cx.update(|w, cx| {
+        let v = view.read(cx);
+        v.files.enabled && v.files.tabs.is_empty() && v.focus.is_focused(w)
+    }));
+    cx.simulate_keystrokes("cmd-shift-t");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.files.tab().unwrap().show_text);
+        assert_eq!(v.selected_code().as_deref(), Some("svg"));
+    });
     click(cx, "Show SVG preview");
     assert!(cx.update(|_, cx| view.read(cx).selected_code().is_none()));
     open(cx, "b.SVG");

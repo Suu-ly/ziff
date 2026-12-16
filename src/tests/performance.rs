@@ -490,3 +490,305 @@ fn failed_and_superseded_comparisons_discard_pending_navigation(cx: &mut gpui::T
         assert!(v.error.is_empty());
     });
 }
+
+fn large_branch_list(v: &mut crate::viewer::Viewer) {
+    v.review.refs = (0..10_000)
+        .map(|i| {
+            let name = if i == 9500 {
+                v.review.source.clone()
+            } else {
+                format!("branch-{i}")
+            };
+            git::Branch {
+                full: format!("refs/heads/{name}"),
+                name,
+                tip: v.review.head.clone(),
+                remote: false,
+                fetch: None,
+            }
+        })
+        .collect();
+}
+
+#[gpui::test]
+fn large_branch_picker_reveals_only_the_current_page_and_restores_it_after_search(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::navigation::{PickerKind, RefSide};
+    let repo = sample_review();
+    let (_data, view, cx) = open_view(&repo, cx);
+    let field = cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            large_branch_list(v);
+            v.pick_revision(PickerKind::Branch(RefSide::Source), w, cx);
+            v.ui.branches.clone()
+        })
+    });
+    cx.run_until_parked();
+    advance_animation(cx, 250);
+    let selected = cx.debug_bounds("ref-9500").unwrap();
+    let viewport = cx.debug_bounds("Picker viewport").unwrap();
+    assert!((selected.center().y - viewport.center().y).abs() <= px(1.));
+    assert!(cx.debug_bounds("ref-0").is_none());
+    assert!(cx.debug_bounds("ref-9400").is_none());
+    assert!(cx.debug_bounds("ref-9600").is_none());
+    for query in ["branch-1234", ""] {
+        cx.update(|w, cx| field.update(cx, |s, cx| s.set_value(query, w, cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let picker = view.read(cx).picker.as_ref().unwrap();
+            assert_eq!(picker.selected, if query.is_empty() { 9500 } else { 0 });
+        });
+    }
+}
+
+#[gpui::test]
+#[ignore = "local navigation timing fixture"]
+fn navigation_timings(cx: &mut gpui::TestAppContext) {
+    use crate::navigation::{PickerKind, RefSide};
+    use std::time::Instant;
+    let repo = sample_review();
+    let body = (0..20_000)
+        .map(|i| format!("body line {i}\n"))
+        .collect::<String>();
+    fs::write(repo.path().join("large.txt"), &body).unwrap();
+    commit(repo.path(), "large file");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let mut times = vec![];
+    for n in 0..5 {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let file = v
+                    .review
+                    .files
+                    .iter()
+                    .position(|f| f.name() == "large.txt")
+                    .unwrap();
+                v.jump(file, Some(15_000), cx);
+            })
+        });
+        cx.run_until_parked();
+        fs::write(
+            repo.path().join("large.txt"),
+            format!("{}{}", "extra\n".repeat(n + 1), body),
+        )
+        .unwrap();
+        commit(repo.path(), "new lines");
+        let t = Instant::now();
+        cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| view.read(cx).error.is_empty()));
+        times.push(t.elapsed());
+    }
+    times.sort();
+    eprintln!("refresh 20k lines median {:?}", times[2]);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            large_branch_list(v);
+            v.pick_revision(PickerKind::Branch(RefSide::Source), w, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.picker.as_ref().unwrap().results.len() >= 10_000);
+            v.dismiss_picker(w, cx);
+            let mut times = Vec::new();
+            for _ in 0..101 {
+                let t = Instant::now();
+                v.pick_revision(PickerKind::Branch(RefSide::Source), w, cx);
+                times.push(t.elapsed());
+                v.dismiss_picker(w, cx);
+            }
+            times.sort();
+            eprintln!("cached branch picker 10k rows setup median {:?}", times[50]);
+        })
+    });
+}
+
+fn numbered_body() -> String {
+    (0..300)
+        .map(|i| format!("line {i} {}\n", "α水 ".repeat(45)))
+        .collect()
+}
+
+fn refresh_position(v: &crate::viewer::Viewer) -> (String, String, gpui::Pixels) {
+    let top = v.scroll.logical_scroll_top();
+    let crate::viewer::Row::Code(file, a, b) = v.rows[top.item_ix] else {
+        panic!("Expected a code row, got {:?}", v.rows[top.item_ix])
+    };
+    let file = &v.review.files[file];
+    (
+        file.name().to_string(),
+        file.lines[b.or(a).unwrap()].text.to_string(),
+        top.offset_in_item,
+    )
+}
+
+#[gpui::test]
+fn refresh_follows_wrapped_code_and_renames_in_both_layouts(cx: &mut gpui::TestAppContext) {
+    let repo = sample_review();
+    let root = repo.path();
+    let body = numbered_body();
+    fs::write(root.join("middle.txt"), &body).unwrap();
+    fs::write(root.join("next.txt"), "next\n".repeat(160)).unwrap();
+    commit(root, "long body");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let refresh = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(view.read(cx).error.is_empty()));
+    };
+    for (split, count) in [(true, 110), (false, 3)] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.switch_layout(split, cx);
+                if split {
+                    v.toggle_file(0);
+                    v.expand_gap(1, 0, git::RevealFrom::Above, cx);
+                }
+                let row = v
+                    .rows
+                    .iter()
+                    .position(|r| {
+                        let crate::viewer::Row::Code(f, a, b) = *r else {
+                            return false;
+                        };
+                        let file = &v.review.files[f];
+                        file.name() == "middle.txt"
+                            && file.lines[b.or(a).unwrap()].text.starts_with("line 121 ")
+                    })
+                    .unwrap();
+                v.scroll.scroll_to(gpui::ListOffset {
+                    item_ix: row,
+                    offset_in_item: px(4.5),
+                });
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let before = cx.update(|_, cx| refresh_position(view.read(cx)));
+        fs::write(
+            root.join("middle.txt"),
+            format!("{}{}", "added\n".repeat(count), body),
+        )
+        .unwrap();
+        fs::write(root.join("0-new.txt"), "earlier in the list\n".repeat(100)).unwrap();
+        commit(root, "edit above");
+        refresh(cx);
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(refresh_position(v), before);
+            assert_eq!(v.review.files[v.active_file.unwrap()].name(), "middle.txt");
+            assert!(v.collapsed.contains(&1));
+            assert_eq!(v.review.files[2].gaps[0].hidden.len(), 100);
+        });
+    }
+    let before = cx.update(|_, cx| refresh_position(view.read(cx)));
+    fs::rename(root.join("middle.txt"), root.join("moved.txt")).unwrap();
+    commit(root, "rename file");
+    refresh(cx);
+    assert_eq!(
+        cx.update(|_, cx| refresh_position(view.read(cx))),
+        ("moved.txt".into(), before.1, before.2)
+    );
+    fs::remove_file(root.join("moved.txt")).unwrap();
+    commit(root, "remove file");
+    refresh(cx);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.review.files[v.active_file.unwrap()].name(), "next.txt");
+    });
+}
+
+#[gpui::test]
+fn refresh_prefers_an_incoming_selection(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(6);
+    let (_data, view, cx) = open_view(&repo, cx);
+    fs::write(repo.path().join("earlier.txt"), "abc").unwrap();
+    commit(repo.path(), "reorder files");
+    let (release, gate) = async_channel::bounded(1);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.jump(2, None, cx);
+            v.comparison_gate = Some(gate);
+            v.refresh(cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.incoming.is_some());
+            v.select_tree_file(4, crate::viewer::SelectionOrigin::TreeClick, cx);
+        })
+    });
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.active_file, Some(4));
+        assert_eq!(
+            v.rows[v.scroll.logical_scroll_top().item_ix],
+            crate::viewer::Row::Header(4)
+        );
+    });
+}
+
+#[gpui::test]
+fn file_refresh_relocates_text_and_keeps_inactive_tabs(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(3);
+    let body = numbered_body();
+    let root = repo.path();
+    fs::write(root.join("file01.txt"), &body).unwrap();
+    commit(root, "number rows");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, WORKSPACE_MS);
+    let open = |cx: &mut gpui::VisualTestContext, path: &str| {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.open_snapshot_file(Path::new(path), OpenMode::Permanent, cx)
+            })
+        });
+        cx.run_until_parked();
+    };
+    open(cx, "file01.txt");
+    cx.update(|_, cx| {
+        view.read(cx).document_scroll().scroll_to(gpui::ListOffset {
+            item_ix: 145,
+            offset_in_item: px(2.5),
+        })
+    });
+    open(cx, "file02.txt");
+    fs::write(
+        root.join("file01.txt"),
+        format!("{}{}", "earlier\n".repeat(90), body),
+    )
+    .unwrap();
+    commit(root, "lines above");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).files.active), Some(1));
+    open(cx, "file01.txt");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        let top = v.document_scroll().logical_scroll_top();
+        assert_eq!(top.item_ix, 235);
+        assert_eq!(top.offset_in_item, px(2.5));
+        assert!(
+            v.files.text().unwrap().lines[top.item_ix]
+                .text
+                .starts_with("line 145 ")
+        );
+    });
+    fs::rename(root.join("file01.txt"), root.join("moved.txt")).unwrap();
+    commit(root, "rename active tab");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files.tab().unwrap().path, Path::new("moved.txt"));
+        assert_eq!(v.files.tab_for_path(Path::new("moved.txt")), Some(0));
+        assert_eq!(v.document_scroll().logical_scroll_top().item_ix, 235);
+    });
+}

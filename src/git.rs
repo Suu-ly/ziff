@@ -905,6 +905,7 @@ fn parse_patch(file: &mut File, patch: &str) -> Result<()> {
 }
 #[derive(Debug)]
 pub struct ContextGap {
+    initial: Range<usize>,
     pub hidden: Range<usize>,
     pub has_previous: bool,
     pub has_next: bool,
@@ -964,6 +965,30 @@ impl ContextGap {
     }
 }
 
+// Preserve expansion from each hunk edge when the surrounding hunk structure
+// survives. The visible reading position is restored separately if hunks split.
+pub(crate) fn restore_expansions(old: &[ContextGap], new: &mut [ContextGap]) {
+    if old.len() != new.len() {
+        return;
+    }
+    for (a, b) in old.iter().zip(new) {
+        if a.has_previous != b.has_previous
+            || a.has_next != b.has_next
+            || a.initial == a.hidden
+            || a.initial.len() <= ContextGap::AUTO_REVEAL
+        {
+            continue;
+        }
+        if a.hidden.is_empty() {
+            b.reveal(a.direction, b.hidden.len());
+        } else {
+            b.reveal(RevealFrom::Above, a.hidden.start - a.initial.start);
+            b.reveal(RevealFrom::Below, a.initial.end - a.hidden.end);
+            b.direction = a.direction;
+        }
+    }
+}
+
 pub(crate) fn context_gaps<T>(lines: &[T], kind: impl Fn(&T) -> Kind) -> Vec<ContextGap> {
     const CONTEXT: usize = 3;
     let mut gaps = Vec::new();
@@ -984,6 +1009,7 @@ pub(crate) fn context_gaps<T>(lines: &[T], kind: impl Fn(&T) -> Kind) -> Vec<Con
             ..end.saturating_sub(if has_next { CONTEXT } else { 0 });
         if !hidden.is_empty() {
             let mut gap = ContextGap {
+                initial: hidden.clone(),
                 hidden,
                 has_previous,
                 has_next,

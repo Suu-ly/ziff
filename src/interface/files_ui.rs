@@ -191,26 +191,34 @@ impl Viewer {
             );
         }
         match &tab.document {
-            Some(Document::Text(..)) => {
+            Some(Document::Text(file, _)) => {
                 if !self.files.enabled {
                     return pane.child(div().relative().flex_1().min_h_0().child(
                         workspace_ui::outgoing_rows(&tab.scroll, |ix| self.source_row(ix, cx)),
                     ));
                 }
                 let view = cx.entity();
-                let preparing_definition = self
+                let preparing_source = self
                     .center_match
                     .as_ref()
-                    .is_some_and(|g| g.definition.is_some());
+                    .is_some_and(|g| g.source_range.is_some());
                 pane.child(
                     column()
                         .relative()
                         .flex_1()
                         .min_h_0()
                         .overflow_hidden()
+                        .on_any_mouse_down(
+                            DiffLocation {
+                                file: 0,
+                                side: Side::Source,
+                                cells: (None, file.lines.len().checked_sub(1)),
+                            }
+                            .secondary_click(cx),
+                        )
                         // The list reads its initial offset in prepaint. Measure the destination
                         // against the final pane width before the list lays out its first rows.
-                        .when(preparing_definition, |pane| {
+                        .when(preparing_source, |pane| {
                             let view = view.clone();
                             pane.child(
                                 canvas(

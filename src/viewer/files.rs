@@ -5,6 +5,12 @@ use crate::shortcuts::FileTabCommand;
 use crate::snapshot::{Document, OpenMode, Selection};
 use std::path::Path;
 
+pub(crate) struct FileDestination {
+    pub path: PathBuf,
+    /// One-based source line. File-level actions keep the tab's existing position.
+    pub line: Option<usize>,
+}
+
 impl Viewer {
     pub(crate) fn sidebar_snapshot(&self) -> &crate::snapshot::Workspace {
         self.incoming
@@ -157,6 +163,10 @@ impl Viewer {
         if files == self.files.enabled || self.is_loading(LoadTrigger::Repository) {
             return;
         }
+        self.file_destination = None;
+        if let Some(next) = &mut self.incoming {
+            next.open_in_files = None;
+        }
         self.dismiss_diff_menu(w, cx);
         self.dismiss_picker(w, cx);
         self.begin_view_transition(files, cx.background_executor().now());
@@ -190,6 +200,7 @@ impl Viewer {
             return;
         }
         self.cancel_definition();
+        self.file_destination = None;
         let tab_count = self.files.tabs.len();
         let previous = self.files.begin_listing(revision.clone());
         let preview = self.incoming.as_mut().and_then(|next| next.snapshot.take());
@@ -231,16 +242,18 @@ impl Viewer {
                 }
                 match result {
                     Ok(listing) => {
-                        let tab_count = v.files.tabs.len();
-                        v.files.accept(listing);
-                        if v.files.tabs.len() != tab_count {
+                        if v.files.accept(listing) {
                             v.sync_tab_headers(cx);
                         }
                         if v.files.enabled {
+                            if let Some(destination) = v.file_destination.take() {
+                                v.open_destination(destination, cx);
+                            }
                             v.files.reveal_active_file();
                         }
                     }
                     Err(err) => {
+                        v.file_destination = None;
                         v.files.listing = false;
                         v.files.error = Some(format!("Could not list files: {err}"));
                     }
@@ -285,8 +298,7 @@ impl Viewer {
                         .map_or_else(|| self.shown.clone(), |next| next.tree.matches().to_vec()),
                 ),
                 PickerKind::External => return,
-                PickerKind::Branch(_) => picker.search_branches(""),
-                PickerKind::Commit(_) => picker.show_all(),
+                PickerKind::Branch(_) | PickerKind::Commit(_) => picker.show_all(),
             }
             return;
         }
@@ -353,7 +365,7 @@ impl Viewer {
                     if pending.preserve_page
                         && let Some(branches) = picker.incoming_branches.take()
                     {
-                        picker.apply_branch_results(branches, ids);
+                        picker.apply_branch_results(branches, ids.into());
                     } else {
                         picker.set_results(ids);
                     }
@@ -445,9 +457,66 @@ impl Viewer {
         }
     }
 
+    pub(crate) fn open_in_file_view(
+        &mut self,
+        destination: FileDestination,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(next) = &mut self.incoming {
+            // The visible tree belongs to a comparison that can still fail.
+            next.open_in_files = Some(destination);
+            return;
+        }
+        self.switch_view(true, w, cx);
+        if self.files.listing {
+            self.file_destination = Some(destination);
+        } else {
+            self.open_destination(destination, cx);
+        }
+    }
+
+    fn open_destination(&mut self, destination: FileDestination, cx: &mut Context<Self>) {
+        if self.files.entry(&destination.path).is_none() {
+            self.warn("The file is unavailable in this source revision.", cx);
+            return;
+        }
+        self.open_snapshot_file(&destination.path, OpenMode::Permanent, cx);
+        if destination.line.is_some() {
+            self.set_file_svg_text(true, cx);
+            self.file_destination = Some(destination);
+            self.reveal_destination();
+        }
+    }
+
+    fn reveal_destination(&mut self) {
+        let Some(tab) = self.files.tab().filter(|tab| tab.document.is_some()) else {
+            return;
+        };
+        let Some(destination) = self.file_destination.take() else {
+            return;
+        };
+        if destination.path == tab.path
+            && let Some(row) = destination.line.and_then(|n| n.checked_sub(1))
+            && tab.text().is_some_and(|file| row < file.lines.len())
+        {
+            self.center_source_range(row, 0..0);
+        }
+    }
+
+    pub(super) fn center_source_range(&mut self, row: usize, bytes: std::ops::Range<usize>) {
+        self.center_match = Some(Rc::new(MatchGeometry {
+            row,
+            last_row: row,
+            source_range: Some(bytes),
+            ..Default::default()
+        }));
+    }
+
     pub fn open_snapshot_file(&mut self, path: &Path, mode: OpenMode, cx: &mut Context<Self>) {
         self.open_snapshot_from(path, mode, SelectionOrigin::Navigation, cx);
     }
+
     pub(crate) fn open_snapshot_from(
         &mut self,
         path: &Path,
@@ -505,25 +574,36 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = self.files.active else {
-            if *command == FileTabCommand::Close && self.files.tabs.is_empty() {
-                self.switch_view(false, w, cx);
-            }
-            return;
-        };
         let count = self.files.tabs.len();
-        let next = match *command {
-            FileTabCommand::Close => return self.close_file_tab(active, w, cx),
-            FileTabCommand::Next => (active + 1) % count,
-            FileTabCommand::Previous => (active + count - 1) % count,
-            FileTabCommand::Last => count - 1,
-            FileTabCommand::Position(i) if i < count => i,
-            FileTabCommand::Position(_) => return,
+        let next = match (*command, self.files.active) {
+            (FileTabCommand::Reopen, _) => return self.reopen_file_tab(w, cx),
+            (FileTabCommand::Close, Some(active)) => return self.close_file_tab(active, w, cx),
+            (FileTabCommand::Close, None) if count == 0 => return self.switch_view(false, w, cx),
+            (_, None) => return,
+            (FileTabCommand::Next, Some(active)) => (active + 1) % count,
+            (FileTabCommand::Previous, Some(active)) => (active + count - 1) % count,
+            (FileTabCommand::Last, _) => count - 1,
+            (FileTabCommand::Position(i), _) if i < count => i,
+            (FileTabCommand::Position(_), _) => return,
         };
         let focus_tab = self.file_tabs.read(cx).focus.contains_focused(w, cx);
         self.activate_tab(next, SelectionOrigin::Navigation, cx);
         if focus_tab {
             w.focus(&self.files.tabs[next].focus);
+        }
+    }
+
+    fn reopen_file_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(closed) = self.files.take_closed_tab() else {
+            return;
+        };
+        let focus_tab = self.file_tabs.read(cx).focus.contains_focused(w, cx);
+        self.stash_selection();
+        self.files.reopen(closed, cx.focus_handle().tab_stop(true));
+        self.sync_tab_headers(cx);
+        self.active_tab_changed(SelectionOrigin::Navigation, cx);
+        if focus_tab && let Some(tab) = self.files.tab() {
+            w.focus(&tab.focus);
         }
     }
 
@@ -537,7 +617,7 @@ impl Viewer {
         self.previews.forget_tab(self.files.tabs[index].id);
         self.files.close(index);
         self.sync_tab_headers(cx);
-        if focus_tab {
+        if focus_tab || self.files.tabs.is_empty() {
             w.focus(self.files.tab().map_or(&self.focus, |t| &t.focus));
         }
         if active {
@@ -546,6 +626,7 @@ impl Viewer {
         cx.notify();
     }
     fn active_tab_changed(&mut self, origin: SelectionOrigin, cx: &mut Context<Self>) {
+        self.file_destination = None;
         self.diff_menu = None;
         self.cancel_definition();
         self.hover.reset();
@@ -581,6 +662,7 @@ impl Viewer {
         let Some((request, document)) = self.files.start_load() else {
             return;
         };
+        let position = self.files.tab_mut().and_then(|tab| tab.position.take());
         let deadline = cx
             .background_executor()
             .timer(crate::snapshot::FIRST_FRAME_BUDGET);
@@ -590,39 +672,39 @@ impl Viewer {
         let cache = self.syntax.cache.clone();
         let work = cx.background_spawn(async move {
             let doc = document.read(&root);
+            let request = request.relocate(position, &doc);
             if doc.needs_highlight() {
-                let _ = send.try_send(doc.clone());
+                let _ = send.try_send((request, doc.clone()));
                 #[cfg(test)]
                 if let Some(gate) = gate {
                     let _ = gate.recv().await;
                 }
                 doc.highlight_with(&cache);
             }
-            doc
+            (request, doc)
         });
-        self.publish_file(request, readable, deadline, work, cx);
+        self.publish_file(readable, deadline, work, cx);
     }
 
     fn publish_file(
         &self,
-        request: crate::snapshot::TabLoad,
-        readable: async_channel::Receiver<Document>,
+        readable: async_channel::Receiver<(crate::snapshot::TabLoad, Document)>,
         deadline: Task<()>,
-        work: Task<Document>,
+        work: Task<(crate::snapshot::TabLoad, Document)>,
         cx: &mut Context<Self>,
     ) {
         // Slow parses publish their immutable text first. The same source index
         // and line allocations remain valid when the token table arrives.
         let partial = cx.spawn(async move |view, cx| {
             deadline.await;
-            if let Ok(doc) = readable.recv().await
+            if let Ok((request, doc)) = readable.recv().await
                 && doc.needs_highlight()
             {
                 let _ = view.update(cx, |v, cx| v.accept_file(request, doc, cx));
             }
         });
         cx.spawn(async move |view, cx| {
-            let doc = work.await;
+            let (request, doc) = work.await;
             drop(partial);
             let _ = view.update(cx, |v, cx| v.accept_file(request, doc, cx));
         })
@@ -640,6 +722,7 @@ impl Viewer {
             if installed {
                 self.warm_file_tab(cx);
                 self.search(&self.ui.find.read(cx).value(), false, cx);
+                self.reveal_destination();
             }
             cx.notify();
         }

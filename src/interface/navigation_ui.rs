@@ -339,6 +339,7 @@ impl Viewer {
                     return base
                         .id(("tracked", fi))
                         .debug_selector(|| format!("tracked-{fi}"))
+                        .capture_any_mouse_down(self.tree_secondary_click(mode, fi, cx))
                         .child(
                             name_column.child(
                                 branch
@@ -376,6 +377,7 @@ impl Viewer {
                 let hint = paths_tooltip(f);
                 base.id(("file", fi))
                     .debug_selector(|| format!("sidebar-{fi}"))
+                    .capture_any_mouse_down(self.tree_secondary_click(mode, fi, cx))
                     .child(
                         name_column.child(
                             branch
@@ -461,7 +463,11 @@ impl Viewer {
             }
             PickerKind::Branch(side) => {
                 let branch = &picker.branches[id];
-                let current = side.is_current_branch(&self.review, branch);
+                let current = if picker.incoming_branches.is_some() {
+                    side.is_current_branch(&self.review, branch)
+                } else {
+                    picker.current_revision == Some(id)
+                };
                 let (icon, kind) = if branch.remote {
                     (Symbol::Cloud, "remote")
                 } else {

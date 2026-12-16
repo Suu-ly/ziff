@@ -452,11 +452,14 @@ fn file_badge(status: char, p: Palette, size: u8) -> Option<Svg> {
 }
 
 pub fn spinner(color: u32, size: u8) -> impl IntoElement {
-    Symbol::Loading.icon_at(color, size).with_animation(
-        "loading",
-        Animation::new(std::time::Duration::from_millis(800)).repeat(),
-        |svg, turn| svg.with_transformation(Transformation::rotate(percentage(turn))),
-    )
+    Symbol::Loading
+        .icon_at(color, size)
+        .debug_selector(|| "Spinner".into())
+        .with_animation(
+            "loading",
+            Animation::new(std::time::Duration::from_millis(800)).repeat(),
+            |svg, turn| svg.with_transformation(Transformation::rotate(percentage(turn))),
+        )
 }
 
 fn icon_button(
@@ -674,6 +677,16 @@ impl Viewer {
                 v.toggle_panel(Page::Notes, w, cx);
             }))
     }
+    pub(crate) fn refresh_icon(&self) -> Symbol {
+        if self.is_loading(LoadTrigger::Refresh)
+            || (self.review_load.is_some() && self.picker.is_none())
+        {
+            Symbol::Loading
+        } else {
+            Symbol::Refresh
+        }
+    }
+
     fn topbar(&self, w: &Window, cx: &Context<Self>) -> Div {
         let p = self.colors;
         let compact = w.viewport_size().width < self.state.zoom.px(1160.);
@@ -737,13 +750,7 @@ impl Viewer {
             .child(icon_button(
                 "reload",
                 "Refresh",
-                if self.is_loading(LoadTrigger::Refresh)
-                    || (self.review_load.is_some() && self.picker.is_none())
-                {
-                    Symbol::Loading
-                } else {
-                    Symbol::Refresh
-                },
+                self.refresh_icon(),
                 false,
                 p,
                 cx,
@@ -1917,7 +1924,7 @@ impl Viewer {
                     DiffLocation {
                         file: fi,
                         side,
-                        line: 1,
+                        cells,
                     }
                     .secondary_click(cx),
                 )
@@ -1946,7 +1953,7 @@ impl Viewer {
                             DiffLocation {
                                 file: fi,
                                 side: gutter_side,
-                                line,
+                                cells,
                             }
                             .secondary_click(cx),
                         )
@@ -1961,6 +1968,7 @@ impl Viewer {
                     MouseButton::Left,
                     cx.listener(move |v, e: &MouseUpEvent, _, cx| {
                         if !e.modifiers.platform
+                            && !e.modifiers.control
                             && e.click_count == 1
                             && let Some(line) = n
                         {
@@ -2054,9 +2062,9 @@ impl Viewer {
                 DiffLocation {
                     file: fi,
                     side,
-                    line: side.number(line).unwrap(),
+                    cells,
                 }
-                .secondary_click_at(Some((li, layout.clone())), cx),
+                .secondary_click_at(Some(layout.clone()), cx),
             )
             .bg(rgb(bg))
             .cursor(CursorStyle::IBeam)
@@ -2139,7 +2147,7 @@ impl Viewer {
                         }
                         if let Some(g) = &geometry
                             && g.row == li
-                            && let Some(range) = &g.definition
+                            && let Some(range) = &g.source_range
                         {
                             g.start.set(layout.position_for_index(range.start));
                             g.bottom.set(
@@ -2148,7 +2156,7 @@ impl Viewer {
                                     .map(|p| p.y + layout.line_height()),
                             );
                         } else if let (Some(g), Some(h)) = (&geometry, &active)
-                            && g.definition.is_none()
+                            && g.source_range.is_none()
                         {
                             if h.first == li {
                                 g.start.set(layout.position_for_index(h.start));
@@ -2890,32 +2898,6 @@ impl Viewer {
             ))
     }
 
-    fn loaded_revisions(&self) -> Div {
-        let p = self.colors;
-        let review = &self.review;
-        let message = format!(
-            "Showing {:.7} → {:.7} ({} → {}) while loading",
-            review.head, review.base, review.source, review.target
-        );
-        row()
-            .absolute()
-            .bottom(dp(16.))
-            .left(dp(16.))
-            .max_w(relative(0.85))
-            .bg(rgb(p.layer))
-            .shadow_md()
-            .rounded(dp(12.))
-            .px_3()
-            .py_2()
-            .gap_2()
-            .child(spinner(p.dim, 12))
-            .child(
-                label(message, p.text)
-                    .debug_selector(|| "Loaded revisions".into())
-                    .truncate(),
-            )
-    }
-
     fn editor_choice(&self, choice: &crate::editor::Mismatch, cx: &Context<Self>) -> Div {
         let p = self.colors;
         let name = choice
@@ -3233,12 +3215,6 @@ impl Render for Viewer {
                 |s| s.child(self.indentation_warning(cx)),
             )
             .child(page)
-            .when(
-                self.is_loading(LoadTrigger::Refresh)
-                    && !self.review.head.is_empty()
-                    && (self.files.enabled || self.incoming.is_none()),
-                |s| s.child(self.loaded_revisions()),
-            )
             .when(self.resize_start.is_some(), |s| {
                 s.child(self.sidebar_drag(cx))
             })

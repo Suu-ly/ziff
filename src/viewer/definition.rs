@@ -450,12 +450,7 @@ impl Viewer {
                 ..pos
             },
         ));
-        self.center_match = Some(Rc::new(MatchGeometry {
-            row: line,
-            last_row: line,
-            definition: Some(bytes),
-            ..Default::default()
-        }));
+        self.center_source_range(line, bytes);
         w.focus(&self.focus);
         cx.notify();
     }

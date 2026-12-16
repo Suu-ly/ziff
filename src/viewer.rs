@@ -6,6 +6,7 @@ mod find;
 mod highlighting;
 mod hover;
 mod loading;
+mod refresh;
 mod revisions;
 mod server_notices;
 mod workspace;
@@ -51,6 +52,7 @@ pub const RESIZE_HANDLE: f32 = 10.;
 pub const FLOATING_INSET: f32 = 4.;
 
 pub use crate::menus::*;
+pub(crate) use files::FileDestination;
 pub(crate) use hover::{CodePointer, CodeWord};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -138,7 +140,7 @@ struct RangeProjection {
 
 #[derive(Default)]
 pub struct MatchGeometry {
-    pub definition: Option<std::ops::Range<usize>>,
+    pub source_range: Option<std::ops::Range<usize>>,
     pub row: usize,
     pub start: Cell<Option<Point<Pixels>>>,
     pub bottom: Cell<Option<Pixels>>,
@@ -150,6 +152,7 @@ pub struct Viewer {
     pub state: State,
     pub review: Review,
     pub files: crate::snapshot::Workspace,
+    file_destination: Option<FileDestination>,
     pub(crate) workspace: workspace::WorkspaceTransition,
     pub(crate) file_tabs: Entity<FileTabStrip>,
     pub ui: Inputs,
@@ -547,6 +550,7 @@ impl Viewer {
             state,
             review: Review::default(),
             files: Default::default(),
+            file_destination: None,
             workspace: Default::default(),
             file_tabs,
             ui,
@@ -835,6 +839,8 @@ impl Viewer {
         .then(|| self.opened_at.elapsed())
     }
     fn begin_comparison(&mut self, refresh: bool) {
+        self.file_destination = None;
+        self.diff_menu = None;
         self.review_load = None;
         self.picker = None;
         for motion in &mut self.segment_motion {
@@ -862,7 +868,6 @@ impl Viewer {
             self.branch_cache = Default::default();
             self.opened_at = Instant::now();
             self.workspace.reset(self.mode());
-            self.diff_menu = None;
         }
         self.begin_comparison(request.trigger == LoadTrigger::Refresh);
         let generation = self.generation;
@@ -874,6 +879,7 @@ impl Viewer {
             self.error.clear()
         }
         let refresh = request.trigger == LoadTrigger::Refresh;
+        let position = refresh.then(|| refresh::Refresh::capture(self));
         let loaded = refresh.then(|| {
             (
                 self.review.root.clone(),
@@ -950,7 +956,14 @@ impl Viewer {
                     .ok_or_else(|| anyhow::anyhow!("Comparison cancelled"))?,
             );
             anyhow::ensure!(current(), "Comparison cancelled");
-            Ok::<_, anyhow::Error>((review, index))
+            let mapped = position
+                .filter(|_| {
+                    !loaded.as_ref().is_some_and(|(root, head, base)| {
+                        root == &review.root && head == &review.head && base == &review.base
+                    })
+                })
+                .map(|anchor| anchor.map(&review, &index, current));
+            Ok::<_, anyhow::Error>((review, index, mapped))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -962,7 +975,7 @@ impl Viewer {
                 this.pending = None;
 
                 match result {
-                    Ok((review, index)) => {
+                    Ok((review, index, mapped)) => {
                         let preserve = refresh
                             && review.root == this.review.root
                             && review.head == this.review.head
@@ -983,11 +996,12 @@ impl Viewer {
                             let old = std::mem::replace(&mut this.search_index, index);
                             cx.background_spawn(async move { drop(old) }).detach();
                             this.session = None;
-                            this.install_comparison(review, cx);
+                            this.install_comparison(review, mapped, cx);
                         }
                     }
                     Err(e) => {
                         if this.incoming.take().is_some() {
+                            this.diff_menu = None;
                             this.refresh_file_picker(cx);
                         }
                         this.schedule_highlights(cx);
@@ -1006,12 +1020,27 @@ impl Viewer {
         .detach();
         cx.notify();
     }
-    fn install_comparison(&mut self, review: Review, cx: &mut Context<Self>) {
+    fn install_comparison(
+        &mut self,
+        mut review: Review,
+        mapped: Option<refresh::MappedRefresh>,
+        cx: &mut Context<Self>,
+    ) {
         if self.review.root != review.root {
             self.branch_cache = Default::default();
         }
         self.workspace.reset(self.mode());
         let same_branches = self.same_branches(&review);
+        let mapped = mapped.filter(|_| self.review.root == review.root);
+        let viewport = if let Some(mapped) = &mapped {
+            if self.review.head != review.head {
+                self.files.capture_positions(mapped.moved_tab.as_ref());
+            }
+            mapped.apply(self, &mut review)
+        } else {
+            self.collapsed.clear();
+            None
+        };
         let file_selection = (self.selection, self.selected_diff);
         self.files.diff_selection = Default::default();
         self.diff_menu = None;
@@ -1040,13 +1069,21 @@ impl Viewer {
         self.selection_drag = None;
         self.selection_point.set(None);
         self.reveal_line = None;
-        self.collapsed.clear();
+        self.note_projection = None;
+        self.search_projection = None;
         self.active_file = None;
         if self.files.enabled {
             (self.selection, self.selected_diff) = file_selection;
         }
+        self.rows.clear();
         self.sync_snapshot(cx);
         self.anchors();
+        let selected = self.incoming.as_ref().and_then(|tree| tree.selected);
+        if selected.is_none()
+            && let Some(position) = &viewport
+        {
+            self.reveal_viewport(position);
+        }
         if let Some(next) = self.incoming.take() {
             self.install_tree(next, cx);
         } else {
@@ -1055,7 +1092,16 @@ impl Viewer {
             }
             self.review_paths = loading::review_paths(&self.review);
             self.refilter(cx);
+        }
+        if let Some(file) =
+            selected.filter(|file| !self.files.enabled && self.shown.binary_search(file).is_ok())
+        {
+            self.jump_from(file, None, SelectionOrigin::TreeClick, cx);
+        } else if let (Some(mapped), Some(position)) = (mapped, viewport) {
+            self.restore_viewport(&mapped, position);
+        } else {
             self.scroll.scroll_to(ListOffset::default());
+            self.active_file = self.shown.first().copied();
         }
         // Switching revisions in the same repository changes no stored preference.
         if self.saved_repo != self.state.repo {

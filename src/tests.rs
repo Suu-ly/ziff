@@ -1,3 +1,4 @@
+mod context;
 mod files;
 mod integration;
 mod interactions;
@@ -1291,7 +1292,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         });
         let pending = cx.debug_bounds("Target").unwrap();
         let spin = cx.debug_bounds("loading-segment-2").unwrap();
-        assert!(cx.debug_bounds("Loaded revisions").is_none());
+        assert_eq!(cx.debug_bounds("Spinner"), Some(spin));
         assert!(spin.left() >= pending.left() && spin.right() <= pending.right());
         assert!((spin.center().y - pending.center().y).abs() <= px(1.));
         cx.update(|w, cx| {
@@ -1347,8 +1348,8 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         w.refresh();
         w.draw(cx).clear();
     });
-    assert!(cx.debug_bounds("loading-segment-1").is_some());
-    assert!(cx.debug_bounds("Loaded revisions").is_none());
+    let spin = cx.debug_bounds("loading-segment-1").unwrap();
+    assert_eq!(cx.debug_bounds("Spinner"), Some(spin));
     assert_eq!(cx.debug_bounds("Diff pane").unwrap(), pane);
     cx.run_until_parked();
     click(cx, "Source");
@@ -1374,8 +1375,8 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         w.refresh();
         w.draw(cx).clear();
     });
-    assert!(cx.debug_bounds("loading-segment-0").is_some());
-    assert!(cx.debug_bounds("Loaded revisions").is_none());
+    let spin = cx.debug_bounds("loading-segment-0").unwrap();
+    assert_eq!(cx.debug_bounds("Spinner"), Some(spin));
     assert_eq!(cx.debug_bounds("Diff pane").unwrap(), pane);
     cx.run_until_parked();
     assert_eq!(cx.debug_bounds("Diff pane").unwrap(), pane);

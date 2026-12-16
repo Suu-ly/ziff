@@ -186,7 +186,7 @@ impl Viewer {
         let before_list = self
             .center_match
             .as_ref()
-            .is_some_and(|g| g.definition.is_some());
+            .is_some_and(|g| g.source_range.is_some());
         #[cfg(test)]
         if !before_list {
             let top = self.document_scroll().logical_scroll_top();
@@ -252,7 +252,11 @@ impl Viewer {
             .state
             .zoom
             .px(crate::cards::HEADER_HEIGHT + 2. * FLOATING_INSET)
-            + self.find_height.get();
+            + if before_list && !self.find_open {
+                px(0.)
+            } else {
+                self.find_height.get()
+            };
         let mut bottom = viewport.bottom();
         if self.files.enabled {
             inset -= self.state.zoom.px(crate::cards::HEADER_HEIGHT);

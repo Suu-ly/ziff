@@ -97,12 +97,10 @@ impl CachedHistory {
         picker.history_message = self.history.notice.clone();
         picker.counts.clone_from(&self.counts);
         picker.loading_counts = self.loading_counts;
-        picker.show_all();
-        if query.is_empty()
-            && let Some(sha) = pin
-            && let Some(i) = picker.commits.iter().position(|commit| commit.sha == sha)
-        {
-            picker.select_pinned_commit(i);
+        picker.current_revision =
+            (0..picker.commits.len()).find(|&id| picker.commit_choice(id).pinned_sha == pin);
+        if query.trim().is_empty() {
+            picker.show_all();
         }
     }
 }
@@ -132,6 +130,8 @@ const BRANCH_RETRY: Duration = Duration::from_secs(30);
 pub(super) struct BranchCache {
     root: PathBuf,
     snapshot: Option<BranchSnapshot>,
+    order: Arc<[usize]>,
+    last_selected: [Option<usize>; 2],
     next_check: Option<Instant>,
     warning: Option<String>,
     pending: Option<Arc<()>>,
@@ -170,11 +170,26 @@ impl BranchCache {
         self.pending = None;
     }
 
-    fn branches(&mut self, review: &Review) -> Arc<[git::Branch]> {
-        self.snapshot.as_mut().map_or_else(
+    fn prepare_branches(&mut self, picker: &mut FilePicker, review: &Review) -> Arc<[git::Branch]> {
+        let PickerKind::Branch(side) = picker.kind else {
+            unreachable!()
+        };
+        let branches = self.snapshot.as_mut().map_or_else(
             || review.refs.clone(),
             |snapshot| snapshot.branches(&review.refs),
-        )
+        );
+        if self.order.len() != branches.len() {
+            self.order = (0..branches.len()).collect();
+        }
+        let index = &mut self.last_selected[side as usize];
+        let matches = side.branch_matcher(review);
+        // Verify the saved index against the current ref even when the listing was reordered.
+        if !index.and_then(|i| branches.get(i)).is_some_and(&matches) {
+            *index = branches.iter().position(matches);
+        }
+        picker.current_revision = *index;
+        picker.default_results = self.order.clone();
+        branches
     }
 
     fn complete(&mut self, result: anyhow::Result<(BranchSnapshot, Vec<String>)>, now: Instant) {
@@ -251,9 +266,9 @@ impl Viewer {
                 ..Default::default()
             };
         }
-        picker.branches = cache.branches(&self.review);
+        picker.branches = cache.prepare_branches(picker, &self.review);
         picker.branch_warning = cache.warning.clone();
-        picker.search_branches("");
+        picker.show_all();
         if cache
             .next_check
             .is_some_and(|next| cx.background_executor().now() < next)
@@ -308,12 +323,17 @@ impl Viewer {
         };
         picker.discovering = None;
         picker.branch_warning = self.branch_cache.warning.clone();
-        let branches = self.branch_cache.branches(&self.review);
+        let waiting = picker.awaiting_current_branch();
+        let branches = self.branch_cache.prepare_branches(picker, &self.review);
         cx.notify();
         let query = self.ui.branches.read(cx).value();
         if query.trim().is_empty() {
-            let ids = (0..branches.len()).collect();
-            picker.apply_branch_results(branches, ids);
+            if waiting {
+                picker.branches = branches;
+                picker.show_all();
+            } else {
+                picker.apply_branch_results(branches, picker.default_results.clone());
+            }
             return;
         }
         picker.incoming_branches = Some(branches);

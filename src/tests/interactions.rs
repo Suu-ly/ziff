@@ -127,6 +127,69 @@ fn preview_tabs_promote_in_place_and_close_to_empty_file_view(cx: &mut gpui::Tes
 }
 
 #[gpui::test]
+fn reopen_restores_selection_and_position_without_replacing_preview(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(4);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, WORKSPACE_MS);
+    let click = |cx: &mut VisualTestContext, id: &'static str, count| {
+        let at = cx.debug_bounds(id).expect(id).center();
+        click_count(cx, at, count);
+    };
+    click(cx, "tracked-0", 2);
+    click(cx, "code-0-8-source", 3);
+    let first = cx.update(|_, cx| {
+        let file = view.read(cx).files.tab().unwrap();
+        file.scroll.scroll_to(gpui::ListOffset {
+            item_ix: 6,
+            offset_in_item: px(3.),
+        });
+        file.id
+    });
+    click(cx, "tracked-1", 1);
+    let preview = cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.close_file_tab(0, w, cx);
+            v.files.preview_tab.unwrap()
+        })
+    });
+    cx.simulate_keystrokes("cmd-shift-t");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files.active, Some(0));
+        assert_eq!(v.files.preview_tab, Some(preview));
+        assert_eq!(v.files.tab_index(preview), Some(1));
+        assert_ne!(v.files.tabs[0].id, first);
+        assert_eq!(v.selected_code().as_deref(), Some("first\n"));
+        let top = v.document_scroll().logical_scroll_top();
+        assert_eq!(top.item_ix, 6);
+        assert_eq!(top.offset_in_item, px(3.));
+    });
+    cx.simulate_keystrokes("cmd-w cmd-w");
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).files.tabs.is_empty()));
+    cx.simulate_keystrokes("cmd-p cmd-shift-t");
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).files.tabs.is_empty()));
+    cx.simulate_keystrokes("escape cmd-shift-t");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let files = &view.read(cx).files;
+        assert_eq!(files.tab().unwrap().path, Path::new("file01.txt"));
+        assert!(files.preview_tab.is_none());
+    });
+    cx.simulate_keystrokes("cmd-shift-t cmd-shift-t");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files.tabs.len(), 2);
+        assert_eq!(v.files.tab().unwrap().path, Path::new("file00.txt"));
+        assert_eq!(v.selected_code().as_deref(), Some("first\n"));
+    });
+}
+
+#[gpui::test]
 fn picker_messages_share_the_input_origin(cx: &mut gpui::TestAppContext) {
     let repo = panels::comparison(2);
     let (_data, view, cx) = open_view(&repo, cx);

@@ -293,14 +293,19 @@ impl RefSide {
         }
     }
 
-    pub fn is_current_branch(self, review: &Review, branch: &Branch) -> bool {
-        match self.remote_head(review) {
-            Some(head) => head
-                .branch
-                .as_ref()
-                .is_some_and(|b| b.tracking_ref() == branch.full),
+    pub fn branch_matcher(self, review: &Review) -> impl Fn(&Branch) -> bool {
+        let remote = self.remote_head(review);
+        let tracking = remote
+            .and_then(|head| head.branch.as_ref())
+            .map(|b| b.tracking_ref());
+        move |branch| match remote {
+            Some(_) => tracking.as_ref() == Some(&branch.full),
             None => branch.fetch.is_none() && branch.name == self.name(review),
         }
+    }
+
+    pub fn is_current_branch(self, review: &Review, branch: &Branch) -> bool {
+        self.branch_matcher(review)(branch)
     }
 
     pub fn name(self, review: &Review) -> &str {
@@ -440,7 +445,7 @@ impl PickerLayout {
         let top = self.row_top(index);
         let at_top = top - self.gap;
         let at_bottom = top + self.row_height + self.gap - self.viewport;
-        if at_bottom <= offset && offset <= at_top {
+        if matches!(target, Reveal::Nearest) && at_bottom <= offset && offset <= at_top {
             return offset;
         }
         match target {
@@ -475,6 +480,9 @@ pub struct FilePicker {
     pub commits: Arc<[Commit]>,
     pub first_is_latest: bool,
     pub default_results: Arc<[usize]>,
+    // The unfiltered revision lists are in candidate order. Search results are not.
+    pub current_revision: Option<usize>,
+    navigated: bool,
     pub loading_history: bool,
     pub history_message: Option<String>,
     pub counts: Rc<HashMap<usize, Option<(usize, usize)>>>,
@@ -501,6 +509,8 @@ impl FilePicker {
             commits: Default::default(),
             first_is_latest: true,
             default_results: Default::default(),
+            current_revision: None,
+            navigated: false,
             loading_history: false,
             history_message: None,
             counts: Default::default(),
@@ -522,7 +532,7 @@ impl FilePicker {
         self.incoming_branches.as_ref().unwrap_or(&self.branches)
     }
 
-    pub fn apply_branch_results(&mut self, branches: Arc<[Branch]>, ids: Vec<usize>) {
+    pub fn apply_branch_results(&mut self, branches: Arc<[Branch]>, ids: Arc<[usize]>) {
         let selected = self
             .results
             .get(self.selected)
@@ -531,9 +541,10 @@ impl FilePicker {
             .and_then(|full| ids.iter().position(|&id| branches[id].full == *full))
             .unwrap_or_else(|| self.selected.min(ids.len().saturating_sub(1)));
         self.branches = branches;
-        self.results = ids.into();
+        self.results = ids;
     }
 
+    #[cfg(test)]
     pub fn search_branches(&mut self, query: &str) {
         self.set_results(matching_branches(
             self.branch_candidates(),
@@ -551,7 +562,15 @@ impl FilePicker {
     }
 
     pub fn show_all(&mut self) {
+        if let Some(branches) = self.incoming_branches.take() {
+            self.branches = branches;
+        }
         self.reset_results(self.default_results.clone());
+        self.navigated = false;
+        if let Some(index) = self.current_revision {
+            self.selected = index;
+            self.pending_reveal.set(Some(Reveal::Center));
+        }
     }
 
     pub fn set_results(&mut self, results: Vec<usize>) {
@@ -584,9 +603,8 @@ impl FilePicker {
         }
     }
 
-    pub fn select_pinned_commit(&mut self, index: usize) {
-        self.selected = index;
-        self.pending_reveal.set(Some(Reveal::Center));
+    pub fn awaiting_current_branch(&self) -> bool {
+        !self.navigated && self.current_revision.is_none() && self.scroll.offset().y == px(0.)
     }
 
     pub fn prepare_viewport(&self, layout: PickerLayout) -> Range<usize> {
@@ -601,7 +619,10 @@ impl FilePicker {
             offset *= layout.row_height / previous;
         }
         if let Some(target) = self.pending_reveal.take() {
-            offset = layout.reveal(self.selected, offset, target);
+            let max = (layout.content_height(self.results.len()) - layout.viewport).max(px(0.));
+            offset = layout
+                .reveal(self.selected, offset, target)
+                .clamp(px(0.), max);
         }
         if offset != current {
             self.scroll.set_offset(point(px(0.), -offset));
@@ -610,6 +631,7 @@ impl FilePicker {
     }
 
     pub fn step(&mut self, delta: isize) {
+        self.navigated = true;
         self.selected = self
             .selected
             .saturating_add_signed(delta)

@@ -4,14 +4,15 @@ use crate::{
     image_preview::Blob,
     motion::ScrollEdge,
     navigation::{FileTree, PreparedTree},
+    position::TextAnchor,
     search::Index,
     store::Pos,
 };
 use anyhow::{Context, Result};
-use gpui::{FocusHandle, ListAlignment, ListState, px};
+use gpui::{FocusHandle, ListAlignment, ListOffset, ListState, px};
 use gpui_component::VirtualListScrollHandle;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -23,7 +24,7 @@ pub const FIRST_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_mi
 #[derive(Clone)]
 pub struct Entry {
     pub path: PathBuf,
-    oid: String,
+    pub(crate) oid: String,
     kind: EntryKind,
 }
 
@@ -347,6 +348,34 @@ impl DocumentRequest {
 pub struct TabLoad {
     generation: u64,
     id: TabId,
+    restored_line: Option<usize>,
+}
+
+pub(crate) struct TabPosition {
+    oid: String,
+    anchor: TextAnchor,
+}
+
+impl TabLoad {
+    pub(crate) fn relocate(mut self, position: Option<TabPosition>, doc: &Document) -> Self {
+        if let Some(position) = position
+            && let Document::Text(file, data) = doc
+            && data.oid != position.oid
+        {
+            self.restored_line = position.anchor.locate(file, &data.index.0[0], || true);
+        }
+        self
+    }
+}
+
+const CLOSED_TAB_LIMIT: usize = 50;
+
+pub(crate) struct ClosedTab {
+    path: PathBuf,
+    index: usize,
+    offset: ListOffset,
+    selection: Selection,
+    show_text: bool,
 }
 
 pub struct Tab {
@@ -357,6 +386,8 @@ pub struct Tab {
     pub document: Option<Document>,
     loading: Option<DocumentRequest>,
     pub scroll: ListState,
+    pending_scroll: Option<ListOffset>,
+    pub(crate) position: Option<TabPosition>,
     pub selection: Selection,
     pub focus: FocusHandle,
 }
@@ -382,7 +413,10 @@ impl Tab {
     }
 
     pub fn set_document(&mut self, document: Document) {
-        let offset = self.scroll.logical_scroll_top();
+        let offset = self
+            .pending_scroll
+            .take()
+            .unwrap_or_else(|| self.scroll.logical_scroll_top());
         self.scroll.reset(match &document {
             Document::Text(file, _) => file.lines.len(),
             _ => 0,
@@ -402,6 +436,8 @@ impl Tab {
             document: None,
             loading: None,
             selection: Default::default(),
+            pending_scroll: None,
+            position: None,
             scroll: ListState::new(0, ListAlignment::Top, px(128.)),
         }
     }
@@ -420,6 +456,8 @@ pub struct Workspace {
     pub sidebar: VirtualListScrollHandle,
     pub tree_edge: ScrollEdge,
     pub tabs: Vec<Tab>,
+    closed: VecDeque<ClosedTab>,
+    moved_tab: Option<(PathBuf, PathBuf)>,
     pub active: Option<usize>,
     pub preview_tab: Option<TabId>,
     next_tab_id: usize,
@@ -443,6 +481,8 @@ impl Default for Workspace {
             sidebar: VirtualListScrollHandle::new(),
             tree_edge: Default::default(),
             tabs: Vec::new(),
+            closed: VecDeque::new(),
+            moved_tab: None,
             active: None,
             preview_tab: None,
             next_tab_id: 0,
@@ -542,6 +582,7 @@ impl Workspace {
             self.activate(i);
             return None;
         }
+        self.closed.retain(|tab| tab.path != path);
         let id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
         let tab = Tab::new(id, self.entry(path)?, focus);
@@ -563,6 +604,24 @@ impl Workspace {
         self.activate(index);
         replaced
     }
+    pub(crate) fn capture_positions(&mut self, moved: Option<&(PathBuf, PathBuf)>) {
+        self.moved_tab = moved.cloned();
+        for tab in &mut self.tabs {
+            let Some(Document::Text(file, data)) = &tab.document else {
+                continue;
+            };
+            let offset = tab.scroll.logical_scroll_top();
+            tab.pending_scroll = Some(offset);
+            tab.position =
+                TextAnchor::capture(file, &data.index.0[0], offset.item_ix).map(|anchor| {
+                    TabPosition {
+                        oid: data.oid.clone(),
+                        anchor,
+                    }
+                });
+        }
+    }
+
     pub fn request_document(&self, path: &Path) -> Option<DocumentRequest> {
         self.listing_data.request(path)
     }
@@ -575,6 +634,7 @@ impl Workspace {
         let request = TabLoad {
             generation: self.generation,
             id: tab.id,
+            restored_line: None,
         };
         let document = self.request_document(&tab.path)?;
         self.tab_mut()?.loading = Some(document.clone());
@@ -587,6 +647,11 @@ impl Workspace {
         let index = self.tab_index(request.id)?;
         let tab = &mut self.tabs[index];
         tab.loading.as_ref()?;
+        if let Some(line) = request.restored_line
+            && let Some(offset) = &mut tab.pending_scroll
+        {
+            offset.item_ix = line;
+        }
         tab.set_document(document);
         Some(index)
     }
@@ -595,8 +660,46 @@ impl Workspace {
             && self.generation == request.generation
             && self.tab().is_some_and(|t| t.id == request.id)
     }
+    pub(crate) fn take_closed_tab(&mut self) -> Option<ClosedTab> {
+        if self.listing || self.error.is_some() {
+            return None;
+        }
+        while let Some(tab) = self.closed.pop_back() {
+            if self.entry(&tab.path).is_some() && self.tab_for_path(&tab.path).is_none() {
+                return Some(tab);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn reopen(&mut self, closed: ClosedTab, focus: FocusHandle) {
+        // A fresh ID prevents late reads for the old tab from populating this one.
+        self.open_new(&closed.path, OpenMode::Permanent, focus);
+        let index = closed.index.min(self.tabs.len() - 1);
+        self.tabs[index..].rotate_right(1);
+        self.reindex_tabs();
+        self.activate(index);
+        let tab = &mut self.tabs[index];
+        tab.selection = closed.selection;
+        tab.show_text = closed.show_text;
+        // A list with no loaded rows would clamp the offset to zero.
+        tab.pending_scroll = Some(closed.offset);
+    }
+
     pub fn close(&mut self, index: usize) {
-        self.tabs.remove(index);
+        let tab = self.tabs.remove(index);
+        if self.closed.len() == CLOSED_TAB_LIMIT {
+            self.closed.pop_front();
+        }
+        self.closed.push_back(ClosedTab {
+            path: tab.path,
+            index,
+            offset: tab
+                .pending_scroll
+                .unwrap_or_else(|| tab.scroll.logical_scroll_top()),
+            selection: tab.selection,
+            show_text: tab.show_text,
+        });
         self.reindex_tabs();
         self.active = self.active.and_then(|active| {
             (!self.tabs.is_empty()).then(|| {
@@ -631,6 +734,9 @@ impl Workspace {
 
     // GPU handles stay here. The old file buffers and tree can be reclaimed off-thread.
     pub fn begin_listing(&mut self, revision: (PathBuf, String)) -> impl Send + use<> {
+        if self.revision.as_ref() != Some(&revision) {
+            self.closed.clear();
+        }
         self.listing_new_root = self
             .revision
             .as_ref()
@@ -668,11 +774,33 @@ impl Workspace {
         }
         (old_tree, old_listing, old_request, documents)
     }
-    pub fn accept(&mut self, listing: impl Into<Arc<Listing>>) {
+    fn follow_move(&mut self, listing: &Listing) -> bool {
+        let Some((from, to)) = self.moved_tab.take() else {
+            return false;
+        };
+        if listing.entry(&from).is_some()
+            || listing.entry(&to).is_none()
+            || self.tab_paths.contains_key(&to)
+        {
+            return false;
+        }
+        let Some(index) = self.tab_for_path(&from) else {
+            return false;
+        };
+        let tab = &mut self.tabs[index];
+        self.tab_paths.remove(&from);
+        self.tab_paths.insert(to.clone(), tab.id);
+        tab.path = to;
+        true
+    }
+
+    pub fn accept(&mut self, listing: impl Into<Arc<Listing>>) -> bool {
         let listing = listing.into();
         let Some(tree) = listing.tree.lock().unwrap().take() else {
-            return;
+            return false;
         };
+        let moved = self.follow_move(&listing);
+        let count = self.tabs.len();
         self.listing = false;
         self.error = None;
         let active = self.tab().map(|t| t.id);
@@ -688,6 +816,7 @@ impl Workspace {
         });
         self.tree.install(tree);
         self.listing_data = listing;
+        moved || self.tabs.len() != count
     }
 }
 
@@ -767,10 +896,32 @@ mod tests {
         assert_eq!(files.tab_for_path(Path::new("c.rs")), None);
         assert_eq!(files.finish_load(second, Document::Binary), Some(0));
 
-        files.open_new(Path::new("c.rs"), OpenMode::Permanent, focus());
+        let closed = files.take_closed_tab().unwrap();
+        files.reopen(closed, focus());
         assert_ne!(files.tab().unwrap().id, replaced.id);
         assert_eq!(files.finish_load(replaced, Document::Binary), None);
         assert!(files.tab().unwrap().document.is_none());
+    }
+
+    #[gpui::test]
+    fn closed_tab_history_is_bounded_and_revision_local(cx: &mut gpui::TestAppContext) {
+        let mut files = Workspace::default();
+        files.begin_listing(("repo".into(), "a".into()));
+        let names: Vec<_> = (0..55).map(|i| i.to_string()).collect();
+        files.accept(listing(
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
+        let focus = || cx.update(|cx| cx.focus_handle());
+        for name in &names {
+            files.open_new(Path::new(name), OpenMode::Preview, focus());
+            files.close(0);
+        }
+        assert_eq!(files.closed.len(), 50);
+        assert_eq!(files.closed.front().unwrap().path, Path::new("5"));
+        files.open_new(Path::new("54"), OpenMode::Permanent, focus());
+        assert_eq!(files.take_closed_tab().unwrap().path, Path::new("53"));
+        files.begin_listing(("repo".into(), "b".into()));
+        assert!(files.closed.is_empty());
     }
 
     #[gpui::test]

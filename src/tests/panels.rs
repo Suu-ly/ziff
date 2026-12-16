@@ -1,5 +1,5 @@
 use super::*;
-use crate::viewer::Page;
+use crate::{icons::Symbol, viewer::Page};
 use gpui::{point, px, size};
 
 pub(super) fn comparison(files: usize) -> tempfile::TempDir {
@@ -17,6 +17,48 @@ pub(super) fn comparison(files: usize) -> tempfile::TempDir {
     }
     commit(root, "changes");
     repo
+}
+
+#[gpui::test]
+fn refresh_shows_progress_in_the_button_and_keeps_feedback(cx: &mut gpui::TestAppContext) {
+    let repo = comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let start_refresh = |cx: &mut gpui::VisualTestContext| {
+        let (release, gate) = async_channel::bounded(1);
+        cx.update(|_, cx| view.update(cx, |v, _| v.comparison_gate = Some(gate)));
+        let button = cx.debug_bounds("Refresh").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| matches!(view.read(cx).refresh_icon(), Symbol::Loading)));
+        let spinner = cx.debug_bounds("Spinner").unwrap();
+        assert!(button.contains(&spinner.center()));
+        assert!(cx.debug_bounds("Review feedback").is_none());
+        release
+    };
+    let refresh = |cx: &mut gpui::VisualTestContext| {
+        start_refresh(cx).try_send(()).unwrap();
+        cx.run_until_parked();
+        // GPUI keeps old debug bounds after a spinner disappears.
+        assert!(cx.update(|_, cx| matches!(view.read(cx).refresh_icon(), Symbol::Refresh)));
+        assert!(cx.debug_bounds("Error text").is_none());
+    };
+    for split in [true, false] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.switch_layout(split, cx)));
+        cx.run_until_parked();
+        refresh(cx);
+    }
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, WORKSPACE_MS);
+    assert!(cx.update(|_, cx| view.read(cx).files.enabled));
+    refresh(cx);
+
+    let interrupted = start_refresh(cx);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.warn("Retry", cx)));
+    drop(interrupted);
+    advance_animation(cx, 300);
+    assert!(cx.update(|_, cx| matches!(view.read(cx).refresh_icon(), Symbol::Refresh)));
+    assert!(cx.debug_bounds("Error text").is_some());
+    assert!(cx.debug_bounds("Warning text").is_some());
 }
 
 #[gpui::test]
@@ -45,13 +87,13 @@ fn repository_switch_stages_the_new_tree_and_rolls_back_in_both_views(
                     v.comparison_gate = Some(gate);
                     v.open_checkout(repo.path().into(), cx);
                     assert_eq!(v.revision_labels(RefSide::Source), ("", None));
+                    assert!(matches!(v.refresh_icon(), Symbol::Refresh));
                     assert!(v.startup_elapsed().is_some() && v.incoming.is_none());
                 });
                 w.draw(cx).clear();
             });
             assert!(window.debug_bounds("Startup tree").is_some());
             assert!(window.debug_bounds("Startup diff").is_some());
-            assert!(window.debug_bounds("Loaded revisions").is_none());
             window.run_until_parked();
             release
         };
@@ -643,6 +685,7 @@ fn delayed_picker_queries_keep_the_page_and_confirm_only_the_latest(cx: &mut gpu
         });
         cx.run_until_parked();
         advance_animation(cx, 250);
+        let start = cx.update(|_, cx| view.read(cx).picker.as_ref().unwrap().selected);
         for _ in 0..10 {
             cx.simulate_keystrokes("down");
         }
@@ -664,7 +707,7 @@ fn delayed_picker_queries_keep_the_page_and_confirm_only_the_latest(cx: &mut gpu
             release
         };
         let original = page(cx);
-        assert_eq!(original.1, 10);
+        assert_eq!(original.1, (start + 10).min(original.0.len() - 1));
         assert!(original.2.y < px(0.));
         let full = cx.debug_bounds(title).unwrap();
         let stale = delayed(cx, "e");
@@ -1169,6 +1212,10 @@ fn picker_end_gaps_scroll_with_the_rows(cx: &mut gpui::TestAppContext) {
                 if kind == PickerKind::Files {
                     v.open_picker(w, cx);
                 } else {
+                    // Put the current branch at row zero for this top-edge geometry test.
+                    if matches!(kind, PickerKind::Branch(_)) {
+                        v.review.source = v.review.refs[0].name.clone();
+                    }
                     v.pick_revision(kind, w, cx);
                 }
             })
@@ -1258,8 +1305,9 @@ fn picker_end_gaps_scroll_with_the_rows(cx: &mut gpui::TestAppContext) {
 fn picker_keeps_a_distant_pinned_commit_centered_during_entry() {
     use crate::navigation::{FilePicker, PickerLayout};
     let mut picker = FilePicker::new(None);
-    picker.set_results((0..10_000).collect());
-    picker.select_pinned_commit(9_500);
+    picker.default_results = (0..10_000).collect();
+    picker.current_revision = Some(9_500);
+    picker.show_all();
     for scale in [0.97, 0.985, 1.] {
         let layout = PickerLayout {
             notice_height: px(0.),
