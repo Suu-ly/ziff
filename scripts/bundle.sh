@@ -1,19 +1,5 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --locked --release
-. ./scripts/app-staging.sh
-stage_app "$PWD/dist/Ziff.app"
-mkdir -p "$app/Contents/MacOS"
-install -m 755 target/release/ziff "$app/Contents/MacOS/Ziff"
-install -m 644 Info.plist "$app/Contents/Info.plist"
-mkdir -p "$app/Contents/Resources/Font Licenses"
-rsync -a --delete --include='*-LICENSE.txt' --exclude='*' assets/fonts/ "$app/Contents/Resources/Font Licenses/"
-install -m 644 assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
-install -m 644 assets/tabler/LICENSE "$app/Contents/Resources/Tabler Icons License.txt"
-install -m 644 assets/editors/LICENSE "$app/Contents/Resources/Editor Icons License.txt"
-install -m 644 assets/bearded/LICENSE.txt "$app/Contents/Resources/Bearded Icons License.txt"
-codesign --force --sign - "$app"
-plutil -lint "$app/Contents/Info.plist"
-publish_app
-printf '%s\n' "$destination"
+cargo build --locked --release --bin ziff
+sh scripts/bundle-app.sh "${CARGO_TARGET_DIR:-target}/release/ziff" "$PWD/dist/Ziff.app"

@@ -27,11 +27,11 @@ Transient warnings stack in the lower-right corner. Each lasts eight seconds. Ho
 - **Settings → Accent color** sets the color of controls and selections. **Background color** tints the window, panels, and file headers. Each picker offers **Follow code theme** and **Choose a swatch**. Following the theme uses its background for the window and its accent for controls. The code theme supplies the diff canvas and syntax colors. On upgrade, the background starts with your previous accent.
 - **Settings → Diff display** includes **Show whitespace changes**, off by default. Turn it on to include indentation, trailing spaces, and blank-line edits. It also includes **Show folder line counts**, enabled by default. Each folder totals the added and removed lines in files matching the review filters, even when collapsed. Turn on **Show +/− beside line numbers** to add change markers in either diff layout.
 - **Settings → Animations** lets you toggle **Diff / File transitions**, **Floating panels** (including Find and Add note), and **Side panels** (the file tree, Filters, Settings, and Notes) independently. All three are on by default.
-- Settings and annotations live in `~/Library/Application Support/Ziff/review.json`.
+- Settings and annotations live in `~/Library/Application Support/Ziff/Profiles/standard/review.json`.
 
 Run `ziff` anywhere inside a Git checkout to bring it into review. From another directory, the launcher opens the saved review. **⌘R** toggles Notes. The **View** menu controls the sidebar and zoom (75–200%). **⌘,** toggles Settings. **Ziff → Shortcuts…** opens a panel over the review where you can record, erase, or reset shortcuts. Use ↑ and ↓ to choose a command and Enter to record a new binding. Standard editing commands are available in **Edit**.
 
-On first launch, Ziff copies settings and notes from Diffuse or, if no Diffuse review exists, Wallet Diff Viewer. Ziff reuses existing language servers installed by Diffuse. If there is no usable checkout, choose a Git repository in the opening window.
+On first launch, Ziff copies ordinary settings, reviewed files and local notes from the previous Ziff review.json. Imported discussions and integration shortcuts stay out of the standard profile. If no previous Ziff data exists, Ziff checks Diffuse and then Wallet Diff Viewer. The original file is unchanged. Later launches use only the selected profile. Ziff reuses existing language servers installed by Diffuse. If there is no usable checkout, choose a Git repository in the opening window.
 
 ## Large comparisons
 
@@ -56,6 +56,16 @@ Holding ⌘ over a source identifier requests its definition immediately. After 
 Open `Ziff.pkg` in Finder and follow the Installer prompts. It installs the app in `/Applications` and puts `ziff` in `/usr/local/bin`, which is on the default macOS Terminal path. Open a new Terminal window and run `ziff` from a Git checkout.
 
 If an earlier developer install still takes precedence in your shell, `command -v ziff` shows `~/.local/bin/ziff`. You can run the packaged launcher directly with `/usr/local/bin/ziff` or remove the old launcher to use `ziff` by name.
+
+## Building an integration
+
+The standard launcher calls `ziff::run(ziff::AppConfig::default())`. To add a review service, create a separate Rust package with a path dependency on this checkout and its own committed lockfile. Supply one `integration::Integration` in `AppConfig`. Both packages build the same viewer.
+
+- Implement `ReviewProvider` for your service. Validate links and match remotes locally. Return stable targets and a snapshot containing source, merge base, target tip and normalized discussions. Use the request operation for cancellable subprocesses. Return only errors safe to show in the UI.
+- Implement `IntegrationUi` for the Settings section, command and review modal. Use the supplied `ReviewHost` for submission, refresh and notifications. Keep service-specific views and authentication in the launcher.
+- Choose a stable provider ID. The application uses it for the profile directory and imported comment identities. A profile imports the original saved review once. The standard and integration profiles then evolve independently.
+- Run `sh scripts/verify.sh` to check formatting, test the viewer with and without a synthetic provider, and build the standard launcher. Downstream GPUI tests can enable the `test-support` development feature to use `integration::test_window` with a temporary support directory.
+- Use `sh scripts/bundle-app.sh <executable> <destination.app> [resource-script]` to stage a prebuilt executable. The optional script receives the staged app path before signing. Use `sh scripts/package-app.sh <signed.app> <destination.pkg>` to package that same bundle and verify its expanded contents.
 
 ## Build
 
