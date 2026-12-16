@@ -284,6 +284,7 @@ impl Viewer {
                         .as_ref()
                         .map_or_else(|| self.shown.clone(), |next| next.tree.matches().to_vec()),
                 ),
+                PickerKind::External => return,
                 PickerKind::Branch(_) => picker.search_branches(""),
                 PickerKind::Commit(_) => picker.show_all(),
             }
@@ -300,10 +301,12 @@ impl Viewer {
                 Some(next) => Candidates::Changes(next.paths.clone(), next.tree.matches().to_vec()),
                 None => Candidates::Changes(self.review_paths.clone(), self.shown.clone()),
             },
+            PickerKind::External => return,
             PickerKind::Branch(_) => Candidates::Branches(picker.branch_candidates().clone()),
-            PickerKind::Commit(_) if !picker.commits.is_empty() => {
-                Candidates::Commits(picker.commits.clone())
-            }
+            PickerKind::Commit(_) if !picker.commits.is_empty() => Candidates::Commits {
+                items: picker.commits.clone(),
+                first_is_latest: picker.first_is_latest,
+            },
             PickerKind::Commit(_) => return,
         };
         let pending = PendingMatch::default();

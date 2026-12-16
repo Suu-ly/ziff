@@ -1,4 +1,5 @@
 mod files;
+mod integration;
 mod interactions;
 mod panels;
 mod performance;
@@ -48,6 +49,18 @@ fn open_view<'a>(
     gpui::Entity<crate::viewer::Viewer>,
     &'a mut gpui::VisualTestContext,
 ) {
+    open_with(repo, None, cx)
+}
+
+fn open_with<'a>(
+    repo: &impl AsRef<Path>,
+    integration: Option<crate::integration::Integration>,
+    cx: &'a mut gpui::TestAppContext,
+) -> (
+    tempfile::TempDir,
+    gpui::Entity<crate::viewer::Viewer>,
+    &'a mut gpui::VisualTestContext,
+) {
     use crate::viewer::Viewer;
     use gpui::{prelude::*, px, size};
     let data = tempfile::tempdir().unwrap();
@@ -64,7 +77,14 @@ fn open_view<'a>(
     });
     let mut view = None;
     let (_, cx) = cx.add_window_view(|w, cx| {
-        let v = cx.new(|cx| Viewer::new(data.path().into(), w, cx));
+        let v = cx.new(|cx| {
+            Viewer::for_checkout(
+                crate::viewer::Startup::temporary(data.path().into(), integration),
+                w,
+                cx,
+            )
+        });
+        v.read(cx).state.shortcuts.clone().install(cx);
         view = Some(v.clone());
         gpui_component::Root::new(v, w, cx)
     });

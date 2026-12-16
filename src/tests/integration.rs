@@ -1,0 +1,800 @@
+use super::*;
+use crate::integration::*;
+use crate::navigation::{PickerKind, RefSide};
+use gpui::{App, Div, Stateful, div, point, prelude::*, px, size};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+struct Fixture {
+    repo: PathBuf,
+}
+
+fn target(number: u64) -> Target {
+    Target {
+        repo: "group/repo".into(),
+        number,
+    }
+}
+
+impl ReviewProvider for Fixture {
+    fn id(&self) -> &'static str {
+        "fixture"
+    }
+    fn validate(&self, input: &str) -> Result<(), &'static str> {
+        if input.starts_with("review:") {
+            Ok(())
+        } else {
+            Err("Invalid review")
+        }
+    }
+    fn authenticate(&self, _: &Operation) -> anyhow::Result<SessionChange> {
+        Ok(SessionChange::Existing)
+    }
+    fn resolve(&self, request: Request<'_, str>) -> anyhow::Result<Vec<Target>> {
+        match request.value.split('?').next().unwrap() {
+            "review:list" => Ok(vec![target(19), target(20)]),
+            "review:missing" => anyhow::bail!("Missing change"),
+            "review:slow" => {
+                request.operation.output(Command::new("sleep").arg("5"))?;
+                unreachable!()
+            }
+            "review:19" => Ok(vec![target(19)]),
+            _ => Ok(vec![target(20)]),
+        }
+    }
+    fn matches_remote(&self, _: &Target, url: &str) -> bool {
+        url == "git@example.invalid:group/repo.git"
+    }
+    fn load(&self, request: Request<'_, Target>) -> anyhow::Result<Snapshot> {
+        anyhow::ensure!(request.value.number == 20, "Unavailable review");
+        let rev = |branch| -> anyhow::Result<String> {
+            Ok(
+                String::from_utf8(git::git(&self.repo, &["rev-parse", branch])?)?
+                    .trim()
+                    .to_owned(),
+            )
+        };
+        let mut snapshot = snapshot(&[("c", "Example note")]);
+        snapshot.version = Revision {
+            source: rev("topic")?,
+            base: rev("main")?,
+            target: rev("topic")?,
+            source_ref: None,
+        };
+        snapshot.source = "remote-topic".into();
+        if self.repo.join("unavailable").exists() {
+            snapshot.discussions = None;
+        } else {
+            snapshot.discussions.as_mut().unwrap()[0].positions[0].path = Some("file00.txt".into());
+        }
+        Ok(snapshot)
+    }
+    fn label(&self, target: &Target) -> String {
+        format!("Review {}", target.number)
+    }
+}
+
+struct TestUi;
+impl IntegrationUi for TestUi {
+    fn command(&self) -> ReviewCommand {
+        ReviewCommand {
+            label: "Open Review",
+            shortcut: "cmd-n",
+        }
+    }
+    fn attach(&mut self, _: ReviewHost, _: &mut App) {}
+    fn signed_in(&self, _: &mut App) {}
+    fn settings(&self, _: Palette, _: &App) -> (&'static str, Div) {
+        (
+            "Fixture",
+            div()
+                .debug_selector(|| "Fixture settings".into())
+                .h(dp(28.)),
+        )
+    }
+    fn modal_style(&self) -> ModalStyle {
+        ModalStyle {
+            width: 600.,
+            field_height: 48.,
+            trailing_width: 40.,
+            hint: "Review link",
+        }
+    }
+    fn choice(&self, target: &Target) -> String {
+        target.number.to_string()
+    }
+    fn modal(&self, m: ReviewModal) -> Stateful<Div> {
+        let button = div()
+            .id("submit")
+            .debug_selector(|| "Submit".into())
+            .absolute()
+            .right(dp(4.))
+            .top(dp(4.))
+            .size(dp(40.))
+            .when(m.can_submit, |b| {
+                b.on_click(move |_, _, cx| m.host.submit(None, cx))
+            });
+        m.surface
+            .child(
+                div()
+                    .relative()
+                    .debug_selector(|| "Picker search".into())
+                    .h(dp(48.))
+                    .flex_shrink_0()
+                    .child(m.input.disabled(m.busy))
+                    .children(m.placeholder)
+                    .child(button)
+                    .child(m.separator),
+            )
+            .children(m.results)
+    }
+}
+
+fn fixture(path: &Path) -> Option<Integration> {
+    Some(Integration {
+        provider: Arc::new(Fixture { repo: path.into() }),
+        ui: Box::new(TestUi),
+    })
+}
+
+fn snapshot(posts: &[(&str, &str)]) -> Snapshot {
+    Snapshot {
+        source: "topic".into(),
+        destination: "main".into(),
+        same_repository: true,
+        version: Revision {
+            source: "a".repeat(40),
+            base: "c".repeat(40),
+            target: "b".repeat(40),
+            source_ref: None,
+        },
+        discussions: Some(vec![Discussion {
+            id: "thread".into(),
+            resolved: false,
+            outdated: false,
+            positions: vec![Position {
+                path: Some("after.rs".into()),
+                side: Some(Side::Source),
+                start_line: Some(1),
+                start_column: Some(2),
+                end_column: Some(4),
+                ..Default::default()
+            }],
+            comments: posts
+                .iter()
+                .map(|&(id, content)| Comment {
+                    id: id.into(),
+                    author: "reviewer".into(),
+                    content: content.into(),
+                })
+                .collect(),
+        }]),
+    }
+}
+
+#[gpui::test]
+fn access_depends_on_the_registered_integration(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_, view, cx) = open_with(&repo, fixture(repo.path()), cx);
+    cx.simulate_keystrokes("cmd-,");
+    finish_transition(cx, crate::motion::PANEL_DURATION);
+    assert!(cx.debug_bounds("Fixture settings").is_some());
+    cx.simulate_keystrokes("escape cmd-n");
+    cx.simulate_input("bad");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(
+            v.picker.as_ref().unwrap().review_error.as_deref(),
+            Some("Invalid review")
+        );
+        assert!(!v.review_busy());
+        assert_eq!(v.state.shortcuts.commands().count(), 13);
+    });
+}
+
+#[gpui::test]
+fn standard_has_no_integration_command(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_, view, cx) = open_view(&repo, cx);
+    cx.simulate_keystrokes("cmd-n");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.picker.is_none());
+        assert_eq!(v.state.shortcuts.commands().count(), 12);
+    });
+}
+
+fn scroll_body(cx: &mut gpui::VisualTestContext, scroll: &gpui::ScrollHandle, delta: gpui::Pixels) {
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: scroll.bounds().center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), delta)),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn long_review_errors_scroll_to_both_edges_beneath_the_input(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_, view, cx) = open_with(&repo, fixture(repo.path()), cx);
+    cx.simulate_resize(size(px(410.), px(370.)));
+    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_input("review:20");
+    advance_animation(cx, 150);
+    let (scroll, edge) = cx.update(|_, cx| {
+        let picker = view.read(cx).picker.as_ref().unwrap();
+        (picker.scroll.clone(), picker.edge.clone())
+    });
+    for (theme, step) in [("GitHub Light", 0), ("GitHub Dark", 1), ("GitHub Dark", 1)] {
+        let zoom = cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.state.theme = theme.into();
+                v.set_theme(w, cx);
+                v.change_zoom(step, w, cx);
+                v.picker
+                    .as_mut()
+                    .unwrap()
+                    .show_review_error("Cannot load this merge request. ".repeat(32));
+                cx.notify();
+                v.state.zoom
+            })
+        });
+        advance_animation(cx, 16);
+        let field = cx.debug_bounds("Picker search").unwrap();
+        let body = scroll.bounds();
+        let error = cx.debug_bounds("Error text").unwrap();
+        let icon = cx.debug_bounds("Error icon").unwrap();
+        assert_eq!(field.bottom(), body.top());
+        assert!(body.bottom() <= px(370.) - zoom.px(12.) + px(1.));
+        assert!((error.top() - body.top() - zoom.px(8.)).abs() <= px(1.));
+        assert!((icon.left() - body.left() - zoom.px(16.)).abs() <= px(1.));
+        assert!((error.left() - icon.right() - zoom.px(8.)).abs() <= px(1.));
+        assert!(scroll.max_offset().height > px(0.) && !edge.scrolled());
+        scroll_body(cx, &scroll, -scroll.max_offset().height);
+        assert!(edge.scrolled());
+        assert_eq!(cx.debug_bounds("Picker search").unwrap(), field);
+        let last = cx.debug_bounds("Error text").unwrap();
+        assert!((body.bottom() - last.bottom() - zoom.px(8.)).abs() <= px(1.));
+    }
+    // Editing the URL removes the long error and returns the viewport to the top.
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("invalid");
+    advance_animation(cx, 16);
+    assert!(!edge.scrolled());
+    assert_eq!(scroll.offset().y, px(0.));
+    assert_eq!(scroll.max_offset().height, px(0.));
+    assert!(cx.update(|_, cx| view.read(cx).review_link(None, cx).is_none()));
+}
+
+#[gpui::test]
+fn loading_protects_the_link_and_panel(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_, view, cx) = open_with(&repo, fixture(repo.path()), cx);
+    let link = "review:20";
+    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_input(link);
+    advance_animation(cx, 150);
+    let button = cx.debug_bounds("Submit").unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.review_load = Some(std::sync::Arc::new(()));
+            cx.notify();
+        })
+    });
+    for theme in ["GitHub Light", "GitHub Dark"] {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.state.theme = theme.into();
+                v.set_theme(w, cx);
+                assert!(v.review_busy() && v.review_link(None, cx).is_none());
+            })
+        });
+        advance_animation(cx, 16);
+        assert_eq!(cx.debug_bounds("Submit"), Some(button));
+    }
+    cx.simulate_keystrokes("escape cmd-p cmd-d cmd-, cmd-n enter");
+    cx.simulate_click(gpui::point(px(5.), px(600.)), Default::default());
+    cx.simulate_click(button.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.review_busy() && !v.files.enabled && v.page == crate::viewer::Page::Review);
+            assert_eq!(v.ui.quick.read(cx).value().as_str(), link);
+            v.review_load = None;
+            cx.notify();
+        })
+    });
+    advance_animation(cx, 16);
+    cx.simulate_keystrokes("escape");
+    assert!(cx.update(|_, cx| view.read(cx).picker.is_none()));
+}
+
+#[gpui::test]
+fn timeout_unlocks_the_panel_for_retry(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_with(&repo, fixture(repo.path()), cx);
+    let link = "review:slow";
+    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_input(link);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.submit_review_with_budget(None, std::time::Duration::from_millis(70), cx);
+            v.submit_review(None, cx);
+            v.dismiss_picker(w, cx);
+            assert!(v.review_busy());
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.review_busy());
+        assert!(v.review_link(None, cx).is_some());
+        assert_eq!(v.ui.quick.read(cx).value().as_str(), link);
+        assert!(
+            v.picker
+                .as_ref()
+                .unwrap()
+                .review_error
+                .as_deref()
+                .unwrap()
+                .contains("timed out after 15 seconds")
+        );
+    });
+    cx.simulate_keystrokes("escape");
+    assert!(cx.update(|_, cx| view.read(cx).picker.is_none()));
+}
+
+#[gpui::test]
+fn review_opens_in_diff_with_chosen_checkout_and_refreshes_notes(cx: &mut gpui::TestAppContext) {
+    let initial = panels::comparison(1);
+    let checkout = panels::comparison(2);
+    run(
+        checkout.path(),
+        &[
+            "remote",
+            "add",
+            "company",
+            "git@example.invalid:group/repo.git",
+        ],
+    );
+    // Route Git's SSH transport to this local fixture, including ls-remote.
+    run(checkout.path(), &["branch", "remote-topic", "topic"]);
+    let ssh = checkout.path().join("mock-ssh");
+    fs::write(&ssh, "#!/bin/sh\nexec git upload-pack .\n").unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    run(
+        checkout.path(),
+        &["config", "core.sshCommand", ssh.to_str().unwrap()],
+    );
+    run(checkout.path(), &["config", "ssh.variant", "ssh"]);
+    let (data, view, cx) = open_with(&initial, fixture(checkout.path()), cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.review_checkout = Some(checkout.path().into());
+        })
+    });
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, WORKSPACE_MS);
+    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_input(&format!("review:list?long={}", "a".repeat(200)));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).picker.as_ref().unwrap().results.len()),
+        2
+    );
+    cx.simulate_keystrokes("down");
+    advance_animation(cx, 200);
+    let button = cx.debug_bounds("Submit").unwrap().center();
+    cx.simulate_click(button, Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.picker.is_none() && !v.files.enabled && v.warnings.ids().is_empty());
+        assert_eq!(v.session.as_ref().unwrap().target.number, 20);
+        assert_eq!(v.review.source, "remote-topic");
+        assert_eq!(v.review.target, "main");
+        assert_ne!(v.review.base, v.session.as_ref().unwrap().target_commit);
+        assert_eq!(v.revision_labels(RefSide::Source), ("remote-topic", None));
+        assert_eq!(
+            v.revision_labels(RefSide::Target).1,
+            Some(v.session.as_ref().unwrap().target_commit.as_str())
+        );
+        assert_eq!(
+            v.review.root.canonicalize().unwrap(),
+            checkout.path().canonicalize().unwrap()
+        );
+        assert!(v.anchors[0].is_some());
+        assert_eq!(v.state.notes[0].comment, "Example note");
+    });
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.edit_note(0, true, w, cx);
+            v.set_field(v.ui.note.clone(), "work in progress", w, cx);
+        })
+    });
+    run(checkout.path(), &["checkout", "-q", "topic"]);
+    fs::write(checkout.path().join("unrelated"), "changed").unwrap();
+    commit(checkout.path(), "advance the source");
+    run(checkout.path(), &["branch", "-f", "remote-topic", "topic"]);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            assert_eq!(v.draft.as_ref().unwrap().0, Some(0));
+            assert_eq!(v.ui.note.read(cx).value().as_str(), "work in progress");
+            assert!(v.inline_draft.is_some());
+            v.cancel_note(w, cx);
+        })
+    });
+    for (side, latest) in [(RefSide::Source, true), (RefSide::Target, false)] {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| v.pick_revision(PickerKind::Commit(side), w, cx))
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                let picker = v.picker.as_ref().unwrap();
+                let first = picker.commit_choice(0);
+                assert_eq!(first.pinned_sha.is_none(), latest);
+                assert_eq!(first.pinned_sha, v.revision_labels(side).1);
+                v.dismiss_picker(w, cx);
+            })
+        });
+    }
+    // Warm the picker cache before the remote moves. Remote tip verification
+    // must still query Git, and Refresh must expire the picker's listing.
+    let picker_tip = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.pick_revision(PickerKind::Branch(RefSide::Source), w, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                let tip = v
+                    .picker
+                    .as_ref()
+                    .unwrap()
+                    .branches
+                    .iter()
+                    .find(|b| b.name == "company/remote-topic")
+                    .unwrap()
+                    .tip
+                    .clone();
+                v.dismiss_picker(w, cx);
+                tip
+            })
+        })
+    };
+    let initial_tip = picker_tip(cx);
+    assert_eq!(
+        initial_tip,
+        cx.update(|_, cx| view.read(cx).review.head.clone())
+    );
+    run(checkout.path(), &["branch", "-f", "remote-topic", "main"]);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.resolve_note(0, cx);
+            v.refresh(cx);
+        })
+    });
+    cx.run_until_parked();
+    assert_ne!(picker_tip(cx), initial_tip);
+    let state = State::load(data.path()).unwrap();
+    assert_eq!(state.notes.len(), 1);
+    assert!(state.notes[0].resolved);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(
+            v.revision_labels(RefSide::Source).1,
+            Some(v.review.head.as_str())
+        );
+    });
+    fs::write(checkout.path().join("unavailable"), "").unwrap();
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    assert_eq!(State::load(data.path()).unwrap().notes.len(), 1);
+    fs::remove_file(checkout.path().join("unavailable")).unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.delete_note(0, cx);
+            v.refresh(cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(State::load(data.path()).unwrap().notes.is_empty());
+    cx.simulate_keystrokes("cmd-n");
+    let missing = "review:missing";
+    cx.simulate_input(missing);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.session.as_ref().unwrap().target.number, 20);
+
+        assert!(
+            v.picker
+                .as_ref()
+                .unwrap()
+                .review_error
+                .as_ref()
+                .unwrap()
+                .contains("change")
+        );
+        assert_eq!(v.ui.quick.read(cx).value().as_str(), missing);
+    });
+    cx.simulate_keystrokes("escape cmd-n");
+    cx.simulate_input("review:20");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).picker.is_none()
+        && view.read(cx).session.as_ref().unwrap().target.number == 20));
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.open_external(w, cx);
+            v.set_field(v.ui.quick.clone(), "review:19", w, cx);
+            v.submit_review(None, cx);
+            v.dismiss_picker(w, cx);
+            assert!(v.review_busy());
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.review_busy());
+        assert!(v.picker.as_ref().unwrap().review_error.is_some());
+    });
+    cx.simulate_keystrokes("escape");
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.pick_revision(PickerKind::Branch(RefSide::Source), w, cx);
+            let topic = v
+                .review
+                .refs
+                .iter()
+                .position(|r| r.name == "topic")
+                .unwrap();
+            v.choose_result(topic, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).session.is_none()));
+}
+#[test]
+fn imported_threads_follow_side_and_survive_local_changes() {
+    let row = |n, text: &str| git::Line {
+        kind: git::Kind::Context,
+        old: Some(n),
+        new: Some(n),
+        text: text.into(),
+        has_newline: true,
+        tokens: vec![],
+        base_tokens: None,
+    };
+    let review = git::Review {
+        root: "repo".into(),
+        source: "topic".into(),
+        target: "main".into(),
+        head: "a".repeat(40),
+        base: "c".repeat(40),
+        files: vec![git::File {
+            path: "after.rs".into(),
+            before: "before.rs".into(),
+            status: 'R',
+            lines: vec![row(1, "λ🙂x"), row(2, "second")],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut state = State::default();
+    let first = snapshot(&[("a", "edit me"), ("b", "delete me"), ("c", "update me")]);
+
+    import_notes(
+        &mut state,
+        first.notes(&review, "fixture", &target(1), "Review 1"),
+    );
+    assert_eq!(state.notes.len(), 3);
+    assert_eq!(state.notes[0].excerpt, "🙂");
+    assert!(state.notes[0].attributed_comment().contains("reviewer"));
+    state.notes[0].comment = "local".into();
+    state.notes[0].resolved = true;
+    state.notes[0].origin.as_mut().unwrap().local_resolution = true;
+    state
+        .deleted_imports
+        .insert(state.notes.remove(1).origin.unwrap().id);
+    let data = tempfile::tempdir().unwrap();
+    state.save(data.path()).unwrap();
+    let mut state = State::load(data.path()).unwrap();
+    let next = snapshot(&[
+        ("a", "changed"),
+        ("b", "changed"),
+        ("c", "updated"),
+        ("d", "new reply"),
+    ]);
+    for _ in 0..2 {
+        import_notes(
+            &mut state,
+            next.notes(&review, "fixture", &target(1), "Review 1"),
+        );
+    }
+    assert_eq!(state.notes.len(), 3);
+    assert!(state.notes[0].resolved);
+    assert_eq!(state.notes[0].comment, "local");
+    assert_eq!(state.notes[1].comment, "updated");
+    assert_eq!(state.notes[2].comment, "new reply");
+}
+
+#[test]
+fn profiles_import_once_in_either_order_without_rewriting_legacy_data() {
+    use crate::shortcuts::Command as Key;
+    use serde_json::json;
+    let local = json!({"repo":"/repo","source":"topic","target":"main","rev":"a","path":"a.rs","side":"Source",
+        "first":1,"last":1,"start_col":0,"end_col":1,"excerpt":"a","full_lines":["a"],"comment":"local","resolved":false});
+    let mut imported = local.clone();
+    let mut id = json!({"mr":{"repo":"group/repo","number":20},"thread":"t","comment":"c","checkout":"/repo"});
+    imported["comment"] = json!("my edit");
+    imported["origin"] = json!({"id":id,"author":"A","original":"incoming","local_resolution":true,"outdated":false});
+    id["comment"] = json!("deleted");
+    let legacy =
+        json!({"theme":"Monokai","shortcuts":{"MergeRequest":"cmd-shift-n","Notes":"cmd-n"},
+        "notes":[local,imported],"deleted_imports":[id]})
+        .to_string();
+    for private_first in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Ziff");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("review.json");
+        fs::write(&path, &legacy).unwrap();
+        let provider = Fixture { repo: root.clone() };
+        let read = |private: bool| {
+            load_profile(&root, private.then_some(&provider as &dyn ReviewProvider))
+        };
+        for private in [private_first, !private_first] {
+            let (dir, state) = read(private);
+            let mut state = state.unwrap();
+            assert_eq!(state.theme, "Monokai");
+            assert_eq!(state.notes[0].comment, "local");
+            assert_eq!(state.shortcuts.hint(Key::Notes), "⌘N");
+            if private {
+                state.shortcuts.enable(TestUi.command());
+                assert_eq!(state.shortcuts.hint(Key::External), "⇧⌘N");
+                assert_eq!(state.notes[1].comment, "my edit");
+                assert_eq!(
+                    state.notes[1].origin.as_ref().unwrap().id.provider,
+                    "fixture"
+                );
+                assert_eq!(
+                    state.deleted_imports.iter().next().unwrap().provider,
+                    "fixture"
+                );
+            } else {
+                assert_eq!(state.notes.len(), 1);
+                assert!(state.deleted_imports.is_empty());
+                assert!(
+                    !serde_json::to_string(&state.shortcuts)
+                        .unwrap()
+                        .contains("External")
+                );
+            }
+            state.notes[0].comment = private.to_string();
+            state.save(&dir).unwrap();
+        }
+        for private in [true, false] {
+            assert_eq!(
+                read(private).1.unwrap().notes[0].comment,
+                private.to_string()
+            );
+        }
+        assert_eq!(fs::read_to_string(path).unwrap(), legacy);
+    }
+}
+
+#[test]
+fn invalid_legacy_state_can_be_repaired_and_retried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Ziff");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("review.json"), "{").unwrap();
+    let (dir, result) = load_profile(&root, None);
+    assert!(result.is_err());
+    assert!(!dir.join("review.json").exists());
+    fs::write(root.join("review.json"), r#"{"theme":"Monokai"}"#).unwrap();
+    assert_eq!(load_profile(&root, None).1.unwrap().theme, "Monokai");
+}
+
+#[test]
+fn registering_a_command_honors_an_existing_user_binding() {
+    use crate::shortcuts::{Bindings, Command as Key};
+    let mut b: Bindings = serde_json::from_str(r#"{"Notes":"cmd-n"}"#).unwrap();
+    b.enable(TestUi.command());
+    assert!(b.hint(Key::External).is_empty());
+    assert_eq!(b.hint(Key::Notes), "⌘N");
+}
+
+#[gpui::test]
+fn shortcut_focus_and_conflicts_follow_the_enabled_commands(cx: &mut gpui::TestAppContext) {
+    use crate::shortcuts::Command as Key;
+    let repo = panels::comparison(1);
+    let (_, view, cx) = open_with(&repo, fixture(repo.path()), cx);
+    cx.update(|w, cx| view.update(cx, |v, cx| v.open_shortcuts(w, cx)));
+    cx.simulate_keystrokes("down down down down enter");
+    cx.update(|_, cx| {
+        let panel = view.read(cx).shortcut_panel.as_ref().unwrap();
+        assert_eq!(panel.capture, Some(Key::External));
+        assert_eq!(panel.rows.len(), panel.commands.len());
+    });
+    cx.simulate_keystrokes("cmd-p");
+    cx.update(|_, cx| {
+        assert!(
+            !view
+                .read(cx)
+                .shortcut_panel
+                .as_ref()
+                .unwrap()
+                .error
+                .is_empty()
+        )
+    });
+    cx.simulate_keystrokes("cmd-shift-n escape cmd-shift-n");
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).picker.as_ref().unwrap().kind,
+            PickerKind::External
+        )
+    });
+}
+
+#[gpui::test]
+fn abandoning_a_review_load_discards_late_results(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_, view, cx) = open_with(&repo, fixture(repo.path()), cx);
+    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_input("review:slow");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.submit_review(None, cx);
+            assert!(v.review_busy());
+            v.reload("topic".into(), "main".into(), cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.session.is_none() && v.review_load.is_none() && v.picker.is_none());
+        assert!(v.warnings.ids().is_empty());
+    });
+}
+
+#[test]
+fn stale_positions_remain_resolved_and_deletions_are_namespaced() {
+    let review = git::Review {
+        root: "repo".into(),
+        head: "a".repeat(40),
+        base: "b".repeat(40),
+        ..Default::default()
+    };
+    let mut snap = snapshot(&[("c", "old")]);
+    snap.discussions.as_mut().unwrap()[0].outdated = true;
+    let mut state = State::default();
+    let notes = snap.notes(&review, "first", &target(1), "Review 1");
+    assert!(notes[0].resolved && notes[0].locate(&review).is_none());
+    state
+        .deleted_imports
+        .insert(notes[0].origin.as_ref().unwrap().id.clone());
+    import_notes(&mut state, notes);
+    import_notes(
+        &mut state,
+        snap.notes(&review, "second", &target(1), "Review 1"),
+    );
+    assert_eq!(state.notes.len(), 1);
+    assert_eq!(
+        state.notes[0].origin.as_ref().unwrap().id.provider,
+        "second"
+    );
+}

@@ -41,6 +41,7 @@ pub enum Command {
     Notes,
     WorkspaceView,
     Quick,
+    External,
     Find,
     Next,
     Previous,
@@ -51,11 +52,12 @@ pub enum Command {
     Actual,
 }
 impl Command {
-    pub const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Sidebar,
         Self::Notes,
         Self::WorkspaceView,
         Self::Quick,
+        Self::External,
         Self::Find,
         Self::Next,
         Self::Previous,
@@ -65,12 +67,16 @@ impl Command {
         Self::Smaller,
         Self::Actual,
     ];
-    pub fn label(self) -> &'static str {
-        self.spec().0
-    }
-    fn spec(self) -> (&'static str, Option<&'static str>, Box<dyn Action>) {
+    fn spec(
+        self,
+        external: Option<crate::integration::ReviewCommand>,
+    ) -> (&'static str, Option<&'static str>, Box<dyn Action>) {
         use Command::*;
         match self {
+            External => {
+                let cmd = external.expect("enabled command");
+                (cmd.label, Some(cmd.shortcut), Box::new(OpenExternal))
+            }
             Sidebar => (
                 "Toggle File Sidebar",
                 Some("cmd-b"),
@@ -105,7 +111,17 @@ impl Command {
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(from = "BTreeMap<Command, Option<String>>")]
-pub struct Bindings(BTreeMap<Command, Option<String>>);
+#[serde(into = "BTreeMap<Command, Option<String>>")]
+pub struct Bindings(
+    BTreeMap<Command, Option<String>>,
+    Option<crate::integration::ReviewCommand>,
+);
+
+impl From<Bindings> for BTreeMap<Command, Option<String>> {
+    fn from(value: Bindings) -> Self {
+        value.0
+    }
+}
 
 const TOGGLE_VIEW_KEY: &str = "cmd-d";
 
@@ -118,7 +134,7 @@ impl From<BTreeMap<Command, Option<String>>> for Bindings {
         {
             saved.entry(Command::WorkspaceView).or_insert(None);
         }
-        Self(saved)
+        Self(saved, None)
     }
 }
 
@@ -138,11 +154,30 @@ const RESERVED: [&str; 11] = [
 ];
 
 impl Bindings {
+    pub fn enable(&mut self, spec: crate::integration::ReviewCommand) {
+        if self
+            .0
+            .iter()
+            .any(|(cmd, key)| *cmd != Command::External && key.as_deref() == Some(spec.shortcut))
+        {
+            self.0.entry(Command::External).or_insert(None);
+        }
+        self.1 = Some(spec);
+    }
+
+    pub fn commands(&self) -> impl Iterator<Item = Command> + '_ {
+        Command::ALL
+            .into_iter()
+            .filter(|&cmd| cmd != Command::External || self.1.is_some())
+    }
+    pub fn label(&self, command: Command) -> &'static str {
+        command.spec(self.1).0
+    }
     fn key(&self, cmd: Command) -> Option<&str> {
         self.0
             .get(&cmd)
             .map(Option::as_deref)
-            .unwrap_or_else(|| cmd.spec().1)
+            .unwrap_or_else(|| cmd.spec(self.1).1)
     }
     fn keys(&self, cmd: Command) -> impl Iterator<Item = &str> {
         let key = self.key(cmd);
@@ -211,7 +246,7 @@ impl Bindings {
         {
             return Err("That shortcut is used for file tabs.".into());
         }
-        if let Some(other) = Command::ALL.into_iter().find(|&other| {
+        if let Some(other) = self.commands().find(|&other| {
             other != cmd
                 && self.keys(other).any(|used| {
                     used == key
@@ -220,7 +255,7 @@ impl Bindings {
                             && PLUS_ALIASES.contains(&used))
                 })
         }) {
-            return Err(format!("Already used by {}.", other.spec().0));
+            return Err(format!("Already used by {}.", self.label(other)));
         }
         self.0.insert(cmd, Some(key));
         Ok(())
@@ -234,11 +269,11 @@ impl Bindings {
         cx.clear_key_bindings();
         cx.bind_keys(base);
         let mut bindings = Vec::new();
-        for cmd in Command::ALL {
+        for cmd in self.commands() {
             for key in self.keys(cmd) {
                 if let Ok(binding) = KeyBinding::load(
                     key,
-                    cmd.spec().2,
+                    cmd.spec(self.1).2,
                     None,
                     false,
                     None,
@@ -254,7 +289,11 @@ impl Bindings {
                 .iter()
                 .map(|&(key, action)| KeyBinding::new(key, action, Some("FileView"))),
         );
-        crate::menus::set_menus(cx);
+        let external = self
+            .commands()
+            .find(|&cmd| cmd == Command::External)
+            .map(|cmd| self.label(cmd));
+        crate::menus::set_menus(cx, external);
     }
 }
 
@@ -264,6 +303,7 @@ impl Global for BaseKeys {}
 pub struct ShortcutPanel {
     pub focus: FocusHandle,
     pub rows: Vec<FocusHandle>,
+    pub commands: Vec<Command>,
     return_focus: Option<FocusHandle>,
     pub capture: Option<Command>,
     pub error: String,
@@ -287,7 +327,8 @@ impl Viewer {
         }
         let return_focus = w.focused(cx);
         let focus = cx.focus_handle();
-        let rows: Vec<_> = Command::ALL
+        let commands: Vec<_> = self.state.shortcuts.commands().collect();
+        let rows: Vec<_> = commands
             .iter()
             .map(|_| cx.focus_handle().tab_stop(true))
             .collect();
@@ -308,6 +349,7 @@ impl Viewer {
             focus,
             return_focus,
             rows,
+            commands,
             capture: None,
             error: String::new(),
             scroll: ScrollHandle::new(),
@@ -355,7 +397,7 @@ impl Viewer {
                 let Some(index) = current.filter(|&i| panel.rows[i].is_focused(w)) else {
                     return false;
                 };
-                self.capture_shortcut(Command::ALL[index], cx);
+                self.capture_shortcut(panel.commands[index], cx);
                 true
             }
             _ => false,
@@ -383,7 +425,10 @@ impl Viewer {
         self.apply_shortcuts(bindings, cx);
     }
 
-    pub fn apply_shortcuts(&mut self, bindings: Bindings, cx: &mut Context<Self>) {
+    pub fn apply_shortcuts(&mut self, mut bindings: Bindings, cx: &mut Context<Self>) {
+        if let Some(i) = &self.integration {
+            bindings.enable(i.ui.command());
+        }
         bindings.install(cx);
         self.state.shortcuts = bindings;
         self.save();
@@ -414,7 +459,7 @@ impl Viewer {
             .0
             .iter()
             .any(|b| b.keystrokes().len() == 1 && b.keystrokes()[0].unparse() == key);
-        if fixed && cmd.spec().1 != Some(key.as_str()) {
+        if fixed && cmd.spec(self.state.shortcuts.1).1 != Some(key.as_str()) {
             panel.error = "That shortcut is used by a standard editing command.".into();
             cx.notify();
             return;

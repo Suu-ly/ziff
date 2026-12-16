@@ -36,7 +36,7 @@ use gpui_component::{
 };
 use std::ops::Range;
 
-fn row() -> Div {
+pub fn row() -> Div {
     div().flex().items_center()
 }
 
@@ -113,7 +113,7 @@ fn search_row() -> Div {
         .gap(dp(8.))
         .flex_shrink_0()
 }
-fn column() -> Div {
+pub fn column() -> Div {
     div().flex().flex_col()
 }
 fn popup_surface(id: &'static str, p: Palette) -> Stateful<Div> {
@@ -141,7 +141,7 @@ fn popup_backdrop(id: &'static str) -> Stateful<Div> {
 fn settings_options() -> Div {
     column().w_full().min_w_0().gap(dp(2.))
 }
-fn label(text: impl Into<SharedString>, color: u32) -> Div {
+pub fn label(text: impl Into<SharedString>, color: u32) -> Div {
     div()
         .text_size(dp(12.))
         .text_color(rgb(color))
@@ -182,6 +182,8 @@ fn notice(
     notice_body(severity, content, p, transform)
 }
 
+const NOTICE_TEXT_INSET: f32 = 12. + 8.;
+
 fn notice_body(
     severity: Severity,
     content: Div,
@@ -198,7 +200,7 @@ fn notice_body(
         column()
             .relative()
             .min_w_0()
-            .pl(dp(12. + 8.))
+            .pl(dp(NOTICE_TEXT_INSET))
             .child(
                 Symbol::AlertTriangle
                     .icon(severity.color(p))
@@ -279,7 +281,7 @@ fn input(field: &Entity<InputState>, p: Palette, w: &Window, cx: &App) -> Input 
         .line_height(dp(18.))
 }
 
-fn button_frame(id: impl Into<ElementId>) -> Stateful<Div> {
+pub fn button_frame(id: impl Into<ElementId>) -> Stateful<Div> {
     row()
         .id(id)
         .justify_center()
@@ -293,7 +295,7 @@ fn button_shape(id: impl Into<ElementId>) -> Stateful<Div> {
     button_frame(id).focusable().tab_stop(true).cursor_pointer()
 }
 
-fn control(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
+pub fn control(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
     button_shape(id)
         .when(selected, |s| s.bg(rgb(p.tint)))
         .hover(move |s| s.bg(Hsla::from(rgb(p.text)).opacity(if p.dark { 0.14 } else { 0.09 })))
@@ -301,11 +303,11 @@ fn control(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div
         .focus(move |s| s.border_color(rgb(p.accent)))
 }
 
-fn button_body(
+pub fn button_body(
     frame: Stateful<Div>,
     text: SharedString,
     color: u32,
-    cx: &Context<Viewer>,
+    cx: &App,
 ) -> Stateful<Div> {
     frame
         .h(dp(32.))
@@ -448,7 +450,7 @@ fn file_badge(status: char, p: Palette, size: u8) -> Option<Svg> {
     }
 }
 
-fn spinner(color: u32, size: u8) -> impl IntoElement {
+pub fn spinner(color: u32, size: u8) -> impl IntoElement {
     Symbol::Loading.icon_at(color, size).with_animation(
         "loading",
         Animation::new(std::time::Duration::from_millis(800)).repeat(),
@@ -600,7 +602,7 @@ impl Viewer {
             self.state
                 .notes
                 .iter()
-                .filter(|n| n.belongs(&self.review) && !n.resolved)
+                .filter(|n| n.belongs(&self.review, self.session.as_ref()) && !n.resolved)
                 .count()
         };
         let selected = self.page == Page::Notes;
@@ -734,7 +736,9 @@ impl Viewer {
             .child(icon_button(
                 "reload",
                 "Refresh",
-                if self.is_loading(LoadTrigger::Refresh) {
+                if self.is_loading(LoadTrigger::Refresh)
+                    || (self.review_load.is_some() && self.picker.is_none())
+                {
                     Symbol::Loading
                 } else {
                     Symbol::Refresh
@@ -2663,6 +2667,10 @@ impl Viewer {
             .px_4()
             .pb_4()
             .gap_4()
+            .when_some(self.integration.as_ref(), |s, i| {
+                let (title, content) = i.ui.settings(p, cx);
+                s.child(group(title, content))
+            })
             .child(group("Repository", column().child(repo)))
             .child(group(
                 "Open files in",
@@ -3130,20 +3138,34 @@ impl Render for Viewer {
                     "Review"
                 },
             )
-            .when(self.files.enabled && !switching, |s| {
-                s.on_action(cx.listener(Viewer::file_tab_command))
-            })
+            .when(
+                self.files.enabled && !switching && !self.review_busy(),
+                |s| s.on_action(cx.listener(Viewer::file_tab_command)),
+            )
             .text_size(dp(14.))
             .text_color(rgb(p.text))
             .bg(rgb(p.panel))
-            .on_action(cx.listener(|v, _: &ToggleSidebar, w, cx| v.toggle_sidebar(w, cx)))
-            .on_action(cx.listener(|v, _: &ToggleWorkspaceView, w, cx| {
-                v.switch_view(!v.files.enabled, w, cx)
-            }))
-            .on_action(cx.listener(|v, _: &QuickOpen, w, cx| v.open_picker(w, cx)))
-            .on_action(cx.listener(|v, _: &FindChanges, w, cx| {
-                v.invoke_find(w, cx);
-            }))
+            .when(!self.review_busy(), |s| {
+                s.on_action(cx.listener(|v, _: &ToggleSidebar, w, cx| v.toggle_sidebar(w, cx)))
+                    .on_action(cx.listener(|v, _: &ToggleWorkspaceView, w, cx| {
+                        v.switch_view(!v.files.enabled, w, cx)
+                    }))
+                    .on_action(cx.listener(|v, _: &QuickOpen, w, cx| v.open_picker(w, cx)))
+                    .when(
+                        self.state
+                            .shortcuts
+                            .commands()
+                            .any(|cmd| cmd == Shortcut::External),
+                        |s| {
+                            s.on_action(
+                                cx.listener(|v, _: &OpenExternal, w, cx| v.open_external(w, cx)),
+                            )
+                        },
+                    )
+                    .on_action(cx.listener(|v, _: &FindChanges, w, cx| {
+                        v.invoke_find(w, cx);
+                    }))
+            })
             .on_action(cx.listener(|v, _: &DismissPanel, w, cx| {
                 if v.editor_warning.take().is_some() {
                     cx.notify();
@@ -3192,7 +3214,11 @@ impl Render for Viewer {
                 s.on_action(cx.listener(|v, _: &NextMatch, _, cx| v.step(1, cx)))
                     .on_action(cx.listener(|v, _: &PreviousMatch, _, cx| v.step(-1, cx)))
             })
-            .on_action(cx.listener(|v, _: &ToggleNotes, w, cx| v.toggle_panel(Page::Notes, w, cx)))
+            .when(!self.review_busy(), |s| {
+                s.on_action(
+                    cx.listener(|v, _: &ToggleNotes, w, cx| v.toggle_panel(Page::Notes, w, cx)),
+                )
+            })
             .when(
                 !switching
                     && self.focused_field(w, cx).is_none()
@@ -3287,12 +3313,14 @@ impl Render for Viewer {
             .on_action(cx.listener(|v, _: &ZoomIn, w, cx| v.change_zoom(1, w, cx)))
             .on_action(cx.listener(|v, _: &ZoomOut, w, cx| v.change_zoom(-1, w, cx)))
             .on_action(cx.listener(|v, _: &ActualSize, w, cx| v.change_zoom(0, w, cx)))
-            .on_action(cx.listener(|v, _: &ShowShortcuts, w, cx| v.open_shortcuts(w, cx)))
-            .on_action(cx.listener(|v, _: &Preferences, w, cx| {
-                v.close_shortcuts(w, cx);
-                v.dismiss_picker(w, cx);
-                v.toggle_panel(Page::Settings, w, cx)
-            }))
+            .when(!self.review_busy(), |s| {
+                s.on_action(cx.listener(|v, _: &ShowShortcuts, w, cx| v.open_shortcuts(w, cx)))
+                    .on_action(cx.listener(|v, _: &Preferences, w, cx| {
+                        v.close_shortcuts(w, cx);
+                        v.dismiss_picker(w, cx);
+                        v.toggle_panel(Page::Settings, w, cx)
+                    }))
+            })
             .child(review)
             .when_some(self.shortcut_panel.as_ref(), |root, panel| {
                 root.child(self.shortcut_overlay(panel, w, cx))

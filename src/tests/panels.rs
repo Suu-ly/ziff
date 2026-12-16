@@ -635,7 +635,7 @@ fn delayed_picker_queries_keep_the_page_and_confirm_only_the_latest(cx: &mut gpu
                     v.pick_revision(kind, w, cx);
                 }
                 match kind {
-                    PickerKind::Files => v.ui.quick.clone(),
+                    PickerKind::Files | PickerKind::External => v.ui.quick.clone(),
                     PickerKind::Branch(_) => v.ui.branches.clone(),
                     PickerKind::Commit(_) => v.ui.commits.clone(),
                 }
@@ -687,6 +687,7 @@ fn delayed_picker_queries_keep_the_page_and_confirm_only_the_latest(cx: &mut gpu
             let v = view.read(cx);
             assert!(v.picker.is_none(), "{kind:?}");
             match kind {
+                PickerKind::External => unreachable!(),
                 PickerKind::Files => assert_eq!(v.active_file, Some(4)),
                 PickerKind::Branch(_) => assert_eq!(v.review.source, query),
                 PickerKind::Commit(_) => assert!(v.review.pins.source.is_some()),
@@ -1261,6 +1262,7 @@ fn picker_keeps_a_distant_pinned_commit_centered_during_entry() {
     picker.select_pinned_commit(9_500);
     for scale in [0.97, 0.985, 1.] {
         let layout = PickerLayout {
+            notice_height: px(0.),
             row_height: px(60.) * scale,
             gap: px(8.) * scale,
             viewport: px(496.) * scale,

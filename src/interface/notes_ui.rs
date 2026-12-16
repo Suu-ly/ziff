@@ -86,7 +86,7 @@ impl Viewer {
             .p(dp(12.))
             .gap_1()
             .child(
-                label(self.state.notes[i].comment.clone(), p.text)
+                label(self.state.notes[i].attributed_comment(), p.text)
                     .id(("inline-note", i))
                     .debug_selector(|| format!("inline-note-{i}"))
                     .text_size(dp(13.))
@@ -186,7 +186,7 @@ impl Viewer {
             .notes
             .iter()
             .enumerate()
-            .filter(|(_, note)| note.belongs(&self.review))
+            .filter(|(_, note)| note.belongs(&self.review, self.session.as_ref()))
             .peekable();
         let virtualize = notes.clone().nth(32).is_some();
         let scroll = self.notes_scroll.offset().y;
@@ -560,7 +560,7 @@ impl Viewer {
                     .child(self.note_editor(None, cx))
             })
             .when(!editing, |card| {
-                card.child(n.comment.clone())
+                card.child(n.attributed_comment())
                     .child(self.note_actions(i, Some(resolved), cx))
             })
     }

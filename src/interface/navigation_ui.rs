@@ -1,9 +1,8 @@
-use super::picker_text::PickerText;
+use super::picker_text::{MessageStyle, PickerText};
 use super::*;
 use crate::navigation::{Entry, PickerLayout, TREE_ROW_HEIGHT};
 
 const INDENT: f32 = 8.;
-
 // Each virtual row owns just its segments. Skip the parts covered by the
 // row highlight while keeping the other branches visible on tree hover.
 fn indent_guides(ix: usize, depth: usize, color: u32) -> Div {
@@ -449,6 +448,17 @@ impl Viewer {
         let id = picker.results[ix];
         let p = self.colors;
         let (prefix, contents) = match picker.kind {
+            PickerKind::External => {
+                let request = &picker.requests[id];
+                (
+                    "review-choice",
+                    regular(
+                        self.integration.as_ref().unwrap().ui.choice(request),
+                        p.text,
+                        width,
+                    ),
+                )
+            }
             PickerKind::Branch(side) => {
                 let branch = &picker.branches[id];
                 let current = branch.fetch.is_none() && branch.name == side.name(&self.review);
@@ -529,7 +539,7 @@ impl Viewer {
             PickerKind::Commit(side) => {
                 let choice = picker.commit_choice(id);
                 let commit = choice.commit;
-                let selected = side.pin(&self.review.pins) == choice.pinned_sha;
+                let selected = side.pin(self.display_pins()) == choice.pinned_sha;
                 let fixed = |value: String, color| text.prepare(text.label(value, color), w);
                 let sha = fixed(commit.sha[..7].to_string(), p.dim);
                 let date = fixed(commit.date.clone(), p.dim);
@@ -635,6 +645,7 @@ impl Viewer {
     fn picker_results(
         &self,
         layout: PickerLayout,
+        notice: Option<Div>,
         render_row: impl Fn(usize) -> Div,
         cx: &Context<Self>,
     ) -> Div {
@@ -647,6 +658,7 @@ impl Viewer {
             .w_full()
             .h(layout.content_height(picker.results.len()))
             .flex_shrink_0()
+            .children(notice)
             .children(visible.clone().map(|ix| {
                 render_row(ix)
                     .absolute()
@@ -674,16 +686,51 @@ impl Viewer {
             .child(scrollbar::area("picker-bar", &picker.scroll, self.colors))
     }
 
+    fn picker_input(&self, field: &Entity<InputState>, w: &Window, cx: &App) -> Input {
+        let picker = self.picker.as_ref().expect("open picker");
+        let zoom = self.state.zoom;
+        input(field, self.colors, w, cx)
+            .when(picker.show_discovery_spinner(), |s| {
+                s.pr(dp(INPUT_INSET + 24.))
+            })
+            .text_size(zoom.px(INPUT_TEXT_SIZE))
+            .line_height(zoom.px(18.))
+            .w_full()
+            .border_0()
+            .bg(rgb(self.colors.panel))
+            .rounded_t(dp(20.))
+            .rounded_b(dp(0.))
+    }
+
     pub(super) fn quick_picker(&self, w: &mut Window, cx: &Context<Self>) -> impl IntoElement {
         let picker = self.picker.as_ref().expect("open picker");
         let p = self.colors;
         let kind = picker.kind;
-        let entrance = self.entrance(("picker-entry", kind.segment().unwrap_or(4)), w, cx);
+        let external = (kind == PickerKind::External).then(|| {
+            self.integration
+                .as_ref()
+                .expect("external picker")
+                .ui
+                .as_ref()
+        });
+        let style = external.map(|ui| ui.modal_style());
+        let field_height = style.as_ref().map_or(36., |s| s.field_height);
+        let button_width = style.as_ref().map_or(0., |s| s.trailing_width);
+        let entrance = self.entrance(
+            (
+                "picker-entry",
+                kind.segment()
+                    .unwrap_or(if external.is_some() { 5 } else { 4 }),
+            ),
+            w,
+            cx,
+        );
         let width = self
             .state
             .zoom
             .px(match kind {
                 PickerKind::Branch(_) => 600.,
+                PickerKind::External => style.as_ref().unwrap().width,
                 PickerKind::Commit(_) => 480.,
                 PickerKind::Files => 544.,
             })
@@ -692,8 +739,9 @@ impl Viewer {
         let popup_top = trigger.map_or(self.state.zoom.px(64.), |b| {
             b.bottom() + self.state.zoom.px(4.)
         });
-        let available = (w.viewport_size().height - popup_top - self.state.zoom.px(36. + 12.))
-            .max(self.state.zoom.px(0.));
+        let available =
+            (w.viewport_size().height - popup_top - self.state.zoom.px(field_height + 12.))
+                .max(self.state.zoom.px(0.));
         let zoom = self.state.zoom;
         let row_height = (zoom.px(kind.row_height()) * w.scale_factor()).round() / w.scale_factor();
         let gap = zoom.px(8.);
@@ -702,25 +750,34 @@ impl Viewer {
             PickerKind::Branch(_) => (&self.ui.branches, "Find a branch"),
             PickerKind::Commit(_) => (&self.ui.commits, "Find a commit by message, author, or SHA"),
             PickerKind::Files => (&self.ui.quick, "Find a file"),
+            PickerKind::External => (&self.ui.quick, style.as_ref().unwrap().hint),
         };
         let placeholder = field
             .read(cx)
             .value()
             .is_empty()
-            .then(|| text.placeholder(hint, p.dim, width, w));
-        let message = if picker.loading_history {
+            .then(|| text.placeholder(hint, p.dim, width - zoom.px(button_width), w));
+        let message = if let Some(error) = &picker.review_error {
+            Some(text.message(error, MessageStyle::InlineError, width, p, w))
+        } else if picker.loading_history || external.is_some() {
             None
         } else if let Some(message) = picker.history_message.as_ref() {
-            let severity = if picker.commits.is_empty() {
-                Some(Severity::Error)
+            let style = if picker.commits.is_empty() {
+                MessageStyle::Notice(Severity::Error)
             } else if self.review.default_branch.is_none() {
-                Some(Severity::Warning)
+                MessageStyle::Notice(Severity::Warning)
             } else {
-                None
+                MessageStyle::Plain
             };
-            Some(text.message(message, severity, width, p, w))
+            Some(text.message(message, style, width, p, w))
         } else if let Some(message) = &picker.branch_warning {
-            Some(text.message(message, Some(Severity::Warning), width, p, w))
+            Some(text.message(
+                message,
+                MessageStyle::Notice(Severity::Warning),
+                width,
+                p,
+                w,
+            ))
         } else if picker.results.is_empty() {
             let message = match kind {
                 PickerKind::Branch(_) if picker.show_discovery_spinner() => {
@@ -733,37 +790,51 @@ impl Viewer {
                 }
                 PickerKind::Files if self.files.enabled => "No matching files",
                 PickerKind::Files => "No matching changed files",
+                PickerKind::External => unreachable!(),
             };
-            Some(text.message(message, None, width, p, w))
+            Some(text.message(message, MessageStyle::Plain, width, p, w))
         } else {
             None
         };
-        let notice_height = message.as_ref().map_or(px(0.), |(_, h)| *h);
-        let list_height = if picker.loading_history || picker.results.is_empty() {
+        // Revision notices stay fixed. External errors share the choices' scroll
+        // origin and contribute to both the scroll extent and row positions.
+        let (fixed, scrolling) = if external.is_some() {
+            (None, message)
+        } else {
+            (message, None)
+        };
+        let fixed_height = fixed.as_ref().map_or(px(0.), |(_, h)| *h);
+        let notice_height = scrolling.as_ref().map_or(px(0.), |(_, h)| *h);
+        let rows_height = if picker.results.is_empty() {
             px(0.)
         } else {
-            (row_height * picker.results.len().min(8) + gap * 2.)
-                .min((available - notice_height).max(px(0.)))
+            row_height * picker.results.len() + gap * 2.
         };
+        let list_height = (notice_height + rows_height)
+            .min(row_height * 8 + gap * 2.)
+            .min((available - fixed_height).max(px(0.)));
         let height = if picker.loading_history {
             zoom.px(360.).min(available + zoom.px(36.))
         } else {
-            zoom.px(36.) + notice_height + list_height
+            zoom.px(field_height) + fixed_height + list_height
         };
         let placement = trigger
             .map_or(Placement::TopCenter, Placement::Control)
             .prepare(size(width, height), w);
         let layout = PickerLayout {
+            notice_height: notice_height * entrance.scale,
             row_height: row_height * entrance.scale,
             gap: gap * entrance.scale,
             viewport: list_height * entrance.scale,
         };
+        let title = external.map_or("", |ui| ui.command().label);
         let popup = popup_surface("quick-picker", p)
             .debug_selector(move || {
                 match kind {
                     PickerKind::Branch(_) => "Branch picker",
                     PickerKind::Commit(_) => "Commit picker",
                     PickerKind::Files => "Quick Open",
+                    PickerKind::External => title,
                 }
                 .into()
             })
@@ -771,6 +842,11 @@ impl Viewer {
             .w(width * entrance.scale)
             .h(height * entrance.scale)
             .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                if v.review_busy() {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 let Some(picker) = v.picker.as_mut() else {
                     return;
                 };
@@ -781,6 +857,7 @@ impl Viewer {
                         .unwrap()
                         .steps
                         .push(if e.keystroke.key == "up" { -1 } else { 1 }),
+                    "enter" if picker.kind == PickerKind::External => v.submit_review(None, cx),
                     "enter" if picker.pending.is_some() => {
                         picker.pending.as_mut().unwrap().enter = true
                     }
@@ -797,61 +874,70 @@ impl Viewer {
                 w.prevent_default();
                 cx.stop_propagation();
                 cx.notify();
-            }))
-            .child(
-                div()
-                    .id("picker-search")
-                    .relative()
-                    .debug_selector(|| "Picker search".into())
-                    .w_full()
-                    .h(dp(36.))
-                    .flex_shrink_0()
-                    .child(
-                        // Keep the real editor, cursor and IME in one coordinate
-                        // system if typing begins during the first 150 ms.
-                        input(field, p, w, cx)
-                            .when(picker.show_discovery_spinner(), |s| {
-                                s.pr(dp(INPUT_INSET + 24.))
-                            })
-                            .text_size(zoom.px(INPUT_TEXT_SIZE))
-                            .line_height(zoom.px(18.))
-                            .w_full()
-                            .border_0()
-                            .bg(rgb(p.panel))
-                            .rounded_t(dp(20.))
-                            .rounded_b(dp(0.)),
-                    )
-                    .children(placeholder)
-                    .when(picker.show_discovery_spinner(), |s| {
-                        s.child(
-                            div()
-                                .absolute()
-                                .top(dp(10.))
-                                .right(dp(INPUT_INSET))
-                                .size(dp(16.))
-                                .debug_selector(|| "Branch discovery spinner".into())
-                                .child(spinner(p.dim, 16)),
-                        )
-                    })
-                    .child(scroll_separator(&picker.edge, picker.scroll.clone(), p).bottom_0()),
+            }));
+        let results = (!picker.loading_history && list_height > px(0.)).then(|| {
+            self.picker_results(
+                layout,
+                scrolling.map(|(element, _)| element),
+                |ix| self.picker_row(ix, width, &text, w, cx),
+                cx,
             )
-            .when(picker.loading_history, |s| {
-                s.child(
-                    row().flex_1().w_full().justify_center().child(
-                        div()
-                            .debug_selector(|| "Commit history spinner".into())
-                            .child(spinner(p.dim, 24)),
-                    ),
-                )
+        });
+        let popup = if let Some(ui) = external {
+            ui.modal(crate::integration::ReviewModal {
+                host: crate::integration::ReviewHost(cx.weak_entity()),
+                colors: p,
+                surface: popup,
+                input: self.picker_input(field, w, cx),
+                placeholder,
+                separator: scroll_separator(&picker.edge, picker.scroll.clone(), p)
+                    .bottom_0()
+                    .into_any_element(),
+                results,
+                busy: self.review_busy(),
+                can_submit: self.review_link(None, cx).is_some(),
             })
-            .children(message.map(|(element, _)| element))
-            .when(!picker.loading_history && !picker.results.is_empty(), |s| {
-                s.child(self.picker_results(
-                    layout,
-                    |ix| self.picker_row(ix, width, &text, w, cx),
-                    cx,
-                ))
-            });
+        } else {
+            popup
+                .child(
+                    div()
+                        .id("picker-search")
+                        .relative()
+                        .debug_selector(|| "Picker search".into())
+                        .w_full()
+                        .h(dp(field_height))
+                        .flex_shrink_0()
+                        .child(
+                            // Keep the real editor, cursor and IME in one coordinate
+                            // system if typing begins during the first 150 ms.
+                            self.picker_input(field, w, cx),
+                        )
+                        .children(placeholder)
+                        .when(picker.show_discovery_spinner(), |s| {
+                            s.child(
+                                div()
+                                    .absolute()
+                                    .top(dp(10.))
+                                    .right(dp(INPUT_INSET))
+                                    .size(dp(16.))
+                                    .debug_selector(|| "Branch discovery spinner".into())
+                                    .child(spinner(p.dim, 16)),
+                            )
+                        })
+                        .child(scroll_separator(&picker.edge, picker.scroll.clone(), p).bottom_0()),
+                )
+                .when(picker.loading_history, |s| {
+                    s.child(
+                        row().flex_1().w_full().justify_center().child(
+                            div()
+                                .debug_selector(|| "Commit history spinner".into())
+                                .child(spinner(p.dim, 24)),
+                        ),
+                    )
+                })
+                .children(fixed.map(|(element, _)| element))
+                .children(results)
+        };
         let dim = match trigger {
             None => 0.24,
             Some(_) if p.dark => 0.25,
@@ -862,6 +948,11 @@ impl Viewer {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, event: &MouseDownEvent, w, cx| {
+                    if v.review_busy() {
+                        w.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
                     let segment = [
                         PickerKind::Branch(RefSide::Source),
                         PickerKind::Commit(RefSide::Source),

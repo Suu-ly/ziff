@@ -40,16 +40,16 @@ impl Viewer {
             .track_scroll(&panel.scroll)
             .debug_selector(|| "Shortcut viewport".into())
             // Keep one direct child per command for keyboard scroll_to_item.
-            .children(Shortcut::ALL.into_iter().enumerate().map(|(i, cmd)| {
+            .children(panel.commands.iter().copied().enumerate().map(|(i, cmd)| {
                 column()
                     .flex_shrink_0()
                     .px_2()
                     .pt(dp(if i == 0 { 8. } else { 4. }))
-                    .when(i + 1 == Shortcut::ALL.len(), |row| row.pb_2())
+                    .when(i + 1 == panel.commands.len(), |row| row.pb_2())
                     .child(
                         self.shortcut_row(i, cmd, panel, cx)
                             .when(i == 0, |row| row.debug_selector(|| "First shortcut".into()))
-                            .when(i + 1 == Shortcut::ALL.len(), |row| {
+                            .when(i + 1 == panel.commands.len(), |row| {
                                 row.debug_selector(|| "Last shortcut".into())
                             }),
                     )
@@ -90,6 +90,7 @@ impl Viewer {
         cx: &Context<Self>,
     ) -> Div {
         let p = self.colors;
+        let name = self.state.shortcuts.label(cmd);
         let keys = self.state.shortcuts.hint(cmd);
         let bound = !keys.is_empty();
         let recording = panel.capture == Some(cmd);
@@ -97,7 +98,7 @@ impl Viewer {
             label("Press keys…", p.accent)
         } else if bound {
             label(keys, p.text)
-                .debug_selector(move || format!("Shortcut keys {}", cmd.label()))
+                .debug_selector(move || format!("Shortcut keys {}", name))
                 .line_height(dp(20.))
                 .px(dp(8.))
                 .rounded_full()
@@ -107,7 +108,7 @@ impl Viewer {
         };
         let clear = row()
             .id(("clear-binding", i))
-            .debug_selector(move || format!("Clear {}", cmd.label()))
+            .debug_selector(move || format!("Clear {}", name))
             .size(dp(32.))
             .flex_shrink_0()
             .rounded_full()
@@ -133,7 +134,7 @@ impl Viewer {
                     .id(("shortcut-row", i))
                     .w_full()
                     .rounded(dp(8.))
-                    .debug_selector(move || format!("Bind {}", cmd.label()))
+                    .debug_selector(move || format!("Bind {}", name))
                     .track_focus(&panel.rows[i])
                     .cursor_pointer()
                     .focus(move |s| s.bg(rgb(p.tint)))
@@ -148,7 +149,7 @@ impl Viewer {
                         }
                         v.capture_shortcut(cmd, cx);
                     }))
-                    .child(div().flex_1().min_w_0().child(cmd.label()))
+                    .child(div().flex_1().min_w_0().child(name))
                     .child(caps)
                     .child(clear),
             )

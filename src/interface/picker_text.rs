@@ -14,6 +14,12 @@ pub(super) struct LabelKey {
     limit: Option<Pixels>,
 }
 
+pub(super) enum MessageStyle {
+    Plain,
+    Notice(Severity),
+    InlineError,
+}
+
 type Cache = Rc<RefCell<HashMap<LabelKey, Rc<ShapedLine>>>>;
 
 #[derive(Clone)]
@@ -110,18 +116,25 @@ impl PickerText {
     pub fn message(
         &self,
         message: &str,
-        severity: Option<Severity>,
+        style: MessageStyle,
         width: Pixels,
         p: Palette,
         w: &Window,
     ) -> (Div, Pixels) {
         let mut run = w.text_style().to_run(message.len());
         run.font = font(self.family);
+        let (severity, padding) = match style {
+            MessageStyle::Notice(level) => (Some(level), 8.),
+            MessageStyle::InlineError => (Some(Severity::Error), INPUT_INSET),
+            MessageStyle::Plain => (None, INPUT_INSET),
+        };
         run.color = rgb(severity.map_or(p.dim, |level| level.color(p))).into();
-        let padding = if severity.is_some() { 8. } else { INPUT_INSET };
-        let inset = self
-            .zoom
-            .px(2. * padding + if severity.is_some() { 20. } else { 0. });
+        let inset = self.zoom.px(2. * padding
+            + if severity.is_some() {
+                NOTICE_TEXT_INSET
+            } else {
+                0.
+            });
         let lines = w
             .text_system()
             .shape_text(

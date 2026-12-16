@@ -1,5 +1,6 @@
 mod definition;
 mod deprecations;
+mod external;
 mod files;
 mod find;
 mod highlighting;
@@ -8,6 +9,7 @@ mod loading;
 mod revisions;
 mod server_notices;
 mod workspace;
+use crate::integration::{Integration, ReviewHost, ReviewSession};
 use crate::search::{Index, Options, Results};
 use crate::{
     annotations::{Anchor, NoteIndex},
@@ -213,6 +215,11 @@ pub struct Viewer {
     note_projection: Option<RangeProjection>,
     pub tree: FileTree,
     pub picker: Option<FilePicker>,
+    pub(crate) integration: Option<Integration>,
+    pub(crate) session: Option<ReviewSession>,
+    pub(crate) review_load: Option<Arc<()>>,
+    #[cfg(test)]
+    pub(crate) review_checkout: Option<PathBuf>,
     window: AnyWindowHandle,
     review_paths: crate::navigation::ReviewPaths,
     pub shortcut_panel: Option<crate::shortcuts::ShortcutPanel>,
@@ -281,18 +288,58 @@ pub struct Viewer {
     _subscriptions: Vec<Subscription>,
     pub saved_ok: bool,
 }
+pub(crate) struct Startup {
+    data_dir: PathBuf,
+    tools_dir: PathBuf,
+    loaded: anyhow::Result<State>,
+    checkout: Option<PathBuf>,
+    integration: Option<Integration>,
+}
+
+impl Startup {
+    pub(crate) fn profile(
+        root: PathBuf,
+        checkout: Option<PathBuf>,
+        config: crate::AppConfig,
+    ) -> Self {
+        let integration = config.integration;
+        let (data_dir, loaded) =
+            crate::store::load_profile(&root, integration.as_ref().map(|i| i.provider.as_ref()));
+        // Keep existing language server installations available across editions.
+        Self {
+            data_dir,
+            tools_dir: root,
+            loaded,
+            checkout,
+            integration,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn temporary(data_dir: PathBuf, integration: Option<Integration>) -> Self {
+        Self {
+            loaded: State::load(&data_dir),
+            tools_dir: data_dir.clone(),
+            data_dir,
+            checkout: None,
+            integration,
+        }
+    }
+}
+
 impl Viewer {
     #[cfg(test)]
     pub fn new(data_dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::for_checkout(data_dir, None, window, cx)
+        Self::for_checkout(Startup::temporary(data_dir, None), window, cx)
     }
-    pub fn for_checkout(
-        data_dir: PathBuf,
-        checkout: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let loaded = State::load(&data_dir);
+    pub fn for_checkout(startup: Startup, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let Startup {
+            data_dir,
+            tools_dir,
+            loaded,
+            checkout,
+            mut integration,
+        } = startup;
         let error = loaded
             .as_ref()
             .err()
@@ -300,6 +347,10 @@ impl Viewer {
             .unwrap_or_default();
         let saved_ok = loaded.is_ok();
         let mut state = loaded.unwrap_or_default();
+        if let Some(i) = &mut integration {
+            state.shortcuts.enable(i.ui.command());
+            i.ui.attach(ReviewHost(cx.weak_entity()), cx);
+        }
         let saved_repo = state.repo.clone();
         if let Some(checkout) = checkout {
             state.repo = checkout;
@@ -389,15 +440,21 @@ impl Viewer {
                     }
                     let value = input.read(cx).value().to_string();
                     match field {
-                        Field::Quick => {
-                            if this
-                                .picker
-                                .as_ref()
-                                .is_some_and(|p| p.kind == PickerKind::Files)
-                            {
-                                this.match_picker(&value, cx);
+                        Field::Quick => match this.picker.as_mut() {
+                            Some(p) if p.kind == PickerKind::External => {
+                                if this.review_load.is_some() {
+                                    return;
+                                }
+                                p.review_error = external::link_error(
+                                    this.integration.as_ref().expect("active integration"),
+                                    &value,
+                                );
+                                p.requests.clear();
+                                p.set_results(Vec::new());
                             }
-                        }
+                            Some(p) if p.kind == PickerKind::Files => this.match_picker(&value, cx),
+                            _ => {}
+                        },
                         Field::Find => {
                             this.search(&value, true, cx);
                         }
@@ -449,7 +506,7 @@ impl Viewer {
         let language_servers = crate::lsp::LanguageAdapter::ALL
             .into_iter()
             .map(|adapter| {
-                let server = crate::lsp::install::Installation::shared(&data_dir, adapter, cx);
+                let server = crate::lsp::install::Installation::shared(&tools_dir, adapter, cx);
                 subscriptions.push(cx.observe(&server, move |v: &mut Self, _, cx| {
                     v.server_changed(adapter, cx)
                 }));
@@ -537,6 +594,11 @@ impl Viewer {
             note_projection: None,
             tree: FileTree::default(),
             picker: None,
+            integration,
+            session: None,
+            review_load: None,
+            #[cfg(test)]
+            review_checkout: None,
             window: window.window_handle(),
             review_paths: Default::default(),
             shortcut_panel: None,
@@ -703,10 +765,14 @@ impl Viewer {
             self.pick_repo(cx);
             return;
         }
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.review_load.is_some() {
             return;
         }
         self.branch_cache.invalidate();
+        if let Some(session) = &self.session {
+            self.refresh_external(session.target.clone(), cx);
+            return;
+        }
         self.reload_revisions(
             ComparisonRequest {
                 source: self.review.source.clone(),
@@ -731,7 +797,8 @@ impl Viewer {
                 return (branch, side.pin(&request.pins));
             }
         }
-        (side.name(&self.review), side.pin(&self.review.pins))
+        let pin = side.pin(self.display_pins());
+        (side.name(&self.review), pin)
     }
     pub(crate) fn comparison_id(&self) -> usize {
         self.generation
@@ -749,13 +816,8 @@ impl Viewer {
                     || (self.review.head.is_empty() && !self.is_loading(LoadTrigger::Refresh)))))
         .then(|| self.opened_at.elapsed())
     }
-    fn reload_revisions(&mut self, request: ComparisonRequest, cx: &mut Context<Self>) {
-        if request.trigger == LoadTrigger::Repository {
-            self.branch_cache = Default::default();
-            self.opened_at = Instant::now();
-            self.workspace.reset(self.mode());
-            self.diff_menu = None;
-        }
+    fn begin_comparison(&mut self, refresh: bool) {
+        self.review_load = None;
         self.picker = None;
         for motion in &mut self.segment_motion {
             motion.set(false);
@@ -769,13 +831,25 @@ impl Viewer {
         self.incoming = None;
         self.syntax.pause();
         self.hover.deprecations.pause();
-        if request.trigger != LoadTrigger::Refresh {
+        if !refresh {
             self.hover.cancel_preparation();
         }
-        let root = self.state.repo.clone();
         self.hover.reset();
         self.definition_notice = None;
         self.definition_jump = None;
+    }
+
+    fn reload_revisions(&mut self, request: ComparisonRequest, cx: &mut Context<Self>) {
+        if request.trigger == LoadTrigger::Repository {
+            self.branch_cache = Default::default();
+            self.opened_at = Instant::now();
+            self.workspace.reset(self.mode());
+            self.diff_menu = None;
+        }
+        self.begin_comparison(request.trigger == LoadTrigger::Refresh);
+        let generation = self.generation;
+        let versions = self.comparison_generation.clone();
+        let root = self.state.repo.clone();
         self.pending = Some(request.clone());
         self.status.clear();
         if self.saved_ok {
@@ -881,6 +955,7 @@ impl Viewer {
                         } else {
                             let old = std::mem::replace(&mut this.search_index, index);
                             cx.background_spawn(async move { drop(old) }).detach();
+                            this.session = None;
                             this.install_comparison(review, cx);
                         }
                     }
@@ -966,7 +1041,7 @@ impl Viewer {
             .notes
             .iter()
             .map(|n| {
-                if n.belongs(&self.review) {
+                if n.belongs(&self.review, self.session.as_ref()) {
                     n.locate(&self.review)
                 } else {
                     None
@@ -1127,6 +1202,9 @@ impl Viewer {
         cx.notify();
     }
     pub fn dismiss_picker(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.review_busy() {
+            return;
+        }
         if let Some(picker) = self.picker.take() {
             if let Some(segment) = picker.kind.segment() {
                 self.segment_motion[segment].set(false);
@@ -1869,6 +1947,9 @@ impl Viewer {
     pub fn resolve_note(&mut self, i: usize, cx: &mut Context<Self>) {
         let was_resolved = self.state.notes[i].resolved;
         self.state.notes[i].resolved = !was_resolved;
+        if let Some(origin) = &mut self.state.notes[i].origin {
+            origin.local_resolution = true;
+        }
         if self.page == Page::Notes {
             self.note_transfers
                 .entry(i)
@@ -1886,7 +1967,9 @@ impl Viewer {
         self.notes_changed(cx);
     }
     pub fn delete_note(&mut self, i: usize, cx: &mut Context<Self>) {
-        self.state.notes.remove(i);
+        if let Some(origin) = self.state.notes.remove(i).origin {
+            self.state.deleted_imports.insert(origin.id);
+        }
         self.note_transfers.clear();
         self.note_sizes.clear();
         self.copied = self
@@ -1943,7 +2026,9 @@ impl Viewer {
             .notes
             .iter()
             .enumerate()
-            .filter(|(i, n)| n.belongs(r) && index.map_or(!n.resolved, |ix| ix == *i))
+            .filter(|(i, n)| {
+                n.belongs(r, self.session.as_ref()) && index.map_or(!n.resolved, |ix| ix == *i)
+            })
             .map(|(i, n)| n.format(r, self.anchors[i]))
             .collect();
         if notes.is_empty() {

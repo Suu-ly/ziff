@@ -1,4 +1,4 @@
-use crate::git::git;
+use crate::operation::Operation;
 use anyhow::Result;
 use std::{
     collections::HashSet,
@@ -54,7 +54,11 @@ pub struct MatchedWorktree {
     pub linked: bool,
 }
 pub fn matching(query: &WorktreeQuery<'_>) -> Result<Vec<MatchedWorktree>> {
-    let refs = git(
+    matching_in(&Operation::default(), query)
+}
+
+pub fn matching_in(op: &Operation, query: &WorktreeQuery<'_>) -> Result<Vec<MatchedWorktree>> {
+    let refs = op.git(
         query.repository,
         &[
             "for-each-ref",
@@ -63,7 +67,7 @@ pub fn matching(query: &WorktreeQuery<'_>) -> Result<Vec<MatchedWorktree>> {
             "refs/remotes",
         ],
     )?;
-    let listing = git(query.repository, &["worktree", "list", "--porcelain", "-z"])?;
+    let listing = op.git(query.repository, &["worktree", "list", "--porcelain", "-z"])?;
     let refs = String::from_utf8_lossy(&refs);
     let branches = matching_branches(&refs, query.branch);
     let mut candidates: Vec<_> = worktrees(&listing)

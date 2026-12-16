@@ -3,6 +3,7 @@ gpui::actions!(
     review,
     [
         QuickOpen,
+        OpenExternal,
         FindChanges,
         Preferences,
         Quit,
@@ -29,7 +30,16 @@ gpui::actions!(
         DismissPanel
     ]
 );
-pub fn set_menus(cx: &mut App) {
+pub fn set_menus(cx: &mut App, external: Option<&'static str>) {
+    let mut review = vec![MenuItem::action("Quick Open Changed File…", QuickOpen)];
+    if let Some(label) = external {
+        review.push(MenuItem::action(format!("{label}…"), OpenExternal));
+    }
+    review.extend([
+        MenuItem::action("Find…", FindChanges),
+        MenuItem::action("Next Match", NextMatch),
+        MenuItem::action("Previous Match", PreviousMatch),
+    ]);
     let menu = |name: &'static str, items| Menu {
         name: name.into(),
         items,
@@ -75,14 +85,6 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("Actual Size", ActualSize),
             ],
         ),
-        menu(
-            "Review",
-            vec![
-                MenuItem::action("Quick Open Changed File…", QuickOpen),
-                MenuItem::action("Find…", FindChanges),
-                MenuItem::action("Next Match", NextMatch),
-                MenuItem::action("Previous Match", PreviousMatch),
-            ],
-        ),
+        menu("Review", review),
     ]);
 }

@@ -1,3 +1,4 @@
+use crate::operation::Operation;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::OsString,
@@ -324,8 +325,8 @@ fn default_branch(refs: &[BranchRef<'_>]) -> Option<DefaultBranch> {
     })
 }
 
-fn branches(root: &Path) -> Result<(Vec<Branch>, Option<DefaultBranch>)> {
-    let listing = git(
+fn branches(op: &Operation, root: &Path) -> Result<(Vec<Branch>, Option<DefaultBranch>)> {
+    let listing = op.git(
         root,
         &[
             "for-each-ref",
@@ -408,30 +409,44 @@ impl Review {
     }
 }
 pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "-c",
-            "diff.suppressBlankEmpty=false",
-            "-c",
-            "color.ui=false",
-            "-c",
-            "core.quotePath=true",
-        ])
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .context("Launch Git")?;
-    ensure!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(output.stdout)
+    Operation::default().git(root, args)
 }
+
+impl Operation {
+    pub(crate) fn git(&self, root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+        let output = self
+            .output(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(root)
+                    .args([
+                        "-c",
+                        "diff.suppressBlankEmpty=false",
+                        "-c",
+                        "color.ui=false",
+                        "-c",
+                        "core.quotePath=true",
+                    ])
+                    .args(args)
+                    .env("GIT_TERMINAL_PROMPT", "0"),
+            )
+            .context("Launch Git")?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(output.stdout)
+    }
+    fn value(&self, root: &Path, args: &[&str]) -> Result<String> {
+        Ok(String::from_utf8(self.git(root, args)?)?
+            .trim_end()
+            .to_owned())
+    }
+}
+
 fn value(root: &Path, args: &[&str]) -> Result<String> {
-    Ok(String::from_utf8(git(root, args)?)?.trim_end().to_owned())
+    Operation::default().value(root, args)
 }
 pub fn snapshot(root: &Path, rev: &str, path: &Path) -> Result<Vec<u8>> {
     let mut object = OsString::from(rev);
@@ -483,6 +498,15 @@ pub struct Comparison<'a> {
     pub loaded: Option<(&'a Path, &'a str, &'a str)>,
 }
 pub fn compare_with_progress(
+    comparison: Comparison<'_>,
+    current: impl Fn() -> bool,
+    publish: impl FnOnce(&Review, &[File]),
+) -> Result<Review> {
+    compare_in(&Operation::default(), comparison, current, publish)
+}
+
+pub fn compare_in(
+    op: &Operation,
     Comparison {
         root,
         source,
@@ -498,15 +522,16 @@ pub fn compare_with_progress(
         Ok(())
     };
     check()?;
-    let mut path = git(root, &["rev-parse", "--show-toplevel"])?;
+    let mut path = op.git(root, &["rev-parse", "--show-toplevel"])?;
     if path.last() == Some(&b'\n') {
         path.pop();
     }
     let root = PathBuf::from(OsString::from_vec(path));
     check()?;
-    let (refs, default_branch) = branches(&root)?;
+    let (refs, default_branch) = branches(op, &root)?;
     let source = if source.is_empty() {
-        value(&root, &["symbolic-ref", "--short", "HEAD"]).unwrap_or_else(|_| "HEAD".into())
+        op.value(&root, &["symbolic-ref", "--short", "HEAD"])
+            .unwrap_or_else(|_| "HEAD".into())
     } else {
         source.into()
     };
@@ -522,7 +547,7 @@ pub fn compare_with_progress(
         if let Some(branch) = refs.iter().find(|r| r.name == name) {
             return Ok(branch.tip.clone());
         }
-        value(
+        op.value(
             &root,
             &[
                 "rev-parse",
@@ -537,7 +562,7 @@ pub fn compare_with_progress(
     let base = if pins.exact() {
         tip
     } else {
-        value(&root, &["merge-base", &tip, &head])
+        op.value(&root, &["merge-base", &tip, &head])
             .context("The selected branches need a common ancestor")?
     };
     check()?;
@@ -555,12 +580,15 @@ pub fn compare_with_progress(
     };
     let (files, source_worktree) = std::thread::scope(|scope| -> Result<_> {
         let worktrees = scope.spawn(|| {
-            crate::worktrees::matching(&crate::worktrees::WorktreeQuery {
-                repository: &review.root,
-                branch: &review.source,
-                revision: &review.head,
-                historical: review.pins.source.is_some(),
-            })
+            crate::worktrees::matching_in(
+                op,
+                &crate::worktrees::WorktreeQuery {
+                    repository: &review.root,
+                    branch: &review.source,
+                    revision: &review.head,
+                    historical: review.pins.source.is_some(),
+                },
+            )
             .ok()
             .and_then(|trees| trees.into_iter().next())
             .filter(|tree| tree.linked)
@@ -569,7 +597,7 @@ pub fn compare_with_progress(
         let files = if unchanged {
             Vec::new()
         } else {
-            comparison_files(&review, check, publish)?
+            comparison_files(op, &review, check, publish)?
         };
         Ok((
             files,
@@ -583,6 +611,7 @@ pub fn compare_with_progress(
 }
 
 fn comparison_files(
+    op: &Operation,
     review: &Review,
     check: impl Fn() -> Result<()>,
     publish: impl FnOnce(&Review, &[File]),
@@ -603,7 +632,7 @@ fn comparison_files(
         ];
         args.extend_from_slice(format);
         args.extend([review.base.as_str(), review.head.as_str(), "--"]);
-        git(root, &args)
+        op.git(root, &args)
     };
     let metadata = diff(&["--raw", "--no-abbrev", "-z"])?;
     let mut fields = metadata.split(|b| *b == 0);
@@ -688,7 +717,7 @@ fn comparison_files(
                 parse_patch(file, chunks.next().context("Missing type-change addition")?)?;
             }
             if file.lines.is_empty() && !file.binary && matches!(file.status, 'R' | 'C' | 'M') {
-                load_unchanged_blob(file, root, &objects)?;
+                load_unchanged_blob(op, file, root, &objects)?;
             }
             file.compact = crate::whitespace::WhitespaceDiff::build(file)?;
             file.gaps = context_gaps(&file.lines, |l| l.kind);
@@ -702,6 +731,7 @@ fn comparison_files(
 
 // Git omits the hunk for a pure rename or mode change. Its text is still part of Find.
 fn load_unchanged_blob(
+    op: &Operation,
     file: &mut File,
     root: &Path,
     objects: &std::cell::OnceCell<Option<git2::Repository>>,
@@ -723,7 +753,7 @@ fn load_unchanged_blob(
     let bytes = match blob.as_ref() {
         Some(blob) => blob.content(),
         None => {
-            fallback = git(root, &["cat-file", "blob", new])?;
+            fallback = op.git(root, &["cat-file", "blob", new])?;
             &fallback
         }
     };

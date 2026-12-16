@@ -6,15 +6,15 @@ mod fonts;
 #[path = "../src/menus.rs"]
 mod menus;
 
-fn check_native_menus(cx: &mut gpui::App) {
-    menus::set_menus(cx);
+fn check_native_menus(cx: &mut gpui::App, external: Option<&'static str>) {
+    menus::set_menus(cx, external);
     let app =
         objc2_app_kit::NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
     let main = app.mainMenu().expect("AppKit menu bar");
     let sections = (0..main.numberOfItems())
         .filter_map(|i| main.itemAtIndex(i)?.submenu())
         .collect::<Vec<_>>();
-    for (title, expected) in [
+    for (title, mut expected) in [
         (
             "Ziff",
             vec![
@@ -59,6 +59,9 @@ fn check_native_menus(cx: &mut gpui::App) {
             ],
         ),
     ] {
+        if title == "Review" && external.is_some() {
+            expected.insert(1, "Open Review…");
+        }
         let menu = sections
             .iter()
             .find(|m| m.title().to_string() == title)
@@ -120,7 +123,8 @@ fn main() {
             }
             println!("{} resolved at regular, medium and semibold", face.label());
         }
-        check_native_menus(cx);
+        check_native_menus(cx, None);
+        check_native_menus(cx, Some("Open Review"));
         cx.quit();
     });
 }

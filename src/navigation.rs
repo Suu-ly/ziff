@@ -314,6 +314,7 @@ impl RefSide {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PickerKind {
     Files,
+    External,
     Branch(RefSide),
     Commit(RefSide),
 }
@@ -321,7 +322,7 @@ pub enum PickerKind {
 impl PickerKind {
     pub fn segment(self) -> Option<usize> {
         match self {
-            Self::Files => None,
+            Self::Files | Self::External => None,
             Self::Branch(RefSide::Source) => Some(0),
             Self::Commit(RefSide::Source) => Some(1),
             Self::Branch(RefSide::Target) => Some(2),
@@ -348,7 +349,10 @@ pub enum Candidates {
     Snapshot(Arc<[crate::snapshot::Entry]>),
     Changes(ReviewPaths, Vec<usize>),
     Branches(Arc<[Branch]>),
-    Commits(Arc<[Commit]>),
+    Commits {
+        items: Arc<[Commit]>,
+        first_is_latest: bool,
+    },
 }
 impl Candidates {
     pub fn rank(self, query: &str, current: impl Fn() -> bool) -> Vec<usize> {
@@ -366,7 +370,10 @@ impl Candidates {
                 current,
             ),
             Self::Branches(refs) => matching_branches(&refs, query, current),
-            Self::Commits(commits) => matching_commits(&commits, query, current),
+            Self::Commits {
+                items,
+                first_is_latest,
+            } => matching_commits(&items, first_is_latest, query, current),
         }
     }
 }
@@ -381,6 +388,8 @@ pub struct PendingMatch {
 
 #[derive(Clone, Copy)]
 pub struct PickerLayout {
+    /// Height of any message scrolling above the rows, including its own padding.
+    pub notice_height: Pixels,
     pub row_height: Pixels,
     pub gap: Pixels,
     pub viewport: Pixels,
@@ -388,18 +397,22 @@ pub struct PickerLayout {
 
 impl PickerLayout {
     pub fn row_top(self, index: usize) -> Pixels {
-        self.gap + self.row_height * index
+        self.notice_height + self.gap + self.row_height * index
     }
 
     pub fn content_height(self, count: usize) -> Pixels {
-        self.row_top(count) + self.gap
+        if count == 0 {
+            self.notice_height
+        } else {
+            self.row_top(count) + self.gap
+        }
     }
 
     fn visible_rows(self, offset: Pixels, count: usize) -> Range<usize> {
         // GPUI rounds the content and viewport edges independently at layout.
         let max = (self.content_height(count) - self.viewport).max(px(0.));
         let offset = offset.clamp(px(0.), max);
-        let top = offset - self.gap;
+        let top = offset - self.row_top(0);
         let start = ((top - px(1.)).max(px(0.)) / self.row_height).floor() as usize;
         let end = ((top + self.viewport + px(1.)) / self.row_height).ceil() as usize;
         start.min(count)..end.min(count)
@@ -435,11 +448,14 @@ pub struct FilePicker {
     pub edge: crate::motion::ScrollEdge,
     pub kind: PickerKind,
     pub branches: Arc<[Branch]>,
+    pub requests: Vec<crate::integration::Target>,
+    pub review_error: Option<String>,
     // Keep mounted row indices paired with their original branches until ranking finishes.
     pub incoming_branches: Option<Arc<[Branch]>>,
     pub discovering: Option<BranchDiscovery>,
     pub branch_warning: Option<String>,
     pub commits: Arc<[Commit]>,
+    pub first_is_latest: bool,
     pub default_results: Arc<[usize]>,
     pub loading_history: bool,
     pub history_message: Option<String>,
@@ -459,10 +475,13 @@ impl FilePicker {
             pending: None,
             kind: PickerKind::Files,
             branches: Default::default(),
+            requests: Vec::new(),
+            review_error: None,
             incoming_branches: None,
             discovering: None,
             branch_warning: None,
             commits: Default::default(),
+            first_is_latest: true,
             default_results: Default::default(),
             loading_history: false,
             history_message: None,
@@ -509,7 +528,7 @@ impl FilePicker {
         let commit = &self.commits[id];
         CommitChoice {
             commit,
-            pinned_sha: (id != 0).then_some(commit.sha.as_str()),
+            pinned_sha: (id != 0 || !self.first_is_latest).then_some(commit.sha.as_str()),
         }
     }
 
@@ -529,6 +548,22 @@ impl FilePicker {
         self.selected = 0;
         self.scroll.set_offset(Default::default());
         self.pending_reveal.set(None);
+    }
+
+    pub fn show_review_error(&mut self, message: String) {
+        self.review_error = Some(message);
+        self.pending_reveal.set(None);
+        self.scroll.set_offset(Default::default());
+    }
+
+    pub fn begin_review_submission(&mut self, choice: Option<usize>) {
+        self.review_error = None;
+        if !self.requests.is_empty() {
+            self.selected = choice.unwrap_or(self.selected);
+            self.pending_reveal.set(Some(Reveal::Nearest));
+        } else {
+            self.scroll.set_offset(Default::default());
+        }
     }
 
     pub fn select_pinned_commit(&mut self, index: usize) {
@@ -591,7 +626,12 @@ fn matching_branches(refs: &[Branch], query: &str, current: impl Fn() -> bool) -
         .collect()
 }
 
-fn matching_commits(commits: &[Commit], query: &str, current: impl Fn() -> bool) -> Vec<usize> {
+fn matching_commits(
+    commits: &[Commit],
+    first_is_latest: bool,
+    query: &str,
+    current: impl Fn() -> bool,
+) -> Vec<usize> {
     let pattern = Pattern::new(
         query,
         CaseMatching::Ignore,
@@ -600,7 +640,8 @@ fn matching_commits(commits: &[Commit], query: &str, current: impl Fn() -> bool)
     );
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut scratch = Vec::new();
-    let latest = !commits.is_empty() && "latest".starts_with(&query.to_lowercase());
+    let latest =
+        first_is_latest && !commits.is_empty() && "latest".starts_with(&query.to_lowercase());
     let mut ranked: Vec<_> = commits
         .iter()
         .enumerate()

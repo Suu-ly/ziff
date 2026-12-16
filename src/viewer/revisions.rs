@@ -11,13 +11,23 @@ struct HistoryKey {
 }
 
 impl HistoryKey {
-    fn new(review: &Review, side: RefSide) -> Self {
+    fn new(view: &Viewer, side: RefSide) -> Self {
+        let review = &view.review;
         let branch = side.name(review);
-        let tip = review
-            .refs
-            .iter()
-            .find(|r| r.name == branch)
-            .map_or(branch, |r| r.tip.as_str());
+        let tip = view
+            .session
+            .as_ref()
+            .map(|session| match side {
+                RefSide::Source => review.head.as_str(),
+                RefSide::Target => session.target_commit.as_str(),
+            })
+            .unwrap_or_else(|| {
+                review
+                    .refs
+                    .iter()
+                    .find(|r| r.name == branch)
+                    .map_or(branch, |r| r.tip.as_str())
+            });
         Self {
             repo: review.root.clone(),
             branch: branch.into(),
@@ -55,7 +65,16 @@ struct CachedHistory {
 }
 
 impl CachedHistory {
-    fn apply(&self, picker: &mut FilePicker, query: &str, pin: Option<&str>) {
+    fn apply(
+        &self,
+        picker: &mut FilePicker,
+        query: &str,
+        review: &Review,
+        session: Option<&ReviewSession>,
+        side: RefSide,
+    ) {
+        let pin = side.pin(session.map_or(&review.pins, |s| &s.display_pins));
+        picker.first_is_latest = session.is_none() || pin.is_none();
         picker.loading_history = false;
         picker.commits = self.history.commits.clone();
         picker.default_results = self.history.order.clone();
@@ -167,7 +186,7 @@ impl Viewer {
         let Some(segment) = kind.segment() else {
             return;
         };
-        if self.pending.is_some() {
+        if self.review_busy() || self.pending.is_some() {
             return;
         }
         let closing = self
@@ -187,16 +206,16 @@ impl Viewer {
                 &self.ui.branches
             }
             PickerKind::Commit(side) => {
-                let key = HistoryKey::new(&self.review, side);
+                let key = HistoryKey::new(self, side);
                 if let Some(cached) = self.histories.get(&key) {
-                    cached.apply(&mut picker, "", side.pin(&self.review.pins));
+                    cached.apply(&mut picker, "", &self.review, self.session.as_ref(), side);
                 } else {
                     picker.loading_history = true;
                     self.load_history(key, cx);
                 }
                 &self.ui.commits
             }
-            PickerKind::Files => unreachable!(),
+            PickerKind::Files | PickerKind::External => unreachable!(),
         };
         self.picker = Some(picker);
         self.segment_motion[segment].set(true);
@@ -302,8 +321,7 @@ impl Viewer {
     pub(super) fn schedule_histories(&mut self, cx: &mut Context<Self>) {
         self.histories.generation += 1;
         let generation = self.histories.generation;
-        let keys =
-            [RefSide::Source, RefSide::Target].map(|side| HistoryKey::new(&self.review, side));
+        let keys = [RefSide::Source, RefSide::Target].map(|side| HistoryKey::new(self, side));
         self.histories.ready.retain(|(k, _)| {
             k.repo == self.review.root
                 && k.default == self.review.default_branch
@@ -331,7 +349,7 @@ impl Viewer {
         let PickerKind::Commit(side) = self.picker.as_ref()?.kind else {
             return None;
         };
-        (HistoryKey::new(&self.review, side) == *key).then_some(side)
+        (HistoryKey::new(self, side) == *key).then_some(side)
     }
 
     fn load_history(&mut self, key: HistoryKey, cx: &mut Context<Self>) {
@@ -348,7 +366,7 @@ impl Viewer {
                 v.histories.pending.remove(&key);
                 if ![RefSide::Source, RefSide::Target]
                     .iter()
-                    .any(|&s| HistoryKey::new(&v.review, s) == key)
+                    .any(|&s| HistoryKey::new(v, s) == key)
                 {
                     return;
                 }
@@ -364,7 +382,7 @@ impl Viewer {
                             && let Some(picker) = &mut v.picker
                         {
                             let query = v.ui.commits.read(cx).value();
-                            cached.apply(picker, &query, side.pin(&v.review.pins));
+                            cached.apply(picker, &query, &v.review, v.session.as_ref(), side);
                             if !query.is_empty() {
                                 v.match_picker(&query, cx);
                             }
@@ -408,7 +426,7 @@ impl Viewer {
             return;
         }
         picker.loading_counts = true;
-        let key = HistoryKey::new(&self.review, side);
+        let key = HistoryKey::new(self, side);
         if let Some(cached) = self.histories.get(&key) {
             cached.loading_counts = true;
         }
@@ -446,10 +464,22 @@ impl Viewer {
             return;
         };
         let mut fetch = None;
-        let mut pins = self.review.pins.clone();
+        // Remote branch names need not exist locally. Preserve the opposite
+        // revision when the user leaves an external review via either picker.
+        let mut pins = self.session.as_ref().map_or_else(
+            || self.review.pins.clone(),
+            |session| git::RevisionPins {
+                source: Some(self.review.head.clone()),
+                target: Some(session.target_commit.clone()),
+            },
+        );
         let (mut source, mut target) = (self.review.source.clone(), self.review.target.clone());
         let kind = picker.kind;
         match kind {
+            PickerKind::External => {
+                self.submit_review(Some(id), cx);
+                return;
+            }
             PickerKind::Files => {
                 self.choose_file(id, w, cx);
                 return;
@@ -465,10 +495,15 @@ impl Viewer {
                 side.set_pin(&mut pins, None);
             }
             PickerKind::Commit(side) => {
-                side.set_pin(
-                    &mut pins,
-                    picker.commit_choice(id).pinned_sha.map(str::to_owned),
-                );
+                let choice = picker.commit_choice(id);
+                // The first history row in an external review is its version tip, which may
+                // differ from the tip of a local branch with the same name.
+                let selected = if self.session.is_some() {
+                    Some(choice.commit.sha.clone())
+                } else {
+                    choice.pinned_sha.map(str::to_owned)
+                };
+                side.set_pin(&mut pins, selected);
             }
         }
         self.dismiss_picker(w, cx);

@@ -4,6 +4,9 @@ version = "1.1.0"
 edition = "2024"
 publish = false
 
+[features]
+test-support = ["gpui/test-support"]
+
 [dependencies]
 resvg = { version = "=0.45.1", default-features = false }
 image = { version = "=0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }

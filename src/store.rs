@@ -180,6 +180,8 @@ pub struct State {
     pub exclude: String,
     pub presets: [bool; 5],
     pub notes: Vec<Note>,
+    #[serde(skip_serializing_if = "HashSet::is_empty")]
+    pub deleted_imports: HashSet<crate::integration::ImportId>,
     pub reviewed: ReviewedFiles,
     pub show_reviewed: bool,
     pub show_whitespace: bool,
@@ -204,6 +206,7 @@ impl Default for State {
             exclude: DEFAULT_EXCLUDE.into(),
             presets: [true, true, true, true, true],
             notes: vec![],
+            deleted_imports: Default::default(),
             reviewed: ReviewedFiles::default(),
             show_reviewed: true,
             show_whitespace: false,
@@ -237,7 +240,7 @@ fn migrate_saved_review(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn import_review(mut input: fs::File, dir: &Path) -> Result<()> {
+fn import_review(mut input: impl std::io::Read, dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     std::io::copy(&mut input, temp.as_file_mut())?;
@@ -248,6 +251,9 @@ fn import_review(mut input: fs::File, dir: &Path) -> Result<()> {
         Err(e) => Err(e.into()),
     }
 }
+mod profiles;
+pub(crate) use profiles::load_profile;
+
 impl State {
     pub fn load(dir: &Path) -> Result<Self> {
         migrate_saved_review(dir)?;
@@ -377,7 +383,9 @@ pub struct Note {
     pub target: String,
     pub rev: String,
     #[serde(default)]
-    base_is_target: bool,
+    pub(crate) base_is_target: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::integration::Origin>,
     pub path: PathBuf,
     pub side: Side,
     pub first: usize,
@@ -399,8 +407,19 @@ pub struct NoteLocation<'a> {
 }
 
 impl Note {
-    pub fn belongs(&self, r: &Review) -> bool {
-        self.repo == r.root && self.source == r.source && self.target == r.target
+    pub fn attributed_comment(&self) -> String {
+        match &self.origin {
+            Some(origin) => format!("{} · {}\n{}", origin.author, origin.label, self.comment),
+            None => self.comment.clone(),
+        }
+    }
+    pub fn belongs(&self, r: &Review, session: Option<&crate::integration::ReviewSession>) -> bool {
+        self.repo == r.root
+            && self.source == r.source
+            && self.target == r.target
+            && self.origin.as_ref().is_none_or(|o| {
+                session.is_none_or(|s| s.target == o.id.target && s.provider == o.id.provider)
+            })
     }
     pub fn from_range(r: &Review, a: Pos, b: Pos) -> Option<Self> {
         if (a.file, a.side) != (b.file, b.side) {
@@ -446,6 +465,7 @@ impl Note {
             repo: r.root.clone(),
             source: r.source.clone(),
             target: r.target.clone(),
+            origin: None,
             base_is_target: r.pins.exact() && a.side == Side::Base,
             rev: if a.side == Side::Base {
                 r.base.clone()
@@ -471,6 +491,9 @@ impl Note {
         })
     }
     pub fn locate(&self, r: &Review) -> Option<(usize, usize, usize)> {
+        if self.origin.as_ref().is_some_and(|o| o.outdated) {
+            return None;
+        }
         let (fi, f) = r.files.iter().enumerate().find(|(_, f)| {
             if self.side == Side::Base {
                 f.before == self.path
@@ -568,7 +591,7 @@ impl Note {
             text.push_str(&format!("Base: {branch} ({kind} {rev})\n"));
         }
         text.push_str("Reviewer note: ");
-        text.push_str(&self.comment);
+        text.push_str(&self.attributed_comment());
         text
     }
 }

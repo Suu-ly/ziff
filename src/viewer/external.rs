@@ -1,0 +1,467 @@
+use super::*;
+use crate::integration::{self, Operation, Request, ReviewProvider, SessionChange, Target};
+use anyhow::{Result, ensure};
+
+const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
+const TIMED_OUT: &str =
+    "Loading the review timed out after 15 seconds. Check your network and retry.";
+
+pub(super) fn link_error(integration: &Integration, input: &str) -> Option<String> {
+    if input.trim().is_empty() {
+        return None;
+    }
+    integration
+        .provider
+        .validate(input)
+        .err()
+        .map(str::to_owned)
+}
+
+pub(crate) enum Link {
+    Input(String),
+    Request(Target),
+}
+
+struct Load {
+    link: Link,
+    checkout: PathBuf,
+    chosen: bool,
+    refresh: bool,
+    budget: Duration,
+}
+
+struct Ready {
+    session: ReviewSession,
+    review: Review,
+    index: Arc<Index>,
+    notes: Vec<Note>,
+    comments_missing: bool,
+}
+
+enum Step {
+    Choose(Vec<Target>),
+    Checkout(Target),
+    Ready(Box<Ready>),
+}
+
+impl Load {
+    fn prepare(self, provider: &dyn ReviewProvider, op: &Operation) -> Result<Step> {
+        let current = || op.current();
+        ensure!(current(), "Cancelled");
+        let mut choices = match self.link {
+            Link::Input(input) => provider.resolve(Request {
+                operation: op,
+                value: &input,
+            })?,
+            Link::Request(target) => vec![target],
+        };
+        ensure!(!choices.is_empty(), "No reviews found.");
+        if choices.len() > 1 {
+            return Ok(Step::Choose(choices));
+        }
+        let target = choices.remove(0);
+        let Some(remote) = integration::matching_remote(op, &self.checkout, |url| {
+            provider.matches_remote(&target, url)
+        }) else {
+            ensure!(
+                !self.chosen,
+                "The selected checkout does not match {}. Choose its local repository.",
+                target.repo
+            );
+            return Ok(Step::Checkout(target));
+        };
+        ensure!(current(), "Cancelled");
+        let snapshot = provider.load(Request {
+            operation: op,
+            value: &target,
+        })?;
+        let (mut review, display_pins) = snapshot.compare(op, &self.checkout, &remote)?;
+        let index = Index::prepare(&mut review.files, current)
+            .ok_or_else(|| anyhow::anyhow!("Cancelled"))?;
+        let notes = snapshot.notes(&review, provider.id(), &target, &provider.label(&target));
+        let session = ReviewSession {
+            provider: provider.id(),
+            target,
+            target_commit: snapshot.version.target,
+            display_pins,
+        };
+        Ok(Step::Ready(Box::new(Ready {
+            review,
+            session,
+            notes,
+            index: Arc::new(index),
+            comments_missing: snapshot.discussions.is_none(),
+        })))
+    }
+}
+
+impl Viewer {
+    pub(crate) fn display_pins(&self) -> &git::RevisionPins {
+        self.session
+            .as_ref()
+            .map_or(&self.review.pins, |s| &s.display_pins)
+    }
+
+    pub(crate) fn review_busy(&self) -> bool {
+        self.review_load.is_some()
+            && self
+                .picker
+                .as_ref()
+                .is_some_and(|p| p.kind == PickerKind::External)
+    }
+
+    fn review_failed(&mut self, refresh: bool, message: String, cx: &mut Context<Self>) {
+        if !refresh && let Some(picker) = &mut self.picker {
+            picker.show_review_error(message);
+            cx.notify();
+        } else {
+            self.warn(message, cx);
+        }
+    }
+
+    pub(crate) fn open_external(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.integration.is_none()
+            || self.review_busy()
+            || self.pending.is_some()
+            || self.shortcut_panel.is_some()
+        {
+            return;
+        }
+        if self
+            .picker
+            .as_ref()
+            .is_none_or(|p| p.kind != PickerKind::External)
+        {
+            self.cancel_definition();
+            self.dismiss_diff_menu(w, cx);
+            self.dismiss_picker(w, cx);
+            self.open_swatches = None;
+            self.review_load = None;
+            let mut picker = FilePicker::new(w.focused(cx));
+            picker.kind = PickerKind::External;
+            self.picker = Some(picker);
+            self.set_field(self.ui.quick.clone(), "", w, cx);
+        }
+        self.ui.quick.update(cx, |s, cx| s.focus(w, cx));
+        cx.notify();
+    }
+
+    // An error from the server leaves a valid link available for retry.
+    pub(crate) fn review_link(&self, choice: Option<usize>, cx: &App) -> Option<Link> {
+        if self.review_load.is_some() {
+            return None;
+        }
+        let picker = self
+            .picker
+            .as_ref()
+            .filter(|p| p.kind == PickerKind::External)?;
+        if picker.requests.is_empty() {
+            let input = self.ui.quick.read(cx).value();
+            self.integration.as_ref()?.provider.validate(&input).ok()?;
+            Some(Link::Input(input.to_string()))
+        } else {
+            picker
+                .requests
+                .get(choice.unwrap_or(picker.selected))
+                .cloned()
+                .map(Link::Request)
+        }
+    }
+
+    pub(crate) fn submit_review(&mut self, choice: Option<usize>, cx: &mut Context<Self>) {
+        self.submit_review_with_budget(choice, LOAD_TIMEOUT, cx);
+    }
+
+    pub(crate) fn submit_review_with_budget(
+        &mut self,
+        choice: Option<usize>,
+        budget: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(link) = self.review_link(choice, cx) else {
+            return;
+        };
+        self.picker
+            .as_mut()
+            .expect("open review picker")
+            .begin_review_submission(choice);
+        self.load_external(
+            Load {
+                link,
+                checkout: self.state.repo.clone(),
+                chosen: false,
+                refresh: false,
+                budget,
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn refresh_external(&mut self, target: Target, cx: &mut Context<Self>) {
+        self.load_external(
+            Load {
+                link: Link::Request(target),
+                checkout: self.review.root.clone(),
+                chosen: false,
+                refresh: true,
+                budget: LOAD_TIMEOUT,
+            },
+            cx,
+        );
+    }
+
+    fn load_external(&mut self, load: Load, cx: &mut Context<Self>) {
+        let token = Arc::downgrade(self.review_load.insert(Arc::new(())));
+        let op = Operation::new(token.clone(), load.budget);
+        self.watch_external(op.clone(), token.clone(), load.refresh, cx);
+        let worker = op.clone();
+        let window = self.window;
+        let refresh = load.refresh;
+        let provider = self
+            .integration
+            .as_ref()
+            .expect("active integration")
+            .provider
+            .clone();
+        let task = cx.background_spawn(async move {
+            let mut session = SessionChange::Existing;
+            let result = (|| {
+                ensure!(worker.current(), "Cancelled");
+                session = provider.authenticate(&worker)?;
+                load.prepare(provider.as_ref(), &worker)
+            })();
+            (session, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (session, result) = task.await;
+            if token.strong_count() == 0 {
+                return;
+            }
+            let _ = window.update(cx, |_, w, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    if token.strong_count() == 0 {
+                        return;
+                    }
+                    v.review_load = None;
+                    if session == SessionChange::SignedIn
+                        && let Some(i) = &v.integration
+                    {
+                        i.ui.signed_in(cx);
+                    }
+                    let remaining = op.remaining();
+                    if remaining.is_zero() {
+                        v.review_failed(refresh, TIMED_OUT.into(), cx);
+                        return;
+                    }
+                    match result {
+                        Err(err) => v.review_failed(refresh, err.to_string(), cx),
+                        Ok(Step::Choose(requests)) => {
+                            if let Some(picker) = &mut v.picker {
+                                picker.set_results((0..requests.len()).collect());
+                                picker.requests = requests;
+                            }
+                        }
+                        Ok(Step::Checkout(target)) => {
+                            v.choose_checkout(target, refresh, remaining, cx)
+                        }
+                        Ok(Step::Ready(ready)) => v.install_external(*ready, refresh, w, cx),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // A worker can be busy decoding a response or indexing a large patch when
+    // the deadline arrives. Release the UI and invalidate its result immediately.
+    fn watch_external(
+        &self,
+        op: Operation,
+        token: std::sync::Weak<()>,
+        refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let mut delay = op.remaining().min(LOAD_TIMEOUT);
+            loop {
+                cx.background_executor().timer(delay).await;
+                if token.strong_count() == 0 {
+                    return;
+                }
+                let left = op.remaining();
+                if left.is_zero() {
+                    let _ = this.update(cx, |v, cx| {
+                        v.review_load = None;
+                        let message = if op.signing_in() {
+                            "Sign-in timed out. Please try again."
+                        } else {
+                            TIMED_OUT
+                        };
+                        v.review_failed(refresh, message.into(), cx);
+                    });
+                    return;
+                }
+                // The browser sign-in deadline may have replaced the network deadline.
+                delay = left.min(Duration::from_millis(200));
+            }
+        })
+        .detach();
+    }
+
+    fn choose_checkout(
+        &mut self,
+        target: Target,
+        refresh: bool,
+        budget: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let token = Arc::downgrade(self.review_load.insert(Arc::new(())));
+        // GPUI's test platform has no folder chooser.
+        #[cfg(test)]
+        if let Some(checkout) = self.review_checkout.take() {
+            return self.load_external(
+                Load {
+                    link: Link::Request(target),
+                    checkout,
+                    chosen: true,
+                    refresh,
+                    budget,
+                },
+                cx,
+            );
+        }
+        let pick = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(format!("Choose checkout for {}", target.repo).into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let choice = pick.await;
+            let _ = this.update(cx, |v, cx| {
+                if token.strong_count() == 0 {
+                    return;
+                }
+                v.review_load = None;
+                match choice {
+                    Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                        v.load_external(
+                            Load {
+                                link: Link::Request(target),
+                                checkout: paths[0].clone(),
+                                chosen: true,
+                                refresh,
+                                budget,
+                            },
+                            cx,
+                        );
+                    }
+                    Ok(Ok(_)) => {}
+                    _ => v.review_failed(
+                        refresh,
+                        "Could not select the checkout. Try again.".into(),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_external(
+        &mut self,
+        ready: Ready,
+        refresh: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ready {
+            review,
+            session,
+            index,
+            notes,
+            comments_missing,
+        } = ready;
+        if !refresh {
+            self.dismiss_picker(w, cx);
+        }
+        let unchanged = refresh
+            && self.review.root == review.root
+            && self.review.head == review.head
+            && self.review.base == review.base
+            && self.same_branches(&review);
+        if !refresh {
+            self.switch_view(false, w, cx);
+            if self.page != Page::Review {
+                self.close_panel(w, cx);
+            }
+            w.focus(&self.focus);
+        }
+        let draft = if refresh { self.draft.take() } else { None };
+        let was_inline = self.inline_draft.is_some();
+        integration::import_notes(&mut self.state, notes);
+        self.copied.clear();
+        self.note_transfers.clear();
+        if unchanged {
+            self.session = Some(session);
+            self.review.refs = review.refs;
+            self.review.default_branch = review.default_branch;
+            self.review.source_worktree = review.source_worktree;
+            self.schedule_histories(cx);
+            self.note_sizes.clear();
+            self.anchors();
+            self.rebuild();
+            cx.background_spawn(async move {
+                drop((review.files, index));
+            })
+            .detach();
+        } else {
+            self.begin_comparison(refresh);
+            let old = std::mem::replace(&mut self.search_index, index);
+            cx.background_spawn(async move { drop(old) }).detach();
+            self.session = Some(session);
+            self.install_comparison(review, cx);
+        }
+        if let Some(draft) = draft {
+            self.restore_review_draft(draft, was_inline, w, cx);
+        }
+        self.save();
+        if comments_missing {
+            self.warn(
+                "The review opened, but comments could not be loaded. Refresh to retry.",
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    // The input entity retains unsaved text. A new reply can shift imported
+    // slots and a new version can move the original selection to another file.
+    fn restore_review_draft(
+        &mut self,
+        mut draft: (Option<usize>, Note),
+        was_inline: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(origin) = &draft.1.origin
+            && let Some((slot, note)) = self
+                .state
+                .notes
+                .iter()
+                .enumerate()
+                .find(|(_, n)| n.origin.as_ref().is_some_and(|o| o.id == origin.id))
+        {
+            draft = (Some(slot), note.clone());
+        }
+        self.inline_draft = was_inline.then(|| draft.1.locate(&self.review)).flatten();
+        self.draft = Some(draft);
+        if self.inline_draft.is_none() && self.page != Page::Notes {
+            self.open_panel(Page::Notes, w, cx);
+        }
+        self.rebuild();
+    }
+}

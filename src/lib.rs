@@ -10,11 +10,13 @@ mod history;
 mod hover;
 mod icons;
 mod image_preview;
+pub mod integration;
 mod interface;
 mod lsp;
 mod menus;
 mod motion;
 mod navigation;
+mod operation;
 mod overlays;
 mod review_state;
 mod search;
@@ -37,9 +39,11 @@ use gpui_component::Root;
 use viewer::*;
 
 #[derive(Default)]
-pub struct AppConfig {}
+pub struct AppConfig {
+    pub integration: Option<integration::Integration>,
+}
 
-pub fn run(_config: AppConfig) {
+pub fn run(config: AppConfig) {
     let app = Application::new().with_assets(icons::TablerAssets);
     let (send, requests) = async_channel::unbounded();
     app.on_open_urls(move |urls| {
@@ -87,8 +91,8 @@ pub fn run(_config: AppConfig) {
                 |w, cx| {
                     w.set_window_title("Ziff");
                     let checkout = requests.try_recv().ok();
-                    let view = cx.new(|cx| Viewer::for_checkout(store::support(), checkout, w, cx));
-                    view.read(cx).state.shortcuts.clone().install(cx);
+                    let view =
+                        mount_viewer(Startup::profile(store::support(), checkout, config), w, cx);
                     owner = Some(view.clone());
                     cx.new(|cx| Root::new(view, w, cx))
                 },
@@ -114,6 +118,12 @@ pub fn run(_config: AppConfig) {
         cx.activate(true);
     });
 }
+fn mount_viewer(start: Startup, w: &mut Window, cx: &mut App) -> Entity<Viewer> {
+    let view = cx.new(|cx| Viewer::for_checkout(start, w, cx));
+    view.read(cx).state.shortcuts.clone().install(cx);
+    view
+}
+
 fn bind_review_keys(cx: &mut App) {
     use gpui_component::input as edit;
     cx.bind_keys([
