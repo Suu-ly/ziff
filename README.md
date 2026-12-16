@@ -72,7 +72,7 @@ Run `sh scripts/package.sh` to build `dist/Ziff.pkg` for the build Mac’s archi
 
 The bundle uses the prebuilt `assets/AppIcon.icns`. After editing `assets/app-icon.svg`, regenerate the icon from a terminal outside the workspace sandbox with `cargo run --locked --release --example app_icon -- assets/AppIcon.icns`.
 
-The optional live server tests run with `cargo test --locked --bin ziff -- lsp::tests::real_ --ignored --nocapture`. They use installed tools or pinned archives named `tsgo`, `rust-analyzer`, `ty` and `kotlin` in `DIFFUSE_TEST_LSP_PACKAGES`. Set `DIFFUSE_TEST_TSGO` to a local tsgo executable for the TypeScript language server tests. Set `DIFFUSE_TEST_TSGO_ARCHIVE` to the tsgo archive for the separate TypeScript installation and hover tests.
+The optional live server tests run with `cargo test --locked --lib -- lsp::tests::real_ --ignored --nocapture`. They use installed tools or pinned archives named `tsgo`, `rust-analyzer`, `ty` and `kotlin` in `DIFFUSE_TEST_LSP_PACKAGES`. Set `DIFFUSE_TEST_TSGO` to a local tsgo executable for the TypeScript language server tests. Set `DIFFUSE_TEST_TSGO_ARCHIVE` to the tsgo archive for the separate TypeScript installation and hover tests.
 
 The bundle script produces a locally signed Apple Silicon app on an Apple Silicon Mac. Production code uses GPUI, GPUI Component, Tree-sitter, globset, and the installed Git executable. Zed’s [language layer](https://github.com/zed-industries/zed/blob/main/crates/language/Cargo.toml) uses Tree-sitter and globset, and its [buffer diff layer](https://github.com/zed-industries/zed/blob/main/crates/buffer_diff/Cargo.toml) uses imara-diff. The viewer reads Git’s merge-base patches directly to keep displayed changes and counts aligned with the repository.
 
