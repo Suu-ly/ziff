@@ -227,6 +227,20 @@ fn large_notes_mount_only_nearby_cards(cx: &mut gpui::TestAppContext) {
         assert!(v.notes_scroll.bounds_for_item(30).is_none());
         assert!(v.note_sizes.len() < 80);
     });
+    cx.update(|_, cx| view.update(cx, |v, cx| v.delete_note(199, cx)));
+    advance_animation(cx, 60);
+    let exit = cx.debug_bounds("exiting-open-slot-0").unwrap();
+    assert!(exit.size.height > px(0.) && exit.size.height < last.size.height);
+    advance_animation(cx, 240);
+    let new_last = cx.debug_bounds("review-note-198").unwrap();
+    assert!((viewport.bottom() - new_last.bottom() - px(16.)).abs() <= px(1.));
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.note_exits.is_empty());
+        assert!(v.notes_scroll.offset().y < px(0.));
+        assert!(v.note_sizes.len() < 80);
+        assert!(!v.note_sizes.contains_key(&(199, false)));
+    });
 }
 
 #[gpui::test]

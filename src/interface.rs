@@ -3006,8 +3006,9 @@ impl Render for Viewer {
         let skeleton = self
             .startup_elapsed()
             .map(|elapsed| startup::ink(p, elapsed));
-        self.note_transfers.retain(|_, slide| slide.moving());
         let now = cx.background_executor().now();
+        self.note_transfers.retain(|_, slide| slide.moving_at(now));
+        self.note_exits.retain(|exit| exit.slide.moving_at(now));
         let frame = self.workspace.frame(now);
         // Keep the actionable toast clear of side-panel controls and popups.
         let missing = self.server_notices.visible(
@@ -3031,6 +3032,7 @@ impl Render for Viewer {
                 .any(|toast| toast.exiting || toast.progress < 1.)
             || skeleton.is_some()
             || !self.note_transfers.is_empty()
+            || !self.note_exits.is_empty()
             || self.find_slide.moving()
             || (self.find_open && self.choices.moving())
             || self.filters_slide.moving()

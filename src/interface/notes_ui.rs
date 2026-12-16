@@ -1,4 +1,44 @@
 use super::*;
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+struct PanelNote<'a> {
+    index: usize,
+    note: &'a Note,
+    exit: Option<&'a NoteExit>,
+}
+
+impl PanelNote<'_> {
+    fn interactive(self, resolved: bool) -> bool {
+        self.exit.is_none() && self.note.resolved == resolved
+    }
+
+    fn fraction(self, viewer: &Viewer, resolved: bool, frame: Instant) -> f32 {
+        if let Some(exit) = self.exit {
+            return exit.fraction(resolved, frame);
+        }
+        let Some(transfer) = viewer.note_transfers.get(&self.index) else {
+            return if self.note.resolved == resolved {
+                1.
+            } else {
+                0.
+            };
+        };
+        let fraction = transfer.value_at(frame) as f32;
+        if resolved { fraction } else { 1. - fraction }
+    }
+
+    fn height(self, viewer: &Viewer, resolved: bool) -> Pixels {
+        match self.exit {
+            Some(exit) => exit.heights[resolved as usize],
+            None => viewer
+                .note_sizes
+                .get(&(self.index, resolved))
+                .map(|s| s.height),
+        }
+        .unwrap_or_else(|| viewer.state.zoom.px(180.))
+    }
+}
 
 #[derive(Clone, Copy)]
 enum NoteAction {
@@ -29,6 +69,40 @@ impl NoteAction {
 }
 
 impl Viewer {
+    fn live_note(&self, index: usize) -> PanelNote<'_> {
+        PanelNote {
+            index,
+            note: &self.state.notes[index],
+            exit: None,
+        }
+    }
+
+    // Merge exits into the filtered sequence without copying the list or
+    // mounting offscreen cards. Exit indices belong to a separate UI namespace.
+    fn panel_notes(&self) -> impl Iterator<Item = PanelNote<'_>> + Clone {
+        let mut live = self
+            .state
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| note.belongs(&self.review, self.session.as_ref()))
+            .peekable();
+        let mut exits = self.note_exits.iter().enumerate().peekable();
+        std::iter::from_fn(move || {
+            if let Some(&(_, exit)) = exits.peek()
+                && live.peek().is_none_or(|(i, _)| exit.before <= *i)
+            {
+                let (index, exit) = exits.next()?;
+                return Some(PanelNote {
+                    index,
+                    note: &exit.note,
+                    exit: Some(exit),
+                });
+            }
+            live.next().map(|(i, _)| self.live_note(i))
+        })
+    }
+
     pub(crate) fn add_note_button(
         &self,
         at: Point<Pixels>,
@@ -92,16 +166,23 @@ impl Viewer {
                     .text_size(dp(13.))
                     .whitespace_normal(),
             )
-            .child(self.note_actions(i, None, cx))
+            .child(self.note_actions(self.live_note(i), None, cx))
     }
 
-    fn note_actions(&self, i: usize, section: Option<bool>, cx: &Context<Self>) -> Stateful<Div> {
+    fn note_actions(
+        &self,
+        card: PanelNote<'_>,
+        section: Option<bool>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let i = card.index;
         let p = self.colors;
-        let resolved = section.unwrap_or(self.state.notes[i].resolved);
-        let interactive =
-            resolved == self.state.notes[i].resolved && (section.is_some() || !self.files.enabled);
+        let resolved = section.unwrap_or(card.note.resolved);
+        let interactive = card.interactive(resolved) && (section.is_some() || !self.files.enabled);
         let inline = section.is_none();
-        let copied = self.copied.contains_key(&Some(i));
+        let copied = card
+            .exit
+            .map_or_else(|| self.copied.contains_key(&Some(i)), |exit| exit.copied);
         let actions = [
             (NoteAction::Edit, "edit", "Edit".into(), Symbol::Edit),
             (
@@ -181,13 +262,7 @@ impl Viewer {
 
     pub(super) fn notes(&self, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.colors;
-        let mut notes = self
-            .state
-            .notes
-            .iter()
-            .enumerate()
-            .filter(|(_, note)| note.belongs(&self.review, self.session.as_ref()))
-            .peekable();
+        let mut notes = self.panel_notes().peekable();
         let virtualize = notes.clone().nth(32).is_some();
         let scroll = self.notes_scroll.offset().y;
         let height = self
@@ -223,7 +298,7 @@ impl Viewer {
             );
         }
 
-        let can_copy = notes.clone().any(|(_, note)| !note.resolved);
+        let can_copy = notes.clone().any(|card| card.interactive(false));
         let copied = can_copy && self.copied.contains_key(&None);
         let (hover_surface, hover_ink) = p.copy_hover();
         let copy = row()
@@ -269,16 +344,11 @@ impl Viewer {
                     label.group_hover("copy-open-notes", move |s| s.text_color(rgb(hover_ink)))
                 }),
             );
-        let resolved_count = notes.clone().filter(|(_, n)| n.resolved).count();
-        let frame = std::time::Instant::now();
-        let resolved_fraction = |i: usize, resolved| {
-            self.note_transfers
-                .get(&i)
-                .map_or(if resolved { 1. } else { 0. }, |s| s.value_at(frame) as f32)
-        };
+        let resolved_count = notes.clone().filter(|card| card.interactive(true)).count();
+        let frame = cx.background_executor().now();
         let section_progress = notes
             .clone()
-            .map(|(i, n)| resolved_fraction(i, n.resolved))
+            .map(|card| card.fraction(self, true, frame))
             .fold(0., f32::max);
         // Preserve the panel scroll handle, disclosure animation and editing anchor.
         // Coalesce offscreen runs into spacers using measured heights when available.
@@ -289,24 +359,21 @@ impl Viewer {
             }
             let mut items = Vec::new();
             let mut spacer = px(0.);
-            for (i, n) in notes.clone() {
-                let fraction = resolved_fraction(i, n.resolved);
-                let shown = if resolved { fraction } else { 1. - fraction };
-                if shown <= 0. && n.resolved != resolved {
+            for card in notes.clone() {
+                let shown = card.fraction(self, resolved, frame);
+                if shown <= 0. && !card.interactive(resolved) {
                     continue;
                 }
-                let size = self
-                    .note_sizes
-                    .get(&(i, resolved))
-                    .map_or(self.state.zoom.px(180.), |s| s.height)
-                    * shown;
+                let size = card.height(self, resolved) * shown;
                 let visible = top + size >= viewport.start && top <= viewport.end;
                 top += size;
-                let editing = self
-                    .draft
-                    .as_ref()
-                    .is_some_and(|(index, _)| *index == Some(i));
-                if virtualize && !visible && !editing && !self.note_transfers.contains_key(&i) {
+                let keep_mounted = card.exit.is_none()
+                    && (self.note_transfers.contains_key(&card.index)
+                        || self
+                            .draft
+                            .as_ref()
+                            .is_some_and(|(index, _)| *index == Some(card.index)));
+                if virtualize && !visible && !keep_mounted {
                     spacer += size;
                     continue;
                 }
@@ -314,7 +381,8 @@ impl Viewer {
                     items.push(div().flex_shrink_0().h(spacer).into_any_element());
                     spacer = px(0.);
                 }
-                items.push(self.note_slot(i, resolved, shown, cx).into_any_element());
+                let clip = (shown < 1.).then_some(size);
+                items.push(self.note_slot(card, resolved, clip, cx).into_any_element());
             }
             if spacer > px(0.) {
                 items.push(div().flex_shrink_0().h(spacer).into_any_element());
@@ -401,83 +469,96 @@ impl Viewer {
         body.child(section)
     }
 
-    fn spaced_note(&self, i: usize, resolved: bool, cx: &Context<Self>) -> Div {
+    fn spaced_note(&self, card: PanelNote<'_>, resolved: bool, cx: &Context<Self>) -> Div {
         column()
             .w_full()
             .min_w_0()
             .flex_shrink_0()
             .pt_3()
-            .child(self.note_card(i, resolved, cx))
+            .child(self.note_card(card, resolved, cx))
     }
+
+    fn measure_note(
+        &mut self,
+        key: (usize, bool),
+        measured: Size<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (i, resolved) = key;
+        if self.note_transfers.contains_key(&i)
+            || self.note_sizes.insert(key, measured) == Some(measured)
+        {
+            return;
+        }
+        let other = self
+            .spaced_note(self.live_note(i), !resolved, cx)
+            .into_any_element()
+            .layout_as_root(
+                size(
+                    AvailableSpace::Definite(measured.width),
+                    AvailableSpace::MinContent,
+                ),
+                w,
+                cx,
+            );
+        self.note_sizes.insert((i, !resolved), other);
+        if self.state.notes.len() > 32 {
+            cx.notify();
+        }
+    }
+
     fn note_slot(
         &self,
-        i: usize,
+        card: PanelNote<'_>,
         resolved: bool,
-        fraction: f32,
+        clip: Option<Pixels>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let i = card.index;
         let key = (i, resolved);
-        let height = self
-            .note_sizes
-            .get(&key)
-            .map(|s| s.height)
-            .unwrap_or_default();
+        let exiting = card.exit.is_some();
+        let slot = match (exiting, resolved) {
+            (false, false) => "open-slot",
+            (false, true) => "resolved-slot",
+            (true, false) => "exiting-open-slot",
+            (true, true) => "exiting-resolved-slot",
+        };
         // Size both clips from the natural cards, including the gap above each one.
         column()
-            .id((
-                if resolved {
-                    "resolved-note-slot"
-                } else {
-                    "open-note-slot"
-                },
-                i,
-            ))
-            .debug_selector(move || {
-                format!("{}-slot-{i}", if resolved { "resolved" } else { "open" })
-            })
+            .id((slot, i))
+            .debug_selector(move || format!("{slot}-{i}"))
             .relative()
             .w_full()
             .flex_shrink_0()
             .overflow_hidden()
-            .when(fraction < 1., |s| s.h(height * fraction))
+            .when_some(clip, |s, height| s.h(height))
             .child(
                 column()
                     .w_full()
                     .min_w_0()
                     .flex_shrink_0()
-                    .when(fraction < 1., |s| s.absolute().left_0().top_0())
-                    .on_children_prepainted(cx.processor(
-                        move |v, bounds: Vec<Bounds<Pixels>>, w, cx| {
-                            if let Some(slot) = bounds.first()
-                                && !v.note_transfers.contains_key(&i)
-                                && v.note_sizes.insert(key, slot.size) != Some(slot.size)
-                            {
-                                let other = v
-                                    .spaced_note(i, !resolved, cx)
-                                    .into_any_element()
-                                    .layout_as_root(
-                                        size(
-                                            AvailableSpace::Definite(slot.size.width),
-                                            AvailableSpace::MinContent,
-                                        ),
-                                        w,
-                                        cx,
-                                    );
-                                v.note_sizes.insert((i, !resolved), other);
-                                if v.state.notes.len() > 32 {
-                                    cx.notify();
+                    .when(clip.is_some(), |s| s.absolute().left_0().top_0())
+                    .when(!exiting, |s| {
+                        s.on_children_prepainted(cx.processor(
+                            move |v, bounds: Vec<Bounds<Pixels>>, w, cx| {
+                                if let Some(slot) = bounds.first() {
+                                    v.measure_note(key, slot.size, w, cx);
                                 }
-                            }
-                        },
-                    ))
-                    .child(self.spaced_note(i, resolved, cx)),
+                            },
+                        ))
+                    })
+                    .child(self.spaced_note(card, resolved, cx)),
             )
     }
 
-    fn note_card(&self, i: usize, resolved: bool, cx: &Context<Self>) -> Stateful<Div> {
-        let n = &self.state.notes[i];
+    fn note_card(&self, item: PanelNote<'_>, resolved: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let i = item.index;
+        let n = item.note;
         let p = self.colors;
-        let loc = self.anchors[i];
+        let loc = item
+            .exit
+            .map_or_else(|| self.anchors[i], |exit| exit.anchor);
         let location = n.location(&self.review, loc);
         let (path, a, b) = (location.path, location.first, location.last);
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("File");
@@ -487,7 +568,7 @@ impl Viewer {
         } else {
             format!("Lines {a}–{b}")
         };
-        let interactive = n.resolved == resolved;
+        let interactive = item.interactive(resolved);
         let editing = interactive
             && self.inline_draft.is_none()
             && self
@@ -560,8 +641,11 @@ impl Viewer {
                     .child(self.note_editor(None, cx))
             })
             .when(!editing, |card| {
-                card.child(n.attributed_comment())
-                    .child(self.note_actions(i, Some(resolved), cx))
+                card.child(n.attributed_comment()).child(self.note_actions(
+                    item,
+                    Some(resolved),
+                    cx,
+                ))
             })
     }
 }

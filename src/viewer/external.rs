@@ -420,7 +420,6 @@ impl Viewer {
         let was_inline = self.inline_draft.is_some();
         integration::import_notes(&mut self.state, notes);
         self.copied.clear();
-        self.note_transfers.clear();
         if unchanged {
             self.session = Some(session);
             self.review.refs = review.refs;
@@ -428,7 +427,7 @@ impl Viewer {
             self.review.default_branch = review.default_branch;
             self.review.source_worktree = review.source_worktree;
             self.schedule_histories(cx);
-            self.note_sizes.clear();
+            self.reset_note_layout();
             self.anchors();
             self.rebuild();
             cx.background_spawn(async move {

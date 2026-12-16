@@ -4,6 +4,10 @@
 
 ## 1.3.0 — 2026-12-16
 
+### Review notes
+
+- Deleted notes now collapse with the same animation as resolved notes. Ziff saves the deletion immediately.
+
 ### File navigation
 
 - Right-click a file in either sidebar or the blank area below a short file to open its context menu.

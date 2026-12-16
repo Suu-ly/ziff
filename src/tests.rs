@@ -2,6 +2,7 @@ mod context;
 mod files;
 mod integration;
 mod interactions;
+mod notes;
 mod panels;
 mod performance;
 mod svg;
@@ -1809,6 +1810,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
             cx.simulate_keystrokes("enter");
             assert_eq!(State::load(data.path()).unwrap().notes[0].excerpt, "first");
             click(cx, "Delete");
+            assert!(cx.update(|_, cx| view.read(cx).note_exits.is_empty()));
         }
     }
     cx.update(|_, cx| view.update(cx, |v, cx| v.switch_layout(initial_layout, cx)));
@@ -2052,6 +2054,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     );
     let full_height = cx.debug_bounds("resolved-slot-0").unwrap().size.height;
     click(cx, "Reopen");
+    advance_animation(cx, 16);
     assert!(cx.update(|_, cx| view.read(cx).rows.contains(&crate::viewer::Row::Note(0, 0))));
     cx.update(|w, _| w.refresh());
     cx.run_until_parked();
@@ -2080,7 +2083,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
             );
         }
     }
-    finish_transition(cx, crate::motion::NOTE_TRANSFER_DURATION);
+    advance_animation(cx, crate::motion::NOTE_TRANSFER_DURATION.as_millis() as u64);
     assert!(cx.update(|_, cx| {
         let v = view.read(cx);
         v.note_transfers.is_empty() && v.notes_scroll.bounds_for_item(2).is_none()

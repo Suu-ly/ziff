@@ -6,6 +6,7 @@ mod find;
 mod highlighting;
 mod hover;
 mod loading;
+mod notes;
 mod refresh;
 mod revisions;
 mod server_notices;
@@ -54,6 +55,7 @@ pub const FLOATING_INSET: f32 = 4.;
 pub use crate::menus::*;
 pub(crate) use files::FileDestination;
 pub(crate) use hover::{CodePointer, CodeWord};
+pub(crate) use notes::NoteExit;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Review,
@@ -184,6 +186,7 @@ pub struct Viewer {
     pub resolved_slide: Slide,
     pub resolved_height: Pixels,
     pub note_transfers: HashMap<usize, Slide>,
+    pub(crate) note_exits: Vec<NoteExit>,
     pub note_sizes: HashMap<(usize, bool), Size<Pixels>>,
     pub draft_height: Pixels,
     pub draft_row: Option<usize>,
@@ -577,6 +580,7 @@ impl Viewer {
             resolved_slide: Slide::filters(),
             resolved_height: px(0.),
             note_transfers: HashMap::new(),
+            note_exits: Vec::new(),
             note_sizes: HashMap::new(),
             draft_height: px(0.),
             draft_row: None,
@@ -1059,8 +1063,7 @@ impl Viewer {
         cx.background_spawn(async move { drop((previous, tables)) })
             .detach();
         self.schedule_histories(cx);
-        self.note_transfers.clear();
-        self.note_sizes.clear();
+        self.reset_note_layout();
         self.state.repo = self.review.root.clone();
         self.draft = None;
         self.inline_draft = None;
@@ -2028,7 +2031,7 @@ impl Viewer {
             self.note_transfers
                 .entry(i)
                 .or_insert_with(|| Slide::note_transfer(was_resolved))
-                .set(!was_resolved);
+                .set_at(!was_resolved, cx.background_executor().now());
         }
         if self
             .draft
@@ -2037,31 +2040,6 @@ impl Viewer {
         {
             self.draft = None;
             self.inline_draft = None;
-        }
-        self.notes_changed(cx);
-    }
-    pub fn delete_note(&mut self, i: usize, cx: &mut Context<Self>) {
-        if let Some(origin) = self.state.notes.remove(i).origin {
-            self.state.deleted_imports.insert(origin.id);
-        }
-        self.note_transfers.clear();
-        self.note_sizes.clear();
-        self.copied = self
-            .copied
-            .drain()
-            .filter_map(|(key, token)| match key {
-                Some(n) if n == i => None,
-                Some(n) if n > i => Some((Some(n - 1), token)),
-                _ => Some((key, token)),
-            })
-            .collect();
-        if let Some((Some(edited), _)) = &mut self.draft {
-            if *edited == i {
-                self.draft = None;
-                self.inline_draft = None;
-            } else if *edited > i {
-                *edited -= 1;
-            }
         }
         self.notes_changed(cx);
     }

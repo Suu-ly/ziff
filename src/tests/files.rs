@@ -1345,7 +1345,8 @@ fn check_note_transfer(cx: &mut VisualTestContext, view: &gpui::Entity<Viewer>) 
         for _ in 0..2 {
             cx.update(|_, cx| view.update(cx, |v, cx| v.resolve_note(0, cx)));
             for _ in 0..3 {
-                std::thread::sleep(std::time::Duration::from_millis(6));
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(6));
                 cx.update(|w, cx| {
                     w.refresh();
                     w.draw(cx).clear();
@@ -1368,7 +1369,7 @@ fn check_note_transfer(cx: &mut VisualTestContext, view: &gpui::Entity<Viewer>) 
                 );
             }
         }
-        finish_transition(cx, crate::motion::NOTE_TRANSFER_DURATION);
+        advance_animation(cx, crate::motion::NOTE_TRANSFER_DURATION.as_millis() as u64);
         assert_eq!(cx.debug_bounds("review-note-0").unwrap().size.width, width);
     }
 }

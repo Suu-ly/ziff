@@ -859,14 +859,36 @@ fn review_opens_in_diff_with_chosen_checkout_and_refreshes_notes(cx: &mut gpui::
     cx.run_until_parked();
     assert_eq!(State::load(data.path()).unwrap().notes.len(), 1);
     fs::remove_file(checkout.path().join("unavailable")).unwrap();
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.open_panel(crate::viewer::Page::Notes, w, cx);
+            v.resolved_slide.set_animated(true, false);
+            v.panel_slide.finish();
+        })
+    });
+    cx.run_until_parked();
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
+            let id = v.state.notes[0].origin.as_ref().unwrap().id.clone();
             v.delete_note(0, cx);
+            assert!(
+                State::load(data.path())
+                    .unwrap()
+                    .deleted_imports
+                    .contains(&id)
+            );
+            assert_eq!(v.note_exits.len(), 1);
             v.refresh(cx);
         })
     });
     cx.run_until_parked();
     assert!(State::load(data.path()).unwrap().notes.is_empty());
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.note_exits.is_empty());
+            v.close_panel(w, cx);
+        })
+    });
     cx.simulate_keystrokes("cmd-n");
     let missing = "review:missing";
     cx.simulate_input(missing);
