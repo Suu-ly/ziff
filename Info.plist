@@ -7,8 +7,8 @@
 <key>CFBundleIdentifier</key><string>local.wallet.diff-viewer</string>
 <key>CFBundleExecutable</key><string>Ziff</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>8</string>
-<key>CFBundleShortVersionString</key><string>1.1.0</string>
+<key>CFBundleVersion</key><string>9</string>
+<key>CFBundleShortVersionString</key><string>1.2.0</string>
 <key>CFBundleDocumentTypes</key><array><dict><key>CFBundleTypeName</key><string>Git Checkout</string><key>LSItemContentTypes</key><array><string>public.folder</string></array><key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>Alternate</string></dict></array>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

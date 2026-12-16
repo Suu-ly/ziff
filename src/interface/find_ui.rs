@@ -126,22 +126,14 @@ impl Viewer {
                 },
             ))
             .p(dp(QUERY_PADDING))
-            .child(
-                div()
-                    .debug_selector(|| "Find text input".into())
-                    .min_w(dp(FIELD_WIDTH))
-                    .flex_1()
-                    .child(
-                        input(&self.ui.find, p, w, cx)
-                            .rounded(dp(14.))
-                            .bg(transparent_black())
-                            .border_0()
-                            .px(dp(FIELD_PADDING))
-                            .py(dp(2.))
-                            .min_h(dp(22.))
-                            .max_h(dp(58.)),
-                    ),
-            )
+            .child(selection_scroll::ScrollableInput {
+                field: self.ui.find.clone(),
+                colors: p,
+                frame: selection_scroll::InputFrame::Find {
+                    min_width: dp(FIELD_WIDTH),
+                    padding: dp(FIELD_PADDING),
+                },
+            })
             .when(!value.is_empty(), |s| {
                 s.child(
                     row()

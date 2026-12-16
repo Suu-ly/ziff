@@ -100,6 +100,7 @@ pub struct Inputs {
     pub branches: Entity<InputState>,
     pub commits: Entity<InputState>,
     pub note: Entity<InputState>,
+    pub note_scroll: ScrollHandle,
 }
 impl Inputs {
     pub const INCLUDE_HINT: &str = "e.g. src/**,*.tsx";
@@ -118,6 +119,7 @@ pub struct ComparisonRequest {
     pub source: String,
     pub target: String,
     pub pins: git::RevisionPins,
+    remote: git::ReviewRemote,
     pub trigger: LoadTrigger,
     fetch: Option<(RefSide, git::RemoteBranch)>,
 }
@@ -200,6 +202,7 @@ pub struct Viewer {
     pub settings_scroll: ScrollHandle,
     pub sidebar_scroll: VirtualListScrollHandle,
     pub selection_drag: Option<crate::selection::SelectionDrag>,
+    pub(crate) code_surface: crate::interface::selection_scroll::CodeSurface,
     pub selection_point: Rc<Cell<Option<Point<Pixels>>>>,
     pub reveal_line: Option<usize>,
     pub copied: HashMap<Option<usize>, u64>,
@@ -374,12 +377,13 @@ impl Viewer {
             branches: input("", String::new()),
             find: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .auto_grow(1, 3)
+                    .auto_grow(1, usize::MAX)
                     .placeholder("Find")
             }),
+            note_scroll: ScrollHandle::new(),
             note: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .auto_grow(1, 6)
+                    .auto_grow(1, usize::MAX)
                     .placeholder(Inputs::NOTE_HINT)
             }),
         };
@@ -475,7 +479,18 @@ impl Viewer {
                 },
             ));
         }
-        subscriptions.push(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+        let focus = cx.focus_handle();
+        subscriptions.push(cx.on_blur(&focus, window, |v: &mut Self, _, cx| {
+            if v.selection_drag.take().is_some() {
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.observe_window_activation(window, |v: &mut Self, w, cx| {
+            if !w.is_window_active() {
+                v.selection_drag = None;
+            }
+            cx.notify();
+        }));
         subscriptions.push(
             cx.observe_window_appearance(window, |this: &mut Self, w, cx| this.set_theme(w, cx)),
         );
@@ -579,6 +594,7 @@ impl Viewer {
             settings_scroll: ScrollHandle::new(),
             sidebar_scroll: VirtualListScrollHandle::new(),
             selection_drag: None,
+            code_surface: Default::default(),
             selection_point: Default::default(),
             reveal_line: None,
             copied: HashMap::new(),
@@ -647,7 +663,7 @@ impl Viewer {
             notes_button_focus: cx.focus_handle().tab_stop(true),
             titlebar: Default::default(),
             return_focus: None,
-            focus: cx.focus_handle(),
+            focus,
             selected_diff: None,
             selection: None,
             draft: None,
@@ -754,6 +770,7 @@ impl Viewer {
                 source,
                 target,
                 pins: Default::default(),
+                remote: Default::default(),
                 fetch: None,
                 trigger: LoadTrigger::Repository,
             },
@@ -778,6 +795,7 @@ impl Viewer {
                 source: self.review.source.clone(),
                 target: self.review.target.clone(),
                 pins: self.review.pins.clone(),
+                remote: self.review.remote.clone(),
                 fetch: None,
                 trigger: LoadTrigger::Refresh,
             },
@@ -892,12 +910,19 @@ impl Viewer {
                     RefSide::Target => request.target = name,
                 }
             }
+            if refresh || matches!(request.trigger, LoadTrigger::Picker(PickerKind::Branch(_))) {
+                request
+                    .remote
+                    .refresh(&crate::operation::Operation::default(), &root);
+                request.remote.unpin_latest(&mut request.pins);
+            }
             let mut review = git::compare_with_progress(
                 git::Comparison {
                     root: &root,
                     source: &request.source,
                     target: &request.target,
                     pins: request.pins,
+                    remote: request.remote,
                     loaded: loaded
                         .as_ref()
                         .map(|(root, head, base)| (root.as_path(), head.as_str(), base.as_str())),
@@ -946,6 +971,8 @@ impl Viewer {
                             this.workspace.reset(this.mode());
                             // Commit contents are immutable. Keep the measured list and its folds.
                             this.review.refs = review.refs;
+                            this.review.remote = review.remote;
+                            this.review.pins = review.pins;
                             this.review.default_branch = review.default_branch;
                             this.review.source_worktree = review.source_worktree;
                             this.schedule_histories(cx);
@@ -1907,6 +1934,7 @@ impl Viewer {
         } else if self.page != Page::Review && !self.dock_panel(w) {
             self.close_panel(w, cx);
         }
+        self.ui.note_scroll.set_offset(Point::default());
         self.set_field(self.ui.note.clone(), note.comment.clone(), w, cx);
         let update_diff = self.inline_draft.is_some() || anchor.is_some();
         if let Some((file, _, _)) = anchor {

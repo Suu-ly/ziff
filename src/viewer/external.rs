@@ -82,7 +82,6 @@ impl Load {
         let session = ReviewSession {
             provider: provider.id(),
             target,
-            target_commit: snapshot.version.target,
             display_pins,
         };
         Ok(Step::Ready(Box::new(Ready {
@@ -385,9 +384,16 @@ impl Viewer {
             notes,
             comments_missing,
         } = ready;
-        if !refresh {
+        // A refresh can change the available remote tips without changing the diff.
+        if !refresh
+            || self
+                .picker
+                .as_ref()
+                .is_some_and(|p| p.kind.segment().is_some())
+        {
             self.dismiss_picker(w, cx);
         }
+        self.branch_cache.invalidate();
         let unchanged = refresh
             && self.review.root == review.root
             && self.review.head == review.head
@@ -408,6 +414,7 @@ impl Viewer {
         if unchanged {
             self.session = Some(session);
             self.review.refs = review.refs;
+            self.review.remote = review.remote;
             self.review.default_branch = review.default_branch;
             self.review.source_worktree = review.source_worktree;
             self.schedule_histories(cx);

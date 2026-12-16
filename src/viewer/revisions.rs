@@ -7,6 +7,7 @@ struct HistoryKey {
     repo: PathBuf,
     branch: String,
     tip: String,
+    include: Option<String>,
     default: Option<git::DefaultBranch>,
 }
 
@@ -14,24 +15,31 @@ impl HistoryKey {
     fn new(view: &Viewer, side: RefSide) -> Self {
         let review = &view.review;
         let branch = side.name(review);
-        let tip = view
-            .session
-            .as_ref()
-            .map(|session| match side {
-                RefSide::Source => review.head.as_str(),
-                RefSide::Target => session.target_commit.as_str(),
-            })
-            .unwrap_or_else(|| {
-                review
-                    .refs
-                    .iter()
-                    .find(|r| r.name == branch)
-                    .map_or(branch, |r| r.tip.as_str())
-            });
+        if let Some(head) = side.remote_head(review) {
+            let selected = side.pin(view.display_pins());
+            let tip = head
+                .tip
+                .as_deref()
+                .or(selected)
+                .expect("remote tip or snapshot");
+            return Self {
+                repo: review.root.clone(),
+                branch: branch.into(),
+                tip: tip.into(),
+                include: selected.filter(|sha| *sha != tip).map(str::to_owned),
+                default: review.remote.default.clone(),
+            };
+        }
+        let tip = review
+            .refs
+            .iter()
+            .find(|r| r.name == branch)
+            .map_or(branch, |r| r.tip.as_str());
         Self {
             repo: review.root.clone(),
             branch: branch.into(),
             tip: tip.into(),
+            include: None,
             default: review.default_branch.clone(),
         }
     }
@@ -43,6 +51,12 @@ impl HistoryKey {
         let mut commits = history.commits;
         if commits.is_empty() {
             commits.push(history.tip);
+        }
+        // A force-push or the default-branch exclusion can hide the reviewed commit.
+        if let Some(sha) = &self.include
+            && !commits.iter().any(|commit| commit.sha == *sha)
+        {
+            commits.insert(1, history::read_commit(&self.repo, sha)?);
         }
         Ok(PreparedHistory {
             order: (0..commits.len()).collect(),
@@ -74,7 +88,9 @@ impl CachedHistory {
         side: RefSide,
     ) {
         let pin = side.pin(session.map_or(&review.pins, |s| &s.display_pins));
-        picker.first_is_latest = session.is_none() || pin.is_none();
+        picker.first_is_latest = side
+            .remote_head(review)
+            .is_none_or(|head| head.tip.is_some());
         picker.loading_history = false;
         picker.commits = self.history.commits.clone();
         picker.default_results = self.history.order.clone();
@@ -323,13 +339,15 @@ impl Viewer {
         let generation = self.histories.generation;
         let keys = [RefSide::Source, RefSide::Target].map(|side| HistoryKey::new(self, side));
         self.histories.ready.retain(|(k, _)| {
-            k.repo == self.review.root
-                && k.default == self.review.default_branch
-                && self
-                    .review
-                    .refs
-                    .iter()
-                    .any(|r| r.name == k.branch && r.tip == k.tip)
+            keys.contains(k)
+                || (k.include.is_none()
+                    && k.repo == self.review.root
+                    && k.default == self.review.default_branch
+                    && self
+                        .review
+                        .refs
+                        .iter()
+                        .any(|r| r.name == k.branch && r.tip == k.tip))
         });
         let delay = cx.background_executor().timer(Duration::from_millis(200));
         cx.spawn(async move |this, cx| {
@@ -464,15 +482,8 @@ impl Viewer {
             return;
         };
         let mut fetch = None;
-        // Remote branch names need not exist locally. Preserve the opposite
-        // revision when the user leaves an external review via either picker.
-        let mut pins = self.session.as_ref().map_or_else(
-            || self.review.pins.clone(),
-            |session| git::RevisionPins {
-                source: Some(self.review.head.clone()),
-                target: Some(session.target_commit.clone()),
-            },
-        );
+        let mut pins = self.display_pins().clone();
+        let mut remote = self.review.remote.clone();
         let (mut source, mut target) = (self.review.source.clone(), self.review.target.clone());
         let kind = picker.kind;
         match kind {
@@ -486,24 +497,34 @@ impl Viewer {
             }
             PickerKind::Branch(side) => {
                 let selected = &picker.branches[id];
-                fetch = selected.fetch.clone().map(|remote| (side, remote));
-                let branch = selected.name.clone();
-                match side {
-                    RefSide::Source => source = branch,
-                    RefSide::Target => target = branch,
+                let same_remote = side.remote_head(&self.review).is_some()
+                    && side.is_current_branch(&self.review, selected);
+                if !same_remote {
+                    fetch = selected.fetch.clone().map(|remote| (side, remote));
+                    let branch = selected.name.clone();
+                    match side {
+                        RefSide::Source => {
+                            source = branch;
+                            remote.source = None;
+                        }
+                        RefSide::Target => {
+                            target = branch;
+                            remote.target = None;
+                        }
+                    }
                 }
                 side.set_pin(&mut pins, None);
             }
             PickerKind::Commit(side) => {
                 let choice = picker.commit_choice(id);
-                // The first history row in an external review is its version tip, which may
-                // differ from the tip of a local branch with the same name.
-                let selected = if self.session.is_some() {
-                    Some(choice.commit.sha.clone())
-                } else {
-                    choice.pinned_sha.map(str::to_owned)
-                };
-                side.set_pin(&mut pins, selected);
+                if self.session.is_some()
+                    && choice.pinned_sha.is_none()
+                    && side.pin(&pins).is_none()
+                {
+                    self.dismiss_picker(w, cx);
+                    return;
+                }
+                side.set_pin(&mut pins, choice.pinned_sha.map(str::to_owned));
             }
         }
         self.dismiss_picker(w, cx);
@@ -512,6 +533,7 @@ impl Viewer {
                 source,
                 target,
                 pins,
+                remote,
                 trigger: LoadTrigger::Picker(kind),
                 fetch,
             },

@@ -28,6 +28,7 @@ fn git_preserves_blank_lines_and_cancels_at_publication() {
         root: repo.path(),
         source: "feature",
         target: "main",
+        remote: Default::default(),
         pins: Default::default(),
         loaded: None,
     };

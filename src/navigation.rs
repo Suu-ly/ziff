@@ -1,5 +1,5 @@
 use crate::{
-    git::{Branch, File, Review, RevisionPins},
+    git::{Branch, File, Review, ReviewHead, RevisionPins},
     history::Commit,
 };
 use gpui::{FocusHandle, Pixels, ScrollHandle, Size, point, px, size};
@@ -285,6 +285,24 @@ pub enum RefSide {
 }
 
 impl RefSide {
+    pub fn remote_head(self, review: &Review) -> Option<&ReviewHead> {
+        let remote = &review.remote;
+        match self {
+            Self::Source => remote.source.as_ref(),
+            Self::Target => remote.target.as_ref(),
+        }
+    }
+
+    pub fn is_current_branch(self, review: &Review, branch: &Branch) -> bool {
+        match self.remote_head(review) {
+            Some(head) => head
+                .branch
+                .as_ref()
+                .is_some_and(|b| b.tracking_ref() == branch.full),
+            None => branch.fetch.is_none() && branch.name == self.name(review),
+        }
+    }
+
     pub fn name(self, review: &Review) -> &str {
         match self {
             Self::Source => &review.source,

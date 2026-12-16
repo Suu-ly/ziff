@@ -56,7 +56,8 @@ impl Viewer {
             .min(w.viewport_size().width - self.state.zoom.px(16.))
             - inset)
             .max(px(1.));
-        let (content, body) = self.hover_body(max_width, entrance.scale, w, cx);
+        let layout = self.hover_layout(max_width, w, cx);
+        let content = layout.size;
         let extent = size(
             content.width + inset,
             (content.height + inset).min(w.viewport_size().height * 0.45),
@@ -74,6 +75,7 @@ impl Viewer {
                 ((surface.placement, surface.scroll.clone()), surface)
             })
         });
+        let body = self.hover_body(layout, entrance.scale, scroll.clone(), w, cx);
         let card =
             column()
                 .relative()

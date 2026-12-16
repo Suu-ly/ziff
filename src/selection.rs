@@ -1,7 +1,20 @@
 use crate::{git::Line, store::Pos};
-use gpui::{Pixels, Point, TextLayout};
+use gpui::{Bounds, Pixels, Point, TextLayout, px};
 use std::ops::Range;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+
+/// Signed pixels per drag event, following Zed's editor mouse selection curve.
+/// GPUI on macOS repeats held drag events every 16 ms even without movement.
+pub(crate) fn drag_scroll(viewport: Bounds<Pixels>, y: Pixels, line_height: Pixels) -> Pixels {
+    let margin = line_height.min(viewport.size.height / 3.);
+    if margin <= px(0.) {
+        return px(0.);
+    }
+    let top = viewport.top() + margin;
+    let bottom = viewport.bottom() - margin;
+    let distance = f32::from(y - y.clamp(top, bottom));
+    line_height * distance.signum() * (distance.abs().powf(1.2) / 100.).min(3.)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SelectionUnit {
@@ -216,6 +229,32 @@ impl SelectionDrag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_scroll_has_a_quiet_center_and_symmetric_acceleration() {
+        let bounds = Bounds::new(
+            gpui::point(px(10.), px(50.)),
+            gpui::size(px(100.), px(120.)),
+        );
+        let delta = |y| drag_scroll(bounds, px(y), px(20.));
+        assert_eq!(delta(70.), px(0.));
+        assert_eq!(delta(150.), px(0.));
+        assert_eq!(delta(120.), px(0.));
+        assert!(delta(155.) > px(0.));
+        assert!((delta(160.) - px(3.1697865)).abs() < px(0.0001));
+        assert_eq!(drag_scroll(bounds, px(1000.), px(0.)), px(0.));
+        assert_eq!(drag_scroll(Bounds::default(), px(-100.), px(20.)), px(0.));
+        assert!(delta(160.) > delta(155.) * 2.);
+        assert!(delta(180.) > delta(170.));
+        assert_eq!(delta(160.), -delta(60.));
+        assert_eq!(delta(800.), px(60.));
+        assert_eq!(delta(-400.), px(-60.));
+        let tiny = Bounds::new(bounds.origin, gpui::size(px(100.), px(12.)));
+        assert_eq!(drag_scroll(tiny, px(54.), px(20.)), px(0.));
+        assert_eq!(drag_scroll(tiny, px(58.), px(20.)), px(0.));
+        assert!(drag_scroll(tiny, px(53.), px(20.)) < px(0.));
+        assert!(drag_scroll(tiny, px(59.), px(20.)) > px(0.));
+    }
 
     #[test]
     fn words_follow_identifier_space_and_punctuation_runs() {

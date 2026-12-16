@@ -11,21 +11,15 @@ pub(super) fn outgoing_filter(value: SharedString, hint: &'static str, p: Palett
     div().overflow_hidden().child(text.text_size(dp(13.)))
 }
 
-// InputState paints the same multiline text, placeholder and scroll offset as
-// Input. Only the outer Input would bind focus, actions and mouse handlers.
-pub(super) fn outgoing_note(note: &Entity<InputState>, cap: Pixels, p: Palette) -> Div {
+// Paint the same text inside the shared note viewport without registering
+// a second focus target or any editor actions for the outgoing workspace.
+pub(super) fn outgoing_note(note: &Entity<InputState>) -> Div {
     let size = Size::Medium;
     row()
         .w_full()
-        .max_h(cap)
         .line_height(rems(1.25))
         .input_text_size(size)
         .input_px(size)
-        .input_py(size)
-        .border_1()
-        .border_color(rgb(p.border))
-        .rounded(dp(12.))
-        .bg(rgb(p.panel))
         .child(
             column()
                 .size_full()

@@ -48,14 +48,18 @@ impl ReviewProvider for Fixture {
                 unreachable!()
             }
             "review:19" => Ok(vec![target(19)]),
+            "review:21" => Ok(vec![target(21)]),
             _ => Ok(vec![target(20)]),
         }
     }
     fn matches_remote(&self, _: &Target, url: &str) -> bool {
-        url == "git@example.invalid:group/repo.git"
+        url == "git@example.invalid:group/repo.git" || Path::new(url) == self.repo
     }
     fn load(&self, request: Request<'_, Target>) -> anyhow::Result<Snapshot> {
-        anyhow::ensure!(request.value.number == 20, "Unavailable review");
+        anyhow::ensure!(
+            matches!(request.value.number, 20 | 21),
+            "Unavailable review"
+        );
         let rev = |branch| -> anyhow::Result<String> {
             Ok(
                 String::from_utf8(git::git(&self.repo, &["rev-parse", branch])?)?
@@ -71,6 +75,10 @@ impl ReviewProvider for Fixture {
             source_ref: None,
         };
         snapshot.source = "remote-topic".into();
+        if request.value.number == 21 {
+            snapshot.version.base = rev("review-base")?;
+            snapshot.version.target = snapshot.version.base.clone();
+        }
         if self.repo.join("unavailable").exists() {
             snapshot.discussions = None;
         } else {
@@ -359,6 +367,282 @@ fn timeout_unlocks_the_panel_for_retry(cx: &mut gpui::TestAppContext) {
     assert!(cx.update(|_, cx| view.read(cx).picker.is_none()));
 }
 
+fn remote_review_checkout() -> (tempfile::TempDir, tempfile::TempDir) {
+    let upstream = panels::comparison(1);
+    let origin = upstream.path();
+    run(origin, &["branch", "remote-topic", "topic"]);
+    run(origin, &["branch", "review-base", "main"]);
+    run(origin, &["switch", "-q", "main"]);
+    let checkout = tempfile::tempdir().unwrap();
+    let local = checkout.path();
+    run(
+        local,
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            "--single-branch",
+            origin.to_str().unwrap(),
+            ".",
+        ],
+    );
+    run(local, &["config", "user.name", "Local author"]);
+    run(local, &["config", "user.email", "local@example.invalid"]);
+    run(
+        local,
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-qm",
+            "local only",
+        ],
+    );
+    run(local, &["branch", "remote-topic"]);
+    // Both names match the provider. Alphabetical ordering must not beat origin.
+    run(
+        local,
+        &["remote", "add", "alternate", origin.to_str().unwrap()],
+    );
+    (upstream, checkout)
+}
+
+fn open_remote_review(cx: &mut gpui::VisualTestContext) {
+    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_input("review:21");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn external_latest_follows_the_remote_without_pinning_the_review(cx: &mut gpui::TestAppContext) {
+    let (upstream, checkout) = remote_review_checkout();
+    let local = checkout.path();
+    let refs = git::git(local, &["show-ref", "--head"]).unwrap();
+    let (_data, view, cx) = open_with(&checkout, fixture(upstream.path()), cx);
+    open_remote_review(cx);
+    for (side, branch, subject) in [
+        (RefSide::Source, "origin/remote-topic", "changes"),
+        (RefSide::Target, "origin/main", "base"),
+    ] {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.revision_labels(side), (branch, None));
+                v.pick_revision(PickerKind::Branch(side), w, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                let branches = &v.picker.as_ref().unwrap().branches;
+                let current: Vec<_> = branches
+                    .iter()
+                    .filter(|b| side.is_current_branch(&v.review, b))
+                    .map(|b| b.name.as_str())
+                    .collect();
+                assert_eq!(current, [branch]);
+                v.dismiss_picker(w, cx);
+            })
+        });
+        for click in [false, true] {
+            cx.update(|w, cx| {
+                view.update(cx, |v, cx| v.pick_revision(PickerKind::Commit(side), w, cx))
+            });
+            cx.run_until_parked();
+            let tip = cx.update(|_, cx| {
+                let v = view.read(cx);
+                let picker = v.picker.as_ref().unwrap();
+                assert_eq!(picker.commits[0].subject, subject);
+                assert!(
+                    picker
+                        .commits
+                        .iter()
+                        .all(|commit| commit.subject != "local only")
+                );
+                picker.commits[0].sha.clone()
+            });
+            cx.simulate_input(if click { subject } else { &tip });
+            cx.run_until_parked();
+            advance_animation(cx, 250);
+            assert!(cx.debug_bounds("commit-0").is_none());
+            let row = cx.debug_bounds("latest-0").unwrap();
+            if click {
+                cx.simulate_click(row.center(), Default::default());
+            } else {
+                cx.simulate_keystrokes("enter");
+            }
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let v = view.read(cx);
+                assert!(v.picker.is_none() && v.session.is_some());
+                assert_eq!(v.revision_labels(side), (branch, None));
+                assert!(!v.review.pins.exact());
+                assert!(v.anchors[0].is_some());
+            });
+        }
+    }
+    assert_eq!(git::git(local, &["show-ref", "--head"]).unwrap(), refs);
+}
+
+#[gpui::test]
+fn external_history_pins_only_older_commits(cx: &mut gpui::TestAppContext) {
+    let (upstream, checkout) = remote_review_checkout();
+    let origin = upstream.path();
+    run(origin, &["switch", "-q", "remote-topic"]);
+    run(origin, &["commit", "--allow-empty", "-qm", "new tip"]);
+    run(origin, &["switch", "-q", "main"]);
+    let (_data, view, cx) = open_with(&checkout, fixture(origin), cx);
+    open_remote_review(cx);
+    let reviewed = cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.pick_revision(PickerKind::Commit(RefSide::Source), w, cx);
+            v.review.head.clone()
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_input(&reviewed);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let refresh = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+        cx.run_until_parked();
+    };
+    run(origin, &["commit", "--allow-empty", "-qm", "target moved"]);
+    let target = String::from_utf8(git::git(origin, &["rev-parse", "main"]).unwrap()).unwrap();
+    refresh(cx);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.session.is_none());
+        assert_eq!(v.review.head, reviewed);
+        assert_eq!(v.review.pins.source.as_ref(), Some(&reviewed));
+        assert_eq!(v.revision_labels(RefSide::Target), ("origin/main", None));
+        assert_eq!(v.review.base, target.trim());
+    });
+    // If a force-push moves the branch back to the pin, that SHA is Latest again.
+    run(origin, &["branch", "-f", "remote-topic", "topic"]);
+    refresh(cx);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.review.head, reviewed);
+        assert_eq!(
+            v.revision_labels(RefSide::Source),
+            ("origin/remote-topic", None)
+        );
+        assert!(!v.review.pins.exact());
+    });
+}
+
+#[gpui::test]
+fn external_picker_separates_reviewed_commits_from_moving_remote_heads(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (upstream, checkout) = remote_review_checkout();
+    let origin = upstream.path();
+    let (_data, view, cx) = open_with(&checkout, fixture(origin), cx);
+    open_remote_review(cx);
+    let (source, base) = cx.update(|_, cx| {
+        let review = &view.read(cx).review;
+        (review.head.clone(), review.base.clone())
+    });
+    let refresh = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+        cx.run_until_parked();
+    };
+    let open = |cx: &mut gpui::VisualTestContext, side| {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| v.pick_revision(PickerKind::Commit(side), w, cx))
+        });
+        cx.run_until_parked();
+    };
+    let advance = |branch, subject| {
+        run(origin, &["switch", "-q", branch]);
+        run(origin, &["commit", "--allow-empty", "-qm", subject]);
+        run(origin, &["switch", "-q", "main"]);
+    };
+    open(cx, RefSide::Source);
+    advance("remote-topic", "source advanced");
+    advance("main", "target advanced");
+    refresh(cx);
+    assert!(cx.update(|_, cx| view.read(cx).picker.is_none()));
+    for (side, reviewed, subject) in [
+        (RefSide::Target, &base, "target advanced"),
+        (RefSide::Source, &source, "source advanced"),
+    ] {
+        open(cx, side);
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.review.head, source);
+            assert_eq!(v.review.base, base);
+            assert_eq!(v.revision_labels(side).1, Some(reviewed.as_str()));
+            let p = v.picker.as_ref().unwrap();
+            assert_eq!(p.commits[0].subject, subject);
+            assert!(p.commit_choice(0).pinned_sha.is_none());
+            assert_eq!(
+                p.commit_choice(p.results[p.selected]).pinned_sha,
+                Some(reviewed.as_str())
+            );
+            assert_eq!(
+                p.commits
+                    .iter()
+                    .filter(|c| c.sha == p.commits[0].sha)
+                    .count(),
+                1
+            );
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    }
+    open(cx, RefSide::Source);
+    cx.simulate_input("source advanced");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let advanced = cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.session.is_none());
+        assert_ne!(v.review.head, source);
+        assert_eq!(
+            v.revision_labels(RefSide::Source),
+            ("origin/remote-topic", None)
+        );
+        assert_eq!(v.review.pins.target.as_ref(), Some(&base));
+        v.review.head.clone()
+    });
+    advance("remote-topic", "next source");
+    advance("main", "next target");
+    refresh(cx);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_ne!(v.review.head, advanced);
+        assert_eq!(v.review.pins.target.as_ref(), Some(&base));
+        assert_eq!(v.review.base, base);
+    });
+    open(cx, RefSide::Target);
+    cx.simulate_input("Latest");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.review.pins.exact());
+        assert_eq!(v.revision_labels(RefSide::Target), ("origin/main", None));
+    });
+    run(origin, &["branch", "-D", "remote-topic"]);
+    refresh(cx);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.error.contains("origin/remote-topic"), "{}", v.error);
+        assert_eq!(v.review.source, "origin/remote-topic");
+    });
+    open_remote_review(cx);
+    open(cx, RefSide::Source);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.revision_labels(RefSide::Source).1, Some(source.as_str()));
+        let p = v.picker.as_ref().unwrap();
+        assert_eq!(p.commit_choice(0).pinned_sha, Some(source.as_str()));
+        assert!(p.commits.iter().all(|c| c.subject != "local only"));
+    });
+}
+
 #[gpui::test]
 fn review_opens_in_diff_with_chosen_checkout_and_refreshes_notes(cx: &mut gpui::TestAppContext) {
     let initial = panels::comparison(1);
@@ -407,13 +691,16 @@ fn review_opens_in_diff_with_chosen_checkout_and_refreshes_notes(cx: &mut gpui::
         let v = view.read(cx);
         assert!(v.picker.is_none() && !v.files.enabled && v.warnings.ids().is_empty());
         assert_eq!(v.session.as_ref().unwrap().target.number, 20);
-        assert_eq!(v.review.source, "remote-topic");
-        assert_eq!(v.review.target, "main");
-        assert_ne!(v.review.base, v.session.as_ref().unwrap().target_commit);
-        assert_eq!(v.revision_labels(RefSide::Source), ("remote-topic", None));
+        assert_eq!(v.review.source, "company/remote-topic");
+        assert_eq!(v.review.target, "company/main");
+        assert_ne!(v.review.base, v.review.head);
+        assert_eq!(
+            v.revision_labels(RefSide::Source),
+            ("company/remote-topic", None)
+        );
         assert_eq!(
             v.revision_labels(RefSide::Target).1,
-            Some(v.session.as_ref().unwrap().target_commit.as_str())
+            Some(v.review.head.as_str())
         );
         assert_eq!(
             v.review.root.canonicalize().unwrap(),
@@ -442,7 +729,7 @@ fn review_opens_in_diff_with_chosen_checkout_and_refreshes_notes(cx: &mut gpui::
             v.cancel_note(w, cx);
         })
     });
-    for (side, latest) in [(RefSide::Source, true), (RefSide::Target, false)] {
+    for side in [RefSide::Source, RefSide::Target] {
         cx.update(|w, cx| {
             view.update(cx, |v, cx| v.pick_revision(PickerKind::Commit(side), w, cx))
         });
@@ -450,9 +737,10 @@ fn review_opens_in_diff_with_chosen_checkout_and_refreshes_notes(cx: &mut gpui::
         cx.update(|w, cx| {
             view.update(cx, |v, cx| {
                 let picker = v.picker.as_ref().unwrap();
-                let first = picker.commit_choice(0);
-                assert_eq!(first.pinned_sha.is_none(), latest);
-                assert_eq!(first.pinned_sha, v.revision_labels(side).1);
+                assert!(picker.commit_choice(0).pinned_sha.is_none());
+                let selected = picker.commit_choice(picker.results[picker.selected]);
+                assert_eq!(selected.pinned_sha, v.revision_labels(side).1);
+                assert_eq!(selected.commit.sha, v.review.head);
                 v.dismiss_picker(w, cx);
             })
         });

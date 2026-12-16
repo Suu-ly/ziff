@@ -26,15 +26,19 @@ pub fn branch_history(
     history_at(root, branch, branch, default)
 }
 
+pub fn read_commit(root: &Path, revision: &str) -> Result<Commit> {
+    read_log(root, &["-1"], &[revision])?
+        .pop()
+        .context("Branch has no commits")
+}
+
 pub fn history_at(
     root: &Path,
     branch: &str,
     revision: &str,
     default: Option<&DefaultBranch>,
 ) -> Result<BranchHistory> {
-    let tip = read_log(root, &["-1"], &[revision])?
-        .pop()
-        .context("Branch has no commits")?;
+    let tip = read_commit(root, revision)?;
     let (commits, notice) = match default {
         Some(d) if d.includes(branch) => (read_log(root, &[], &[&tip.sha])?, None),
         Some(d) => {

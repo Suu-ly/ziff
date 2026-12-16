@@ -10,6 +10,7 @@ struct ProseSelection {
     anchor: usize,
     caret: usize,
     focus: FocusHandle,
+    capture: selection_scroll::DragCapture,
 }
 
 impl ProseSelection {
@@ -41,7 +42,12 @@ struct CachedLayout {
 }
 
 impl Viewer {
-    fn hover_layout(&self, max_width: Pixels, w: &mut Window, cx: &mut App) -> Rc<layout::Layout> {
+    pub(super) fn hover_layout(
+        &self,
+        max_width: Pixels,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> Rc<layout::Layout> {
         let settings = LayoutSettings {
             max_width,
             rem: w.rem_size(),
@@ -70,18 +76,22 @@ impl Viewer {
 
     pub(super) fn hover_body(
         &self,
-        max_width: Pixels,
+        layout: Rc<layout::Layout>,
         scale: f32,
+        scroll: ScrollHandle,
         w: &mut Window,
         cx: &mut App,
-    ) -> (Size<Pixels>, Stateful<Div>) {
+    ) -> Stateful<Div> {
         let id = self.hover.generation as usize;
-        let selection = w.use_keyed_state(("hover-selection", id), cx, |_, cx| ProseSelection {
-            anchor: 0,
-            caret: 0,
-            focus: cx.focus_handle(),
+        let selection = w.use_keyed_state(("hover-selection", id), cx, |w, cx| {
+            let focus = cx.focus_handle();
+            ProseSelection {
+                anchor: 0,
+                caret: 0,
+                capture: selection_scroll::DragCapture::new(&focus, w, cx),
+                focus,
+            }
         });
-        let layout = self.hover_layout(max_width, w, cx);
         let state = selection.read(cx);
         let selected = state.range();
         let origin = Rc::new(Cell::new(Point::default()));
@@ -149,7 +159,6 @@ impl Viewer {
                 });
         }
         let p = self.colors;
-        let size = layout.size;
         // During prepaint the element offset includes the panel origin and scroll.
         // Add the exact scaled inset here to avoid rounding the padding or each word.
         let inset = content_inset(w) * scale;
@@ -160,12 +169,34 @@ impl Viewer {
                     origin.set(at);
                     at
                 },
-                move |_, at, w, cx| layout.paint(at, scale, selected, p, w, cx),
+                move |_, at, w, cx| {
+                    layout.paint(at, scale, selected, p, w, cx);
+                    let moving = selection.clone();
+                    selection.read(cx).capture.listen(w, move |pointer, cx| {
+                        // Keep the panel open when the pointer crosses its boundary.
+                        cx.stop_propagation();
+                        let viewport = scroll.bounds();
+                        let mut pos = pointer;
+                        pos.y = pos.y.clamp(viewport.top(), viewport.bottom());
+                        if let Some((index, height)) = layout.nearest_prose((pos - at) / scale) {
+                            let delta =
+                                crate::selection::drag_scroll(viewport, pointer.y, height * scale);
+                            if selection_scroll::scroll_by(&scroll, delta)
+                                || index != moving.read(cx).caret
+                            {
+                                moving.update(cx, |s, cx| {
+                                    s.caret = index;
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    });
+                },
             )
             .absolute()
             .inset_0(),
         );
-        (size, body)
+        body
     }
 
     fn hover_blocks(&self, prose: &mut Document) -> Div {
@@ -365,31 +396,19 @@ fn selectable(
     rect: Div,
     selection: &Entity<ProseSelection>,
     link: Option<&str>,
-    index_at: impl Fn(Point<Pixels>) -> usize + Clone + 'static,
+    index_at: impl Fn(Point<Pixels>) -> usize + 'static,
 ) -> Div {
-    let (down, drag) = (selection.clone(), selection.clone());
-    let hit = index_at.clone();
+    let down = selection.clone();
     let mut fragment = rect
         .cursor_text()
         .on_mouse_down(MouseButton::Left, move |event, w, cx| {
             down.update(cx, |s, cx| {
-                s.anchor = hit(event.position);
+                s.capture.start();
+                s.anchor = index_at(event.position);
                 s.caret = s.anchor;
                 w.focus(&s.focus);
                 cx.notify();
             });
-        })
-        .on_mouse_move(move |event, w, cx| {
-            if event.pressed_button == Some(MouseButton::Left) && drag.read(cx).focus.is_focused(w)
-            {
-                let index = index_at(event.position);
-                if index != drag.read(cx).caret {
-                    drag.update(cx, |s, cx| {
-                        s.caret = index;
-                        cx.notify();
-                    });
-                }
-            }
         });
     if let Some(url) = link {
         let url = url.to_owned();
@@ -516,6 +535,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn dragging_beyond_the_documentation_scrolls_and_copies_prose(cx: &mut gpui::TestAppContext) {
+        let (_data, card, cx) = open_card(cx);
+        let text = (0..48)
+            .map(|i| format!("paragraph{i} λ\n\n"))
+            .collect::<String>();
+        cx.update(|w, cx| {
+            let view = card.read(cx).0.clone();
+            view.update(cx, |v, _| {
+                v.hover.reset();
+                v.hover.anchor = point(px(20.), px(20.));
+                v.hover.content = crate::hover::blocks(&text).into();
+            });
+            w.refresh();
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+        let viewport = cx.debug_bounds("Hover viewport").unwrap();
+        let first = cx.debug_bounds("Hover content").unwrap();
+        let origin = first.top();
+        let start = first.origin + point(px(13.1), px(22.));
+        let end = point(viewport.right(), viewport.bottom() + px(130.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        for _ in 0..8 {
+            cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+        }
+        let scrolled = cx.debug_bounds("Hover content").unwrap().top();
+        assert!(
+            origin - scrolled > viewport.size.height,
+            "{origin:?} -> {scrolled:?} viewport={viewport:?} first={first:?}"
+        );
+        cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        cx.simulate_keystrokes("cmd-c");
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+        assert!(
+            copied.starts_with("paragraph0 λ") && copied.contains("paragraph14 λ"),
+            "{copied}"
+        );
+        cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("Hover content").unwrap().top(), scrolled);
     }
 
     #[gpui::test]

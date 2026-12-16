@@ -16,6 +16,7 @@ mod picker_text;
 mod popup_ui;
 use popup_ui::Placement;
 mod scrollbar;
+pub(crate) mod selection_scroll;
 mod shortcuts_ui;
 mod startup;
 mod workspace_ui;
@@ -1368,9 +1369,6 @@ impl Viewer {
             }))
     }
     fn end_drag(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selection_drag.take().is_some() {
-            cx.notify();
-        }
         if self.resize_start.take().is_some() {
             self.save();
             cx.notify();
@@ -1786,16 +1784,14 @@ impl Viewer {
                     .projection(fi)
                     .map_or(f.gaps.as_slice(), |diff| &diff.gaps)[id];
                 let remaining = gap.hidden.len();
+                let count = gap.expansion_count();
+                let reveal_all = count == remaining;
                 let action = |from: RevealFrom| {
                     let (direction, symbol) = match from {
                         RevealFrom::Above => ("below", Symbol::FoldDown),
                         RevealFrom::Below => ("above", Symbol::FoldUp),
                     };
-                    let n = remaining.min(20);
-                    let tip = format!(
-                        "Reveal {n} {} {direction}",
-                        if n == 1 { "line" } else { "lines" }
-                    );
+                    let tip = format!("Reveal {count} lines {direction}");
                     icon_button(
                         (direction, ix),
                         tip,
@@ -1813,20 +1809,14 @@ impl Viewer {
                     .px_3()
                     .py(dp(DIFF_BAND_PADDING))
                     .bg(rgb(p.gap_surface()))
-                    .when(remaining <= 20, |r| r.child(action(gap.direction)))
-                    .when(remaining > 20 && (gap.has_previous || !gap.has_next), |r| {
+                    .when(reveal_all, |r| r.child(action(gap.direction)))
+                    .when(!reveal_all && (gap.has_previous || !gap.has_next), |r| {
                         r.child(action(RevealFrom::Above))
                     })
-                    .when(remaining > 20 && gap.has_next, |r| {
+                    .when(!reveal_all && gap.has_next, |r| {
                         r.child(action(RevealFrom::Below))
                     })
-                    .child(label(
-                        format!(
-                            "{remaining} hidden {}",
-                            if remaining == 1 { "line" } else { "lines" }
-                        ),
-                        p.dim,
-                    ))
+                    .child(label(format!("{remaining} hidden lines"), p.dim))
             }
             Row::Info(_) => base.bg(rgb(p.bg)).px_3().py_2().child(label(
                 if f.binary {
@@ -2117,6 +2107,7 @@ impl Viewer {
         base.child(
             content
                 .on_children_prepainted({
+                    let cells = self.code_surface.cells.clone();
                     let endpoint = self.selection_point.clone();
                     let line_len = line.text.len();
                     let selected = self.selection.map(|(_, b)| b).filter(|b| {
@@ -2136,6 +2127,13 @@ impl Viewer {
                         .cloned();
                     let layout = layout.clone();
                     move |_, _, _| {
+                        cells.borrow_mut().push(selection_scroll::CodeCell {
+                            file: fi,
+                            line: li,
+                            represented_side,
+                            split,
+                            layout: layout.clone(),
+                        });
                         if let Some(b) = selected {
                             endpoint.set(layout.position_for_index(b.byte.min(line_len)));
                         }
@@ -2255,38 +2253,6 @@ impl Viewer {
                             w,
                             cx,
                         );
-                    }
-                    if let Some(gesture) = v.selection_drag
-                        && gesture.start.file == fi
-                        && v.resize_start.is_none()
-                        && e.pressed_button == Some(MouseButton::Left)
-                    {
-                        // A unified context row may anchor a selection in either revision.
-                        let current_side = v.selection.map_or(gesture.start.side, |(a, _)| a.side);
-                        let selected_side = represented_side.unwrap_or(current_side);
-                        if current_side != selected_side
-                            && (split
-                                || gesture.unit == SelectionUnit::Line
-                                || selected_side
-                                    .number(&v.code_file(fi).lines[gesture.start.line])
-                                    .is_none())
-                        {
-                            return;
-                        }
-                        let hit = gesture
-                            .unit
-                            .hit(&drag, e.position, &v.code_file(fi).lines[li]);
-                        let pos = Pos {
-                            file: fi,
-                            side: selected_side,
-                            line: li,
-                            byte: hit.start,
-                        };
-                        let selection = gesture.selection_to(pos, hit.end);
-                        if v.selection != Some(selection) {
-                            v.selection = Some(selection);
-                            cx.notify();
-                        }
                     }
                 }))
                 .child(text),
@@ -2778,13 +2744,14 @@ impl Viewer {
                     cx.stop_propagation();
                 }
             }))
-            .child(if let Some(cap) = outgoing {
-                workspace_ui::outgoing_note(&self.ui.note, cap, p).into_any_element()
-            } else {
-                Input::new(&self.ui.note)
-                    .rounded(dp(12.))
-                    .when_some(input_cap, |s, cap| s.max_h(cap))
-                    .into_any_element()
+            .child(selection_scroll::ScrollableInput {
+                field: self.ui.note.clone(),
+                colors: p,
+                frame: selection_scroll::InputFrame::Note {
+                    available: input_cap,
+                    outgoing: outgoing.is_some(),
+                    scroll: self.ui.note_scroll.clone(),
+                },
             })
             .child(
                 row()
@@ -3109,6 +3076,8 @@ impl Render for Viewer {
         if self.files.enabled {
             self.observe_file_script(cx);
         }
+        self.code_surface.cells.borrow_mut().clear();
+        self.code_surface.content_top = None;
         let page = self.review_page(frame, skeleton, w, cx);
         let review = self
             .edit_actions(column(), w, cx)
@@ -3321,6 +3290,7 @@ impl Render for Viewer {
                         v.toggle_panel(Page::Settings, w, cx)
                     }))
             })
+            .child(self.selection_listener(cx))
             .child(review)
             .when_some(self.shortcut_panel.as_ref(), |root, panel| {
                 root.child(self.shortcut_overlay(panel, w, cx))

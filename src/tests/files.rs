@@ -284,8 +284,10 @@ fn workspace_slide_preserves_note_layout_and_draft(cx: &mut gpui::TestAppContext
         let fields = cx.debug_bounds("Note editor fields").unwrap();
         let actions = cx.debug_bounds("Note editor actions").unwrap();
         let pane = cx.debug_bounds("Diff pane").unwrap();
-        // Query the editor's actual shaped text and its visible range, in
-        // local coordinates so that the horizontal slide cancels out.
+        // Measure both the field viewport and the shaped text in local coordinates
+        // so the horizontal slide cancels out.
+        let viewport = cx.debug_bounds("Note text input viewport").unwrap();
+        let content = cx.debug_bounds("Note text input content").unwrap();
         let (visible_top, text_range) = cx.update(|w, cx| {
             note.update(cx, |input, cx| {
                 let end = input.value().encode_utf16().count();
@@ -301,7 +303,7 @@ fn workspace_slide_preserves_note_layout_and_draft(cx: &mut gpui::TestAppContext
             field_size: fields.size,
             top: fields.top() - pane.top(),
             actions_top: actions.top() - fields.top(),
-            visible_top,
+            visible_top: viewport.top() - content.top() + visible_top,
             text_range,
         }
     };

@@ -1,7 +1,7 @@
 use super::{Operation, Snapshot};
 use crate::git::{self, Review};
 use anyhow::{Context, Result, ensure};
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 pub(crate) fn matching_remote(
     op: &Operation,
@@ -12,8 +12,10 @@ pub(crate) fn matching_remote(
         return None;
     }
     let remotes = String::from_utf8(op.git(root, &["remote"]).ok()?).ok()?;
-    remotes
-        .lines()
+    let mut names = remotes.lines().collect::<Vec<_>>();
+    names.sort_by_key(|name| *name != "origin");
+    names
+        .into_iter()
         .find(|name| {
             let Ok(bytes) = op.git(root, &["remote", "get-url", "--", name]) else {
                 return false;
@@ -41,83 +43,27 @@ impl Snapshot {
 
     fn fetch(&self, op: &Operation, root: &Path, remote: &str) -> Result<()> {
         let version = &self.version;
-        let present = |id: &str| {
-            op.git(root, &["cat-file", "-e", &format!("{id}^{{commit}}")])
-                .is_ok()
-        };
-        let fetch = |name: &str| {
-            op.git(
-                root,
-                &[
-                    "fetch",
-                    "--no-tags",
-                    "--no-prune",
-                    "--no-write-fetch-head",
-                    "--no-recurse-submodules",
-                    "--refmap=",
-                    "--",
-                    remote,
-                    name,
-                ],
-            )
-        };
-        if !present(&version.source)
+        if !op.has_commit(root, &version.source)
             && let Some(reference) = &version.source_ref
             && reference.starts_with("refs/")
             && git2::Reference::is_valid_name(reference)
         {
             // Some servers only advertise the version ref. Verify the object even if it moved.
-            let _ = fetch(reference);
+            let _ = op.fetch_object(root, remote, reference);
         }
         // Target history uses the review version's tip even if no local branch tracks it.
         for id in [&version.source, &version.base, &version.target] {
-            if !present(id) {
-                fetch(id).context(
+            if !op.has_commit(root, id) {
+                op.fetch_object(root, remote, id).context(
                     "Could not fetch the review revision. Check Git access and your network.",
                 )?;
                 ensure!(
-                    present(id),
+                    op.has_commit(root, id),
                     "This review revision is unavailable. Refresh the review."
                 );
             }
         }
         Ok(())
-    }
-
-    // Only advertise Latest for an exact, verified remote branch head. A
-    // fork, deleted branch or unavailable remote cannot establish that fact.
-    fn display_pins(&self, op: &Operation, root: &Path, remote: &str) -> git::RevisionPins {
-        let source = format!("refs/heads/{}", self.source);
-        let target = format!("refs/heads/{}", self.destination);
-        let budget = Duration::from_secs(3).min(op.remaining() / 2);
-        let heads = op
-            .limited(budget)
-            .git(
-                root,
-                &[
-                    "ls-remote",
-                    "--heads",
-                    "--refs",
-                    "--",
-                    remote,
-                    &source,
-                    &target,
-                ],
-            )
-            .unwrap_or_default();
-        let heads = String::from_utf8_lossy(&heads);
-        let matches = |name: &str, sha: &str| {
-            heads
-                .lines()
-                .any(|line| line.split_once('\t') == Some((sha, name)))
-        };
-        let version = &self.version;
-        git::RevisionPins {
-            source: (!(self.same_repository && matches(&source, &version.source)))
-                .then(|| version.source.clone()),
-            target: (!matches(&target, self.version.target.as_str()))
-                .then(|| self.version.target.as_str().into()),
-        }
     }
 
     pub(crate) fn compare(
@@ -128,6 +74,17 @@ impl Snapshot {
     ) -> Result<(Review, git::RevisionPins)> {
         self.validate()?;
         self.fetch(op, root, remote)?;
+        let mut branches = git::ReviewRemote::new(
+            remote,
+            self.same_repository.then_some(self.source.as_str()),
+            &self.destination,
+        );
+        branches.refresh(op, root);
+        let mut pins = git::RevisionPins {
+            source: Some(self.version.source.clone()),
+            target: Some(self.version.target.clone()),
+        };
+        branches.unpin_latest(&mut pins);
         // A remote review identifies its actual merge base independently of the target tip.
         let mut review = git::compare_in(
             op,
@@ -135,6 +92,7 @@ impl Snapshot {
                 root,
                 source: &self.source,
                 target: &self.destination,
+                remote: branches,
                 pins: git::RevisionPins {
                     source: Some(self.version.source.clone()),
                     target: Some(self.version.base.clone()),
@@ -146,7 +104,7 @@ impl Snapshot {
         )
         .context("Could not compare the review commits. Verify the checkout and retry.")?;
         review.pins = Default::default();
-        Ok((review, self.display_pins(op, root, remote)))
+        Ok((review, pins))
     }
 }
 
@@ -216,7 +174,7 @@ mod tests {
         request.fetch(&Operation::default(), local, "origin")?;
         git::git(local, &["cat-file", "-e", &source])?;
         let op = Operation::default();
-        let missing = request.display_pins(&op, local, "origin");
+        let (_, missing) = request.compare(&op, local, "origin")?;
         assert_eq!(missing.source.as_deref(), Some(source.as_str()));
         assert_eq!(
             missing.target.as_deref(),
@@ -224,11 +182,15 @@ mod tests {
         );
         git::git(origin, &["branch", "topic", &source])?;
         request.version.target = source.clone();
-        let latest = request.display_pins(&op, local, "origin");
+        let (_, latest) = request.compare(&op, local, "origin")?;
         assert!(latest.source.is_none() && latest.target.is_none());
         request.same_repository = false;
-        assert!(request.display_pins(&op, local, "origin").source.is_some());
-        let unknown = request.display_pins(&op, local, "absent");
+        let (fork, pins) = request.compare(&op, local, "origin")?;
+        assert_eq!(pins.source.as_ref(), Some(&source));
+        assert!(fork.historical_source());
+        assert!(fork.remote.source.as_ref().unwrap().branch.is_none());
+        request.same_repository = true;
+        let (_, unknown) = request.compare(&op, local, "absent")?;
         assert!(unknown.source.is_some() && unknown.target.is_some());
         request.version.source = "f".repeat(40);
         assert!(

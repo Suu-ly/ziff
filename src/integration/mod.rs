@@ -156,7 +156,6 @@ impl ReviewHost {
 pub(crate) struct ReviewSession {
     pub provider: &'static str,
     pub target: Target,
-    pub target_commit: String,
     pub display_pins: RevisionPins,
 }
 

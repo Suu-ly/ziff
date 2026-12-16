@@ -36,7 +36,7 @@ impl EditorTarget {
         Self {
             repository: review.root.clone(),
             branch: review.source.clone(),
-            historical: review.pins.source.is_some(),
+            historical: review.historical_source(),
             revision: review.head.clone(),
             path: path.to_owned(),
             line,

@@ -26,11 +26,11 @@ pub(super) struct Document {
     lines: Vec<Rc<RefCell<MeasuredLine>>>,
 }
 
-pub(super) struct Layout {
+pub(in crate::interface) struct Layout {
     pub size: Size<Pixels>,
     pub text: String,
-    pub boxes: Vec<(Bounds<Pixels>, Decoration)>,
-    pub lines: Vec<Line>,
+    pub(super) boxes: Vec<(Bounds<Pixels>, Decoration)>,
+    pub(super) lines: Vec<Line>,
 }
 
 pub(super) struct Line {
@@ -321,6 +321,23 @@ impl Line {
 }
 
 impl Layout {
+    // Ignore decorative labels and code signatures. In a gap, prefer the nearest
+    // row, then the closest fragment on that row.
+    pub(super) fn nearest_prose(&self, at: Point<Pixels>) -> Option<(usize, Pixels)> {
+        let line = self
+            .lines
+            .iter()
+            .filter(|l| l.prose.is_some())
+            .min_by_key(|l| {
+                let b = l.bounds;
+                (
+                    (at.y - at.y.clamp(b.top(), b.bottom())).abs(),
+                    (at.x - at.x.clamp(b.left(), b.right())).abs(),
+                )
+            })?;
+        Some((line.index_at(at), line.height))
+    }
+
     pub fn paint(
         &self,
         origin: Point<Pixels>,

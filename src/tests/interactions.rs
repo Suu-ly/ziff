@@ -657,3 +657,337 @@ fn note_action_uses_the_panel_entrance(cx: &mut gpui::TestAppContext) {
     click_count(cx, end.center(), 1);
     assert!(cx.update(|_, cx| view.read(cx).draft.is_some()));
 }
+
+#[gpui::test]
+fn small_folds_disappear_on_click_find_and_note_navigation(cx: &mut gpui::TestAppContext) {
+    use crate::viewer::Row;
+    let repo = repository();
+    let root = repo.path();
+    let mut lines = (1..=51).map(|n| format!("line{n:02}")).collect::<Vec<_>>();
+    fs::write(root.join("context.txt"), lines.join("\n")).unwrap();
+    commit(root, "before");
+    run(root, &["switch", "-qc", "feature"]);
+    lines[8].push(' ');
+    lines[9] = "first change".into();
+    lines[41] = "second change".into();
+    fs::write(root.join("context.txt"), lines.join("\n")).unwrap();
+    commit(root, "after");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.switch_layout(true, cx);
+            if !v.state.show_whitespace {
+                v.toggle_whitespace(cx);
+            }
+            // The edit on line 9 leaves just five leading lines outside context.
+            let file = v.code_file(0);
+            assert_eq!(
+                file.gaps.iter().map(|g| g.hidden.len()).collect::<Vec<_>>(),
+                [0, 25, 6]
+            );
+            assert!(!v.rows.contains(&Row::Gap(0, 0)));
+            let first = file.lines.iter().position(|l| l.new == Some(1)).unwrap();
+            assert!(v.rows.contains(&Row::Code(0, Some(first), Some(first))));
+            v.switch_layout(false, cx);
+            v.toggle_whitespace(cx);
+            // Ignoring the whitespace edit moves the first real change to line 10.
+            let diff = v.projection(0).unwrap();
+            assert_eq!(
+                diff.gaps.iter().map(|g| g.hidden.len()).collect::<Vec<_>>(),
+                [6, 25, 6]
+            );
+        })
+    });
+    cx.run_until_parked();
+    let reveal = cx.debug_bounds("Reveal 25 lines below").unwrap();
+    assert!(cx.debug_bounds("Reveal 25 lines above").is_none());
+    cx.simulate_click(reveal.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(!v.rows.contains(&Row::Gap(0, 1)));
+            assert!(v.rows.contains(&Row::Gap(0, 0)));
+            v.search("line06", true, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            assert_eq!(v.hits.len(), 1);
+            assert!(!v.rows.contains(&Row::Gap(0, 0)));
+            assert!(v.rows.contains(&Row::Gap(0, 2)));
+            let line = v
+                .code_file(0)
+                .lines
+                .iter()
+                .position(|l| l.new == Some(46))
+                .unwrap();
+            let start = Pos {
+                file: 0,
+                side: Side::Source,
+                line,
+                byte: 0,
+            };
+            let note = Note::from_range(&v.review, start, Pos { byte: 3, ..start }).unwrap();
+            v.state.notes.push(note);
+            v.anchors();
+            v.go_to_note(0, w, cx);
+            assert!(v.rows.contains(&Row::Note(0, 0)));
+            assert!(!v.rows.iter().any(|row| matches!(row, Row::Gap(..))));
+        })
+    });
+}
+
+#[gpui::test]
+fn code_drag_scrolls_in_both_directions_and_stays_in_its_file(cx: &mut gpui::TestAppContext) {
+    let repo = repository();
+    let root = repo.path();
+    let common = "hidden λ\n".repeat(24);
+    fs::write(root.join("code.txt"), format!("old\n{common}removed\n")).unwrap();
+    commit(root, "before");
+    run(root, &["switch", "-qc", "feature"]);
+    let long = "中文 wrapped 🙂 ".repeat(15);
+    let body = (0..74).map(|i| format!("new {i} λ\n")).collect::<String>();
+    let source = format!("{long}\n{common}{body}");
+    fs::write(root.join("code.txt"), &source).unwrap();
+    fs::write(root.join("next.txt"), "unrelated\n".repeat(60)).unwrap();
+    commit(root, "after");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let top = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let p = view.read(cx).document_scroll().logical_scroll_top();
+            (p.item_ix, p.offset_in_item)
+        })
+    };
+    let drag = |cx: &mut VisualTestContext, at, count| {
+        for _ in 0..count {
+            cx.simulate_mouse_move(at, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+        }
+    };
+    for (split, files) in [(true, false), (false, false), (false, true)] {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.change_zoom(1, w, cx);
+                v.switch_layout(split, cx);
+                if files {
+                    v.switch_view(true, w, cx);
+                    v.open_snapshot_file(Path::new("code.txt"), OpenMode::Preview, cx);
+                } else {
+                    v.scroll.scroll_to(gpui::ListOffset::default());
+                    assert!(
+                        v.rows
+                            .iter()
+                            .any(|r| matches!(r, crate::viewer::Row::Gap(..)))
+                    );
+                }
+            })
+        });
+        advance_animation(cx, WORKSPACE_MS);
+        let (viewport, line) = cx.update(|_, cx| {
+            let v = view.read(cx);
+            (
+                v.document_scroll().viewport_bounds(),
+                v.code_file(0)
+                    .lines
+                    .iter()
+                    .position(|l| l.new == Some(1))
+                    .unwrap(),
+            )
+        });
+        let key = Box::leak(format!("code-0-{line}-source").into_boxed_str());
+        let first = cx.debug_bounds(key).unwrap();
+        assert!(first.size.height > px(18.));
+        let down = point(viewport.left() - px(30.), viewport.bottom() + px(160.));
+        let up = point(viewport.right(), viewport.top() - px(160.));
+        cx.simulate_event(MouseDownEvent {
+            position: first.center(),
+            button: MouseButton::Left,
+            click_count: 3,
+            ..Default::default()
+        });
+        drag(cx, down, 5);
+        let middle = top(cx);
+        assert!(middle.0 > 2, "{middle:?} split={split}, files={files}");
+        drag(cx, viewport.center(), 2);
+        assert_eq!(top(cx), middle);
+        drag(cx, up, 3);
+        assert!(top(cx).0 < middle.0);
+        drag(cx, down, 35);
+        let bottom = top(cx);
+        drag(cx, down, 2);
+        assert_eq!(top(cx), bottom);
+        cx.simulate_mouse_up(down, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        drag(cx, up, 2);
+        assert_eq!(top(cx), bottom);
+        cx.simulate_keystrokes("cmd-c");
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+        assert_eq!(copied, source, "split={split}, files={files}");
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            let (a, b) = v.selection.unwrap();
+            assert_eq!((a.file, b.file), (0, 0));
+            assert_eq!((a.side, b.side), (Side::Source, Side::Source));
+            assert!(v.selection_drag.is_none());
+        });
+    }
+}
+
+#[gpui::test]
+fn input_drag_scrolls_only_the_focused_find_or_note_field(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(3);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let text = (0..45)
+        .map(|i| format!("line{i} 中文\n"))
+        .collect::<String>();
+    for find in [true, false] {
+        let field = cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                if find {
+                    v.show_find(Some(text.clone()), w, cx);
+                    v.ui.find.clone()
+                } else {
+                    v.close_find(w, cx);
+                    let line = v
+                        .code_file(0)
+                        .lines
+                        .iter()
+                        .position(|l| l.new == Some(1))
+                        .unwrap();
+                    let start = Pos {
+                        file: 0,
+                        side: Side::Source,
+                        line,
+                        byte: 0,
+                    };
+                    v.begin_range_note((start, Pos { byte: 3, ..start }), w, cx);
+                    v.ui.note
+                        .update(cx, |s, cx| s.set_value(text.clone(), w, cx));
+                    v.ui.note.clone()
+                }
+            })
+        });
+        advance_animation(cx, WORKSPACE_MS);
+        cx.simulate_keystrokes("cmd-up");
+        cx.run_until_parked();
+        let viewport = cx
+            .debug_bounds(if find {
+                "Find text input"
+            } else {
+                "Note text input"
+            })
+            .unwrap();
+        let content = |cx: &mut VisualTestContext| {
+            cx.debug_bounds(if find {
+                "Find text input content"
+            } else {
+                "Note text input content"
+            })
+            .unwrap()
+        };
+        let initial = content(cx);
+        assert!(
+            initial.size.height > viewport.size.height * 2.,
+            "find={find} {initial:?} {viewport:?}"
+        );
+        let parent = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let top = view.read(cx).scroll.logical_scroll_top();
+                (top.item_ix, top.offset_in_item)
+            })
+        };
+        let before = parent(cx);
+        let start = point(viewport.left() + px(10.), viewport.top() + px(12.));
+        let end = point(viewport.center().x, viewport.bottom() + px(90.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        let drag = |cx: &mut VisualTestContext, at, times| {
+            for _ in 0..times {
+                cx.simulate_mouse_move(at, MouseButton::Left, Default::default());
+                cx.run_until_parked();
+            }
+        };
+        drag(cx, end, 6);
+        let lower = content(cx).top();
+        assert!(
+            initial.top() - lower > viewport.size.height,
+            "find={find} {initial:?} {lower:?} {viewport:?}"
+        );
+        drag(cx, viewport.center(), 2);
+        assert_eq!(content(cx).top(), lower);
+        drag(cx, point(end.x, viewport.top() - px(100.)), 2);
+        assert!(content(cx).top() > lower);
+        drag(cx, end, 4);
+        cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        let released = content(cx).top();
+        cx.simulate_keystrokes("cmd-c");
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+        assert!(copied.contains("line12 中文"), "find={find}, {copied}");
+        assert_eq!(parent(cx), before, "find={find}");
+        assert_eq!(content(cx).top(), released);
+        cx.simulate_input("replace");
+        cx.simulate_keystrokes("cmd-z");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| field.read(cx).value().to_string()), text);
+    }
+}
+
+#[gpui::test]
+fn code_drag_stops_when_focus_moves_to_find(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    advance_animation(cx, WORKSPACE_MS);
+    let line = cx.update(|_, cx| {
+        view.read(cx)
+            .code_file(0)
+            .lines
+            .iter()
+            .position(|l| l.new == Some(1))
+            .unwrap()
+    });
+    let key = Box::leak(format!("code-0-{line}-source").into_boxed_str());
+    let first = cx
+        .debug_bounds(key)
+        .unwrap_or_else(|| panic!("missing {key}"));
+    let viewport = cx.update(|_, cx| view.read(cx).scroll.viewport_bounds());
+    let start = point(first.left() + px(3.), first.center().y);
+    let near_edge = point(start.x, viewport.bottom() - px(3.));
+    let top = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let top = view.read(cx).scroll.logical_scroll_top();
+            (top.item_ix, top.offset_in_item)
+        })
+    };
+    let before = top(cx);
+    click_count(cx, start, 1);
+    cx.simulate_mouse_move(near_edge, None, Default::default());
+    cx.run_until_parked();
+    assert_eq!(top(cx), before);
+    cx.simulate_event(MouseDownEvent {
+        position: start,
+        button: MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    for _ in 0..4 {
+        cx.simulate_mouse_move(near_edge, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+    }
+    assert!(top(cx) > before);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            let text = v.selected_code().unwrap();
+            assert!(text.starts_with("first\nsecond\n"));
+            assert!(text.ends_with("first") || text.ends_with("second"));
+            v.show_find(None, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    let stopped = top(cx);
+    cx.simulate_mouse_move(near_edge, MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert_eq!(top(cx), stopped);
+    assert!(cx.update(|_, cx| view.read(cx).selection_drag.is_none()));
+    cx.simulate_mouse_up(near_edge, MouseButton::Left, Default::default());
+}

@@ -1,5 +1,7 @@
+mod review_remote;
 use crate::operation::Operation;
 use anyhow::{Context, Result, bail, ensure};
+pub(crate) use review_remote::{ReviewHead, ReviewRemote};
 use std::{
     ffi::OsString,
     ops::Range,
@@ -163,7 +165,15 @@ pub struct RemoteBranch {
 }
 
 impl RemoteBranch {
-    fn tracking_ref(&self) -> String {
+    fn name(&self) -> String {
+        format!("{}/{}", self.remote, self.branch)
+    }
+
+    fn head_ref(&self) -> String {
+        format!("refs/heads/{}", self.branch)
+    }
+
+    pub(crate) fn tracking_ref(&self) -> String {
         format!("refs/remotes/{}/{}", self.remote, self.branch)
     }
 
@@ -276,7 +286,7 @@ fn remote_head(remote: &str, line: &str) -> Option<Branch> {
         branch: branch.to_owned(),
     };
     Some(Branch {
-        name: format!("{remote}/{branch}"),
+        name: fetch.name(),
         full: fetch.tracking_ref(),
         tip: tip.into(),
         remote: true,
@@ -373,6 +383,7 @@ pub struct Review {
     pub source: String,
     pub target: String,
     pub pins: RevisionPins,
+    pub remote: ReviewRemote,
     pub head: String,
     pub base: String,
     pub refs: std::sync::Arc<[Branch]>,
@@ -381,6 +392,15 @@ pub struct Review {
     pub files: Vec<File>,
 }
 impl Review {
+    pub fn historical_source(&self) -> bool {
+        self.pins.source.is_some()
+            || self
+                .remote
+                .source
+                .as_ref()
+                .is_some_and(|head| head.tip.as_ref() != Some(&self.head))
+    }
+
     // The sidebar needs Git identities, modes and counts, never the patch buffers.
     pub fn tree_snapshot(&self, files: &[File]) -> Self {
         Self {
@@ -388,6 +408,7 @@ impl Review {
             source: self.source.clone(),
             target: self.target.clone(),
             pins: self.pins.clone(),
+            remote: self.remote.clone(),
             head: self.head.clone(),
             base: self.base.clone(),
             files: files
@@ -479,6 +500,7 @@ pub fn compare_revisions(
             source,
             target,
             pins,
+            remote: Default::default(),
             loaded: None,
         },
         || true,
@@ -495,6 +517,7 @@ pub struct Comparison<'a> {
     pub source: &'a str,
     pub target: &'a str,
     pub pins: RevisionPins,
+    pub remote: ReviewRemote,
     pub loaded: Option<(&'a Path, &'a str, &'a str)>,
 }
 pub fn compare_with_progress(
@@ -512,6 +535,7 @@ pub fn compare_in(
         source,
         target,
         pins,
+        remote,
         loaded,
     }: Comparison<'_>,
     current: impl Fn() -> bool,
@@ -529,13 +553,17 @@ pub fn compare_in(
     let root = PathBuf::from(OsString::from_vec(path));
     check()?;
     let (refs, default_branch) = branches(op, &root)?;
-    let source = if source.is_empty() {
+    let source = if let Some(branch) = remote.source.as_ref().and_then(|h| h.branch.as_ref()) {
+        branch.name()
+    } else if source.is_empty() {
         op.value(&root, &["symbolic-ref", "--short", "HEAD"])
             .unwrap_or_else(|_| "HEAD".into())
     } else {
         source.into()
     };
-    let target = if target.is_empty() {
+    let target = if let Some(branch) = remote.target.as_ref().and_then(|h| h.branch.as_ref()) {
+        branch.name()
+    } else if target.is_empty() {
         default_branch
             .as_ref()
             .map(|d| d.name.clone())
@@ -557,8 +585,20 @@ pub fn compare_in(
             ],
         )
     };
-    let head = resolve(pins.source.as_deref().unwrap_or(&source))?;
-    let tip = resolve(pins.target.as_deref().unwrap_or(&target))?;
+    let revision = |name: &str, pin: Option<&str>, remote: Option<&ReviewHead>| {
+        if let Some(sha) = pin {
+            return resolve(sha);
+        }
+        match remote {
+            Some(head) => head
+                .tip
+                .clone()
+                .with_context(|| format!("Could not verify {name} on the remote")),
+            None => resolve(name),
+        }
+    };
+    let head = revision(&source, pins.source.as_deref(), remote.source.as_ref())?;
+    let tip = revision(&target, pins.target.as_deref(), remote.target.as_ref())?;
     let base = if pins.exact() {
         tip
     } else {
@@ -573,6 +613,7 @@ pub fn compare_in(
         source,
         target,
         pins,
+        remote,
         head,
         base,
         refs: refs.into(),
@@ -586,7 +627,7 @@ pub fn compare_in(
                     repository: &review.root,
                     branch: &review.source,
                     revision: &review.head,
-                    historical: review.pins.source.is_some(),
+                    historical: review.historical_source(),
                 },
             )
             .ok()
@@ -877,9 +918,29 @@ pub enum RevealFrom {
 }
 
 impl ContextGap {
+    const AUTO_REVEAL: usize = 5;
+    const STEP: usize = 20;
+
+    fn reveal_count(&self, requested: usize) -> usize {
+        let hidden = self.hidden.len();
+        if hidden.saturating_sub(requested) <= Self::AUTO_REVEAL {
+            hidden
+        } else {
+            requested
+        }
+    }
+
+    pub(crate) fn expansion_count(&self) -> usize {
+        self.reveal_count(Self::STEP)
+    }
+
     pub fn expand(&mut self, from: RevealFrom) {
+        self.reveal(from, Self::STEP);
+    }
+
+    fn reveal(&mut self, from: RevealFrom, requested: usize) {
         self.direction = from;
-        let count = self.hidden.len().min(20);
+        let count = self.reveal_count(requested);
         match from {
             RevealFrom::Above => self.hidden.start += count,
             RevealFrom::Below => self.hidden.end -= count,
@@ -892,14 +953,12 @@ impl ContextGap {
         if start >= end {
             return false;
         }
-        if !self.has_next
-            || (self.has_previous && end - self.hidden.start <= self.hidden.end - start)
-        {
-            self.hidden.start = end;
-            self.direction = RevealFrom::Above;
+        let above = end - self.hidden.start;
+        let below = self.hidden.end - start;
+        if !self.has_next || (self.has_previous && above <= below) {
+            self.reveal(RevealFrom::Above, above);
         } else {
-            self.hidden.end = start;
-            self.direction = RevealFrom::Below;
+            self.reveal(RevealFrom::Below, below);
         }
         true
     }
@@ -924,7 +983,7 @@ pub(crate) fn context_gaps<T>(lines: &[T], kind: impl Fn(&T) -> Kind) -> Vec<Con
         let hidden = (start + if has_previous { CONTEXT } else { 0 })
             ..end.saturating_sub(if has_next { CONTEXT } else { 0 });
         if !hidden.is_empty() {
-            gaps.push(ContextGap {
+            let mut gap = ContextGap {
                 hidden,
                 has_previous,
                 has_next,
@@ -933,7 +992,13 @@ pub(crate) fn context_gaps<T>(lines: &[T], kind: impl Fn(&T) -> Kind) -> Vec<Con
                 } else {
                     RevealFrom::Below
                 },
-            });
+            };
+            // Keep the same gap IDs and hunk headers as a manual reveal. Dropping
+            // the last gap would insert a header when Find switches projections.
+            if gap.hidden.len() <= ContextGap::AUTO_REVEAL {
+                gap.expand(gap.direction);
+            }
+            gaps.push(gap);
         }
         start = end;
     }
@@ -992,5 +1057,58 @@ fn incomplete_or_overlong_hunks_are_rejected() {
             paired: vec![],
         };
         assert!(parse_patch(&mut file, patch).is_err());
+    }
+}
+
+#[cfg(test)]
+mod context_gap_tests {
+    use super::*;
+
+    #[test]
+    fn threshold_counts_only_lines_outside_the_visible_context() {
+        for hidden in 0..=6 {
+            let mut lines = vec![Kind::Hunk];
+            lines.extend(std::iter::repeat_n(Kind::Context, hidden + 3));
+            lines.push(Kind::Delete);
+            lines.extend(std::iter::repeat_n(Kind::Context, hidden + 6));
+            lines.push(Kind::Add);
+            lines.extend(std::iter::repeat_n(Kind::Context, hidden + 3));
+            let gaps = context_gaps(&lines, |kind| *kind);
+            if hidden <= 5 {
+                assert!(gaps.iter().all(|gap| gap.hidden.is_empty()));
+            } else {
+                assert_eq!(gaps.len(), 3);
+                assert!(gaps.iter().all(|gap| gap.hidden.len() == 6));
+            }
+        }
+    }
+
+    #[test]
+    fn expanding_from_either_end_includes_small_remainders() {
+        for from in [RevealFrom::Above, RevealFrom::Below] {
+            for hidden in [6, 20, 21, 25, 26] {
+                let mut lines = vec![Kind::Context; hidden + 6];
+                lines.insert(0, Kind::Add);
+                lines.push(Kind::Delete);
+                let mut gap = context_gaps(&lines, |kind| *kind).pop().unwrap();
+                assert_eq!(
+                    gap.expansion_count(),
+                    if hidden == 26 { 20 } else { hidden }
+                );
+                gap.expand(from);
+                if hidden == 26 {
+                    assert_eq!(
+                        gap.hidden,
+                        match from {
+                            RevealFrom::Above => 24..30,
+                            RevealFrom::Below => 4..10,
+                        }
+                    );
+                } else {
+                    assert!(gap.hidden.is_empty());
+                }
+                assert_eq!(gap.direction, from);
+            }
+        }
     }
 }

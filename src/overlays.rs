@@ -101,6 +101,7 @@ impl Viewer {
                 let draft = prepaint_draft(&view, viewport, w, cx);
                 if active {
                     view.update(cx, |v, cx| {
+                        v.code_surface.content_top = Some(content_top);
                         v.center_search_result(viewport, draft.as_ref().map(|(_, b)| *b), w, cx);
                         v.sync_tree_after_layout(&cards, viewport, w, cx);
                     });
@@ -215,6 +216,7 @@ impl Viewer {
             measure.start.set(None);
             measure.bottom.set(None);
             let saved_endpoint = self.selection_point.get();
+            let visible_cells = self.code_surface.len();
             let _ = w.transact(|w| -> Result<(), ()> {
                 w.with_element_namespace("find-measure", |w| {
                     let mut y = origin.y;
@@ -238,6 +240,7 @@ impl Viewer {
                 Err(())
             });
             self.selection_point.set(saved_endpoint);
+            self.code_surface.truncate(visible_cells);
         }
         let Some(first) = measure.start.take() else {
             self.center_match = None;

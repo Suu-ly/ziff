@@ -461,7 +461,7 @@ impl Viewer {
             }
             PickerKind::Branch(side) => {
                 let branch = &picker.branches[id];
-                let current = branch.fetch.is_none() && branch.name == side.name(&self.review);
+                let current = side.is_current_branch(&self.review, branch);
                 let (icon, kind) = if branch.remote {
                     (Symbol::Cloud, "remote")
                 } else {
