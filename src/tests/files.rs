@@ -1725,6 +1725,7 @@ fn deprecations_follow_visible_revisions_tabs_and_server_availability(
             let marks = |n| {
                 let line = v
                     .code_file(0)
+                    .unwrap()
                     .lines
                     .iter()
                     .find(|l| side.number(l) == Some(n))

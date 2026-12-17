@@ -122,8 +122,8 @@ impl Viewer {
         }
         self.incoming = Some(incoming);
         if !self.files.enabled {
+            self.invalidate_document();
             self.hover.reset();
-            self.diff_menu = None;
             self.refresh_file_picker(cx);
         }
         cx.notify();
@@ -164,12 +164,9 @@ impl Viewer {
         if ready {
             self.shown = self.tree.matches().to_vec();
             self.hidden_indentation = next.hidden_indentation;
-            self.note_file = None;
-            self.note_projection = None;
-            self.search_projection = None;
-            self.display_filtered(cx);
+            self.display_filtered(FilterChange::NewComparison, cx);
         } else {
-            self.refilter(cx);
+            self.refilter_for(FilterChange::NewComparison, cx);
         }
         if let Some(destination) = next.open_in_files {
             self.open_after_comparison(destination, cx);

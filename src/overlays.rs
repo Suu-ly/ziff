@@ -5,6 +5,22 @@ use crate::{
 use gpui::{prelude::*, *};
 
 impl Viewer {
+    // While the incoming tree is visible, keep just the composer over the
+    // loading placeholder, anchored to the last measured diff rows.
+    pub(crate) fn refresh_draft_overlay(&self, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        canvas(
+            move |viewport, w, cx| prepaint_draft(&view, viewport, w, cx),
+            |_, draft, w, cx| {
+                if let Some((mut editor, _)) = draft {
+                    editor.paint(w, cx);
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
     // The list measures only visible rows. Position overlays after its prepaint, when
     // wrapped text, the actual scroll offset and both file headers have final bounds.
     pub(crate) fn diff_overlays(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -27,7 +43,8 @@ impl Viewer {
                         v.observe_visible_source(&cards, viewport, cx);
                         v.observe_diff_scripts(&cards, cx);
                         let endpoint = v.selection_point.take().filter(|_| {
-                            v.inline_draft.is_none()
+                            v.can_edit_notes()
+                                && v.inline_draft.is_none()
                                 && v.picker.is_none()
                                 && v.diff_menu.is_none()
                                 && v.selection_drag.is_none()
@@ -153,7 +170,7 @@ impl Viewer {
             return;
         }
         // The tree has already painted. Only follow this header if its layout is still current.
-        let layout = self.tree_layout;
+        let layout = self.document_layout;
         let search = self
             .search_generation
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -162,7 +179,7 @@ impl Viewer {
         w.defer(cx, move |_, cx| {
             let _ = view.update(cx, |v, cx| {
                 let current = v.scroll.logical_scroll_top();
-                if v.tree_layout == layout
+                if v.document_layout == layout
                     && v.center_match.is_none()
                     && v.search_generation
                         .load(std::sync::atomic::Ordering::Relaxed)
@@ -352,6 +369,9 @@ impl Viewer {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.files.enabled {
+            return;
+        }
         self.scroll.scroll_by(-e.delta.pixel_delta(px(20.)).y);
         cx.stop_propagation();
         cx.notify();
@@ -450,9 +470,14 @@ fn prepaint_draft(
     editor.prepaint_at(bounds.origin, w, cx);
     if !view.read(cx).files.enabled && view.read(cx).draft_height != height {
         let view = view.clone();
+        let revision = view.read(cx).note_revision;
         w.defer(cx, move |_, cx| {
             view.update(cx, |v, cx| {
-                if !v.files.enabled && v.inline_draft.is_some() && v.draft_height != height {
+                if v.note_revision == revision
+                    && !v.files.enabled
+                    && v.inline_draft.is_some()
+                    && v.draft_height != height
+                {
                     v.draft_height = height;
                     if let Some(ix) = v.draft_row {
                         v.scroll.splice(ix..ix + 1, 1);

@@ -29,7 +29,7 @@ impl Viewer {
         let record = (self.files.enabled && self.file_frames.is_some()).then(|| cx.entity());
         let (blame, notice) = self.attribution(WorkspaceMode::File);
         column()
-            .id("source-pane")
+            .id(("source-pane", self.files.generation))
             .debug_selector(|| "File pane".into())
             .relative()
             .flex_1()
@@ -88,6 +88,7 @@ impl Viewer {
     }
 
     fn file_attribution(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let document = self.document_target(WorkspaceMode::File);
         let attribution = if let Some(message) = self.attribution(WorkspaceMode::File).1 {
             self.definition_pill(message)
         } else {
@@ -95,8 +96,10 @@ impl Viewer {
                 .debug_selector(|| "File attribution".into())
         }
         .id("file-attribution")
-        .on_scroll_wheel(cx.listener(|v, e: &ScrollWheelEvent, _, cx| {
-            if let Some(tab) = v.files.tab() {
+        .on_scroll_wheel(cx.listener(move |v, e: &ScrollWheelEvent, _, cx| {
+            if document.current(v)
+                && let Some(tab) = v.files.tab()
+            {
                 tab.scroll.scroll_by(-e.delta.pixel_delta(px(20.)).y);
                 cx.stop_propagation();
                 cx.notify();
@@ -129,8 +132,10 @@ impl Viewer {
             return pane.child(review_state_message(ReviewState::NoFiles, p));
         };
         let location = Location::Tab(tab.id);
+        let document = self.document_target(WorkspaceMode::File);
         let pane = pane.child(
             row()
+                .id(("file-header", tab.id.0))
                 .w_full()
                 .h(dp(HEADER_HEIGHT))
                 .flex_shrink_0()
@@ -150,7 +155,7 @@ impl Viewer {
                     |header, blob| {
                         if blob.svg() {
                             header.child(
-                                self.file_svg_toggle(tab.show_text, cx)
+                                self.file_svg_toggle(tab.id, tab.show_text, cx)
                                     .tab_stop(self.files.enabled),
                             )
                         } else {
@@ -162,7 +167,7 @@ impl Viewer {
                     matches!(tab.document, Some(Document::Text(..) | Document::Binary)),
                     |header| {
                         header.child(
-                            self.editor_button("open-source", cx, |v, cx| {
+                            self.editor_button("open-source", location, cx, move |v, cx| {
                                 if let Some(target) = v.active_tab_editor_target() {
                                     v.open_target(target, cx);
                                 }
@@ -204,12 +209,14 @@ impl Viewer {
                     .is_some_and(|g| g.source_range.is_some());
                 pane.child(
                     column()
+                        .id(("source-rows", self.document_layout))
                         .relative()
                         .flex_1()
                         .min_h_0()
                         .overflow_hidden()
                         .on_any_mouse_down(
                             DiffLocation {
+                                document,
                                 file: 0,
                                 side: Side::Source,
                                 cells: (None, file.lines.len().checked_sub(1)),

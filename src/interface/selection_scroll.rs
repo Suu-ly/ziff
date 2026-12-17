@@ -50,6 +50,7 @@ impl CodeCell {
 impl Viewer {
     pub(super) fn selection_listener(&self, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
+        let document = self.document_target(self.mode());
         canvas(
             |_, _, _| (),
             move |_, _, w, _| {
@@ -62,7 +63,8 @@ impl Viewer {
                         let Some(gesture) = v.selection_drag else {
                             return;
                         };
-                        if event.pressed_button != Some(MouseButton::Left)
+                        if !document.current(v)
+                            || event.pressed_button != Some(MouseButton::Left)
                             || !v.focus.is_focused(w)
                             || v.resize_start.is_some()
                         {
@@ -124,7 +126,7 @@ impl Viewer {
         viewport: Bounds<Pixels>,
     ) -> Option<(Pos, Pos)> {
         let start = gesture.start;
-        let lines = &self.code_file(start.file).lines;
+        let lines = &self.code_file(start.file)?.lines;
         let anchor = lines.get(start.line)?;
         let current = self.selection.map_or(start.side, |(a, _)| a.side);
         let y = pointer.y.clamp(viewport.top(), viewport.bottom());
@@ -273,6 +275,7 @@ pub(super) enum InputFrame {
     Note {
         available: Option<Pixels>,
         outgoing: bool,
+        disabled: bool,
         scroll: ScrollHandle,
     },
 }
@@ -315,6 +318,7 @@ impl ScrollableInput {
             InputFrame::Note {
                 available,
                 outgoing,
+                disabled,
                 ..
             } => {
                 let theme = Theme::global(cx);
@@ -327,14 +331,20 @@ impl ScrollableInput {
                 let frame = div()
                     .w_full()
                     .rounded(dp(12.))
-                    .bg(theme.background)
+                    .bg(if disabled {
+                        theme.muted
+                    } else {
+                        theme.background
+                    })
                     .py(padding)
                     .border_1()
-                    .border_color(if self.field.read(cx).focus_handle(cx).is_focused(w) {
-                        theme.ring
-                    } else {
-                        theme.input
-                    })
+                    .border_color(
+                        if !disabled && self.field.read(cx).focus_handle(cx).is_focused(w) {
+                            theme.ring
+                        } else {
+                            theme.input
+                        },
+                    )
                     .when(theme.shadow, |s| s.shadow_xs());
                 InputLayout {
                     name: "Note text input",
@@ -343,6 +353,7 @@ impl ScrollableInput {
                         workspace_ui::outgoing_note(&self.field).into_any_element()
                     } else {
                         Input::new(&self.field)
+                            .disabled(disabled)
                             .appearance(false)
                             .py_0()
                             .into_any_element()

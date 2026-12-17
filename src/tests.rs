@@ -5,6 +5,7 @@ mod interactions;
 mod notes;
 mod panels;
 mod performance;
+mod stale;
 mod svg;
 use super::{
     git::{self, Kind},

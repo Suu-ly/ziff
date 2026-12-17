@@ -466,7 +466,14 @@ pub enum BranchDiscovery {
     Refreshing,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PickerVersion {
+    pub session: u64,
+    pub results: u64,
+}
+
 pub struct FilePicker {
+    pub(crate) version: PickerVersion,
     pub pending: Option<PendingMatch>,
     pub edge: crate::motion::ScrollEdge,
     pub kind: PickerKind,
@@ -498,6 +505,7 @@ pub struct FilePicker {
 impl FilePicker {
     pub fn new(return_focus: Option<FocusHandle>) -> Self {
         Self {
+            version: PickerVersion::default(),
             pending: None,
             kind: PickerKind::Files,
             branches: Default::default(),
@@ -541,7 +549,7 @@ impl FilePicker {
             .and_then(|full| ids.iter().position(|&id| branches[id].full == *full))
             .unwrap_or_else(|| self.selected.min(ids.len().saturating_sub(1)));
         self.branches = branches;
-        self.results = ids;
+        self.publish_results(ids);
     }
 
     #[cfg(test)]
@@ -581,10 +589,17 @@ impl FilePicker {
     }
     fn reset_results(&mut self, results: Arc<[usize]>) {
         self.pending = None;
-        self.results = results;
+        self.publish_results(results);
         self.selected = 0;
         self.scroll.set_offset(Default::default());
         self.pending_reveal.set(None);
+    }
+
+    // Keep the mounted page usable during background ranking. Only publishing
+    // a replacement changes the meaning of a row, even for reused default IDs.
+    fn publish_results(&mut self, results: Arc<[usize]>) {
+        self.version.results += 1;
+        self.results = results;
     }
 
     pub fn show_review_error(&mut self, message: String) {

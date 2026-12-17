@@ -12,10 +12,24 @@ pub(super) struct Refresh {
 
 pub(super) struct MappedRefresh {
     // Old file index -> new file index. Removed files have no destination.
-    files: Vec<Option<usize>>,
+    files: Vec<Option<FileMatch>>,
     pub(super) moved_tab: Option<(PathBuf, PathBuf)>,
     reading: Option<Reading>,
     line: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileMatch {
+    Path(usize),
+    Blob(usize),
+}
+
+impl FileMatch {
+    fn index(self) -> usize {
+        match self {
+            Self::Path(index) | Self::Blob(index) => index,
+        }
+    }
 }
 
 pub(super) struct Viewport {
@@ -86,6 +100,7 @@ impl Refresh {
                     .get(path)
                     .or_else(|| before.as_ref().and_then(|p| paths.get(p)))
                     .copied()
+                    .map(FileMatch::Path)
             })
             .collect();
         // An addition can move between two commits without appearing as a
@@ -97,7 +112,7 @@ impl Refresh {
                 .enumerate()
                 .filter(|(_, f)| f.status == 'A' && source_blob(&f.versions) == Some(oid));
             let (id, _) = matches.next()?;
-            (matches.next().is_none() && !files.contains(&Some(id))).then_some(id)
+            (matches.next().is_none() && !files.contains(&Some(FileMatch::Path(id)))).then_some(id)
         };
         let moved_tab = self.tab.and_then(|(path, oid)| {
             let id = paths.get(&path).copied().or_else(|| moved_blob(&oid))?;
@@ -107,11 +122,13 @@ impl Refresh {
         if let Some(reading) = self.reading
             && files[reading.row.file()].is_none()
         {
-            files[reading.row.file()] = source_blob(&self.versions).and_then(moved_blob);
+            files[reading.row.file()] = source_blob(&self.versions)
+                .and_then(moved_blob)
+                .map(FileMatch::Blob);
         }
         let line = self.reading.and_then(|reading| {
             let row = reading.row;
-            let id = files[row.file()]?;
+            let id = files[row.file()]?.index();
             let file = &review.files[id];
             if file.versions == self.versions {
                 return code(row);
@@ -135,10 +152,20 @@ fn source_blob(versions: &str) -> Option<&str> {
 }
 
 impl MappedRefresh {
+    // Identical contents can restore a viewport, but cannot identify a draft's file.
+    pub(super) fn file_by_path(&self, old: usize) -> Option<usize> {
+        match self.files.get(old)? {
+            Some(FileMatch::Path(index)) => Some(*index),
+            _ => None,
+        }
+    }
+
     pub(super) fn apply(&self, view: &mut Viewer, review: &mut Review) -> Option<Viewport> {
         let mut collapsed = HashSet::new();
         for (old, new) in self.files.iter().enumerate() {
-            let Some(id) = *new else { continue };
+            let Some(id) = new.map(FileMatch::index) else {
+                continue;
+            };
             if view.collapsed.contains(&old) {
                 collapsed.insert(id);
             }
@@ -161,7 +188,7 @@ impl MappedRefresh {
             (latest, code(latest.row))
         };
         Some(Viewport {
-            file: self.files[reading.row.file()],
+            file: self.files[reading.row.file()].map(FileMatch::index),
             row: reading.row,
             line,
             preceding: reading.preceding,
@@ -174,7 +201,7 @@ impl MappedRefresh {
             .iter()
             .chain(self.files[..old].iter().rev())
             .flatten()
-            .copied()
+            .map(|file| file.index())
             .find(|id| shown.binary_search(id).is_ok())
             .or_else(|| shown.first().copied())
     }

@@ -39,12 +39,17 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
-pub(crate) use workspace::{WorkspaceFrame, WorkspaceMode};
+pub(crate) use workspace::{DocumentTarget, WorkspaceFrame, WorkspaceMode};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SelectionOrigin {
     TreeClick,
     Navigation,
+}
+
+enum FilterChange {
+    Preferences,
+    NewComparison,
 }
 
 pub const SUPPORT_WIDTH: f32 = 360.;
@@ -140,6 +145,13 @@ struct RangeProjection {
     diff: Option<crate::whitespace::WhitespaceDiff>,
 }
 
+// A draft can temporarily take over a reveal made by navigating to a note.
+struct DraftReveal {
+    anchor: Anchor,
+    previous_file: Option<usize>,
+    previous_projection: Option<RangeProjection>,
+}
+
 #[derive(Default)]
 pub struct MatchGeometry {
     pub source_range: Option<std::ops::Range<usize>>,
@@ -168,7 +180,7 @@ pub struct Viewer {
     pub(crate) server_notices: server_notices::ServerNotices,
     pub(crate) warnings: server_notices::Warnings,
     pub(crate) editor_warning: Option<(crate::editor::Mismatch, usize)>,
-    editor_request: usize,
+    pub(crate) editor_request: usize,
     pub(crate) language_servers:
         HashMap<crate::lsp::LanguageAdapter, Entity<crate::lsp::install::Installation>>,
     pub open_swatches: Option<ColorSetting>,
@@ -185,6 +197,7 @@ pub struct Viewer {
     pub editing_card: ScrollAnchor,
     pub resolved_slide: Slide,
     pub resolved_height: Pixels,
+    pub(crate) note_revision: u64,
     pub note_transfers: HashMap<usize, Slide>,
     pub(crate) note_exits: Vec<NoteExit>,
     pub note_sizes: HashMap<(usize, bool), Size<Pixels>>,
@@ -222,8 +235,10 @@ pub struct Viewer {
     pub blame: Option<crate::blame::SelectedLine>,
     pub note_file: Option<usize>,
     note_projection: Option<RangeProjection>,
+    draft_reveal: Option<DraftReveal>,
     pub tree: FileTree,
     pub picker: Option<FilePicker>,
+    picker_session: u64,
     pub(crate) integration: Option<Integration>,
     pub(crate) session: Option<ReviewSession>,
     pub(crate) review_load: Option<Arc<()>>,
@@ -240,7 +255,10 @@ pub struct Viewer {
     pub rows: Vec<Row>,
     pub collapsed: HashSet<usize>,
     pub active_file: Option<usize>,
-    pub(crate) tree_layout: u64,
+    pub(crate) document_layout: u64,
+    pub(crate) workspace_activation: u64,
+    pub(crate) mounted_revision: u64,
+    pub(crate) header_press: Option<(DocumentTarget, crate::image_preview::Location)>,
     pub(crate) search_index: Arc<Index>,
     pub(crate) syntax: highlighting::Highlighting,
     pub(crate) incoming: Option<loading::IncomingTree>,
@@ -275,6 +293,7 @@ pub struct Viewer {
     pub resize_start: Option<(Pixels, Pixels)>,
     pub panel_focus: FocusHandle,
     pub notes_button_focus: FocusHandle,
+    pub(crate) fold_focus: FocusHandle,
     pub titlebar: crate::titlebar::Titlebar,
     return_focus: Option<FocusHandle>,
     pub focus: FocusHandle,
@@ -358,7 +377,13 @@ impl Viewer {
         let mut state = loaded.unwrap_or_default();
         if let Some(i) = &mut integration {
             state.shortcuts.enable(i.ui.command());
-            i.ui.attach(ReviewHost(cx.weak_entity()), cx);
+            i.ui.attach(
+                ReviewHost {
+                    viewer: cx.weak_entity(),
+                    picker: None,
+                },
+                cx,
+            );
         }
         let saved_repo = state.repo.clone();
         if let Some(checkout) = checkout {
@@ -419,8 +444,7 @@ impl Viewer {
             subscriptions.push(cx.observe_in(entity, window, |v: &mut Self, field, w, cx| {
                 if v.field_edits
                     .get_mut(&field.entity_id())
-                    .unwrap()
-                    .observe(&field, w, cx)
+                    .is_some_and(|edits| edits.observe(&field, w, cx))
                 {
                     cx.notify();
                 }
@@ -489,6 +513,12 @@ impl Viewer {
         subscriptions.push(cx.on_blur(&focus, window, |v: &mut Self, _, cx| {
             if v.selection_drag.take().is_some() {
                 cx.notify();
+            }
+        }));
+        // GPUI reports an empty focus path when the focused control is unmounted.
+        subscriptions.push(cx.on_focus_lost(window, |v: &mut Self, w, _| {
+            if v.picker.is_none() && v.shortcut_panel.is_none() && v.diff_menu.is_none() {
+                w.focus(&v.focus);
             }
         }));
         subscriptions.push(cx.observe_window_activation(window, |v: &mut Self, w, cx| {
@@ -579,6 +609,7 @@ impl Viewer {
             editing_card: ScrollAnchor::for_handle(notes_scroll),
             resolved_slide: Slide::filters(),
             resolved_height: px(0.),
+            note_revision: 0,
             note_transfers: HashMap::new(),
             note_exits: Vec::new(),
             note_sizes: HashMap::new(),
@@ -616,8 +647,10 @@ impl Viewer {
             shown: vec![],
             note_file: None,
             note_projection: None,
+            draft_reveal: None,
             tree: FileTree::default(),
             picker: None,
+            picker_session: 0,
             integration,
             session: None,
             review_load: None,
@@ -634,7 +667,10 @@ impl Viewer {
             rows: vec![],
             collapsed: HashSet::new(),
             active_file: None,
-            tree_layout: 0,
+            document_layout: 0,
+            workspace_activation: 0,
+            mounted_revision: 0,
+            header_press: None,
             search_index: Default::default(),
             syntax: Default::default(),
             incoming: None,
@@ -669,6 +705,7 @@ impl Viewer {
             resize_start: None,
             panel_focus: cx.focus_handle(),
             notes_button_focus: cx.focus_handle().tab_stop(true),
+            fold_focus: cx.focus_handle().tab_stop(true),
             titlebar: Default::default(),
             return_focus: None,
             focus,
@@ -786,6 +823,13 @@ impl Viewer {
         );
     }
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_with_budget(external::LOAD_TIMEOUT, cx);
+    }
+    pub(crate) fn refresh_with_budget(
+        &mut self,
+        external_budget: Duration,
+        cx: &mut Context<Self>,
+    ) {
         if self.state.repo.as_os_str().is_empty() {
             self.pick_repo(cx);
             return;
@@ -793,9 +837,11 @@ impl Viewer {
         if self.pending.is_some() || self.review_load.is_some() {
             return;
         }
+        // Invalidate pending clicks even if the refresh keeps the same commits.
+        self.note_revision += 1;
         self.branch_cache.invalidate();
         if let Some(session) = &self.session {
-            self.refresh_external(session.target.clone(), cx);
+            self.refresh_external(session.target.clone(), external_budget, cx);
             return;
         }
         self.reload_revisions(
@@ -843,8 +889,8 @@ impl Viewer {
         .then(|| self.opened_at.elapsed())
     }
     fn begin_comparison(&mut self, refresh: bool) {
+        self.invalidate_document();
         self.file_destination = None;
-        self.diff_menu = None;
         self.review_load = None;
         self.picker = None;
         for motion in &mut self.segment_motion {
@@ -1005,7 +1051,6 @@ impl Viewer {
                     }
                     Err(e) => {
                         if this.incoming.take().is_some() {
-                            this.diff_menu = None;
                             this.refresh_file_picker(cx);
                         }
                         this.schedule_highlights(cx);
@@ -1047,7 +1092,7 @@ impl Viewer {
         };
         let file_selection = (self.selection, self.selected_diff);
         self.files.diff_selection = Default::default();
-        self.diff_menu = None;
+        self.mounted_revision += 1;
         if !self.files.enabled
             || (self.review.head != review.head || self.review.root != review.root)
         {
@@ -1065,15 +1110,12 @@ impl Viewer {
         self.schedule_histories(cx);
         self.reset_note_layout();
         self.state.repo = self.review.root.clone();
-        self.draft = None;
-        self.inline_draft = None;
         self.selected_diff = None;
         self.selection = None;
         self.selection_drag = None;
         self.selection_point.set(None);
         self.reveal_line = None;
-        self.note_projection = None;
-        self.search_projection = None;
+        self.reset_reveals();
         self.active_file = None;
         if self.files.enabled {
             (self.selection, self.selected_diff) = file_selection;
@@ -1081,6 +1123,12 @@ impl Viewer {
         self.rows.clear();
         self.sync_snapshot(cx);
         self.anchors();
+        if let Some(mapped) = &mapped {
+            self.refresh_note_draft(Some(mapped));
+        } else {
+            self.draft = None;
+            self.inline_draft = None;
+        }
         let selected = self.incoming.as_ref().and_then(|tree| tree.selected);
         if selected.is_none()
             && let Some(position) = &viewport
@@ -1094,7 +1142,7 @@ impl Viewer {
                 self.tree = FileTree::default();
             }
             self.review_paths = loading::review_paths(&self.review);
-            self.refilter(cx);
+            self.refilter_for(FilterChange::NewComparison, cx);
         }
         if let Some(file) =
             selected.filter(|file| !self.files.enabled && self.shown.binary_search(file).is_ok())
@@ -1112,6 +1160,8 @@ impl Viewer {
         }
     }
     pub fn anchors(&mut self) {
+        // Reindexing includes imports, which can replace notes without changing the count.
+        self.note_revision += 1;
         self.anchors = self
             .state
             .notes
@@ -1135,7 +1185,7 @@ impl Viewer {
                 self.filter_error.clear();
                 self.state.include = include.to_string();
                 self.state.exclude = exclude.to_string();
-                self.apply_filter(filter, cx);
+                self.apply_filter(filter, FilterChange::Preferences, cx);
                 let delay = cx.background_executor().timer(Duration::from_millis(250));
                 self.filter_save = Some(cx.spawn(async move |view, cx| {
                     delay.await;
@@ -1149,18 +1199,25 @@ impl Viewer {
         }
     }
     pub fn refilter(&mut self, cx: &mut Context<Self>) {
+        self.refilter_for(FilterChange::Preferences, cx);
+    }
+    fn refilter_for(&mut self, change: FilterChange, cx: &mut Context<Self>) {
         match Filter::new(&self.state) {
-            Ok(filter) => self.apply_filter(filter, cx),
+            Ok(filter) => self.apply_filter(filter, change, cx),
             Err(e) => {
                 self.filter_error = e.to_string();
                 cx.notify();
             }
         }
     }
-    fn apply_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+    fn reset_reveals(&mut self) {
         self.note_file = None;
         self.note_projection = None;
+        self.draft_reveal = None;
         self.search_projection = None;
+    }
+    fn apply_filter(&mut self, filter: Filter, change: FilterChange, cx: &mut Context<Self>) {
+        self.reset_reveals();
         self.filter_incoming(&filter);
         (self.shown, self.hidden_indentation) =
             loading::filtered_files(&self.review, &self.reviewed, &self.state, &filter);
@@ -1185,10 +1242,14 @@ impl Viewer {
             self.blame = None;
         }
         self.update_sidebar();
-        self.display_filtered(cx);
+        self.display_filtered(change, cx);
     }
 
-    fn display_filtered(&mut self, cx: &mut Context<Self>) {
+    fn display_filtered(&mut self, change: FilterChange, cx: &mut Context<Self>) {
+        self.sync_draft_reveal(change);
+        if let Some((file, first, last)) = self.inline_draft {
+            self.reveal_original(file, first..last + 1);
+        }
         self.rebuild();
         self.queue_highlights(cx);
         if !self.files.enabled {
@@ -1200,17 +1261,6 @@ impl Viewer {
         self.state.show_whitespace = !self.state.show_whitespace;
         self.whitespace_slide.set(self.state.show_whitespace);
         self.refilter(cx);
-        // A live composer must keep its anchor while switching the comparison.
-        if let Some((file, first, last)) = self.inline_draft
-            && let Some((_, note)) = &self.draft
-            && self.update_note_projection(file, note.side, first..last + 1)
-        {
-            self.note_file = Some(file);
-            self.reveal_original(file, first..last + 1);
-            self.update_sidebar();
-            self.rebuild();
-            self.search(&self.ui.find.read(cx).value(), false, cx);
-        }
         self.save();
     }
     pub fn toggle_reviewed(&mut self, file: usize, cx: &mut Context<Self>) {
@@ -1244,17 +1294,25 @@ impl Viewer {
         self.tree.reveal(fi, &self.review.files[fi].path);
     }
 
+    fn displays_diff_file(&self, file: usize) -> bool {
+        self.note_file == Some(file) || self.shown.binary_search(&file).is_ok()
+    }
+
     pub fn follow_file(&mut self, file: usize, cx: &mut Context<Self>) {
-        if !self.files.enabled
-            && self.active_file != Some(file)
-            && (self.shown.contains(&file) || self.note_file == Some(file))
-        {
+        if !self.files.enabled && self.active_file != Some(file) && self.displays_diff_file(file) {
             self.active_file = Some(file);
             self.schedule_highlights(cx);
             self.reveal_in_tree(file);
             cx.notify();
         }
     }
+    fn new_picker(&mut self, focus: Option<FocusHandle>) -> FilePicker {
+        self.picker_session += 1;
+        let mut picker = FilePicker::new(focus);
+        picker.version.session = self.picker_session;
+        picker
+    }
+
     pub fn open_picker(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.is_loading(LoadTrigger::Repository) && !self.incoming_tree_ready(self.mode()) {
             return;
@@ -1270,7 +1328,7 @@ impl Viewer {
             self.dismiss_picker(w, cx);
         }
         if self.picker.is_none() {
-            self.picker = Some(FilePicker::new(w.focused(cx)));
+            self.picker = Some(self.new_picker(w.focused(cx)));
             self.match_picker("", cx);
             self.set_field(self.ui.quick.clone(), "", w, cx);
         }
@@ -1351,20 +1409,17 @@ impl Viewer {
         }
         changed
     }
-    fn update_note_projection(
-        &mut self,
-        file: usize,
+    fn projects_note(&self, (file, first, last): Anchor) -> bool {
+        self.note_projection.as_ref().is_some_and(|projection| {
+            projection.file == file && projection.range == (first..last + 1)
+        })
+    }
+    fn note_projection_for(
+        &self,
+        (file, first, last): Anchor,
         side: Side,
-        range: std::ops::Range<usize>,
-    ) -> bool {
-        if self
-            .note_projection
-            .as_ref()
-            .is_some_and(|note| note.file == file && note.range == range)
-        {
-            return false;
-        }
-        let changed = self.note_projection.take().is_some();
+    ) -> Option<RangeProjection> {
+        let range = first..last + 1;
         let f = &self.review.files[file];
         if !self.state.show_whitespace
             && f.compact
@@ -1374,10 +1429,36 @@ impl Viewer {
             let diff =
                 crate::whitespace::WhitespaceDiff::with_reveal(f, std::slice::from_ref(&range))
                     .unwrap_or_default();
-            self.note_projection = Some(RangeProjection { file, range, diff });
-            return true;
+            return Some(RangeProjection { file, range, diff });
         }
-        changed
+        None
+    }
+    fn update_note_projection(&mut self, anchor: Anchor, side: Side) -> bool {
+        if self.projects_note(anchor) {
+            return false;
+        }
+        let projection = self.note_projection_for(anchor, side);
+        if self.note_projection.is_none() && projection.is_none() {
+            return false;
+        }
+        self.replace_note_projection(projection);
+        true
+    }
+    fn replace_note_projection(
+        &mut self,
+        projection: Option<RangeProjection>,
+    ) -> Option<RangeProjection> {
+        let previous = std::mem::replace(&mut self.note_projection, projection);
+        // Find merges its range with the note range only when both use the same file.
+        if let Some(search) = &self.search_projection
+            && previous
+                .iter()
+                .chain(&self.note_projection)
+                .any(|p| p.file == search.file)
+        {
+            self.refresh_search_projection();
+        }
+        previous
     }
     fn append_file_rows(&self, file: usize, rows: &mut Vec<Row>) {
         let f = &self.review.files[file];
@@ -1434,7 +1515,23 @@ impl Viewer {
         }
         rows.push(Row::End(file));
     }
+    fn clear_hidden_diff_selection(&mut self) {
+        let hidden = |file| !self.displays_diff_file(file);
+        if self.files.enabled {
+            let saved = self.files.diff_selection;
+            if saved.whole.is_some_and(hidden) || saved.range.is_some_and(|(a, _)| hidden(a.file)) {
+                self.files.diff_selection = Default::default();
+            }
+        } else if self.selected_diff.is_some_and(hidden)
+            || self.selection.is_some_and(|(a, _)| hidden(a.file))
+        {
+            self.selected_diff = None;
+            self.selection = None;
+        }
+    }
+
     pub fn rebuild(&mut self) {
+        self.clear_hidden_diff_selection();
         self.update_rows(None);
     }
 
@@ -1444,7 +1541,7 @@ impl Viewer {
 
     fn update_rows(&mut self, changed_file: Option<usize>) {
         self.cancel_definition();
-        self.tree_layout += 1;
+        self.invalidate_document();
         self.hover.reset();
         if !self.files.enabled {
             self.center_match = None;
@@ -1469,7 +1566,7 @@ impl Viewer {
         });
         let mut rows = Vec::new();
         if let Some(file) = changed_file {
-            if self.shown.binary_search(&file).is_ok() || self.note_file == Some(file) {
+            if self.displays_diff_file(file) {
                 self.append_file_rows(file, &mut rows);
             }
         } else {
@@ -1527,9 +1624,11 @@ impl Viewer {
     }
     pub fn go_to_note(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.cancel_definition();
-        let Some((file, first, last)) = self.anchors.get(index).copied().flatten() else {
+        let Some(anchor @ (file, first, last)) = self.anchors.get(index).copied().flatten() else {
             return;
         };
+        // Explicit navigation takes ownership even when the draft already revealed this file.
+        self.draft_reveal = None;
         let previous = self.note_file.replace(file);
         self.queue_highlights(cx);
         let file_set_changed = previous != Some(file)
@@ -1538,8 +1637,7 @@ impl Viewer {
             self.update_sidebar();
         }
         let mut expanded = self.collapsed.remove(&file);
-        let projection_changed =
-            self.update_note_projection(file, self.state.notes[index].side, first..last + 1);
+        let projection_changed = self.update_note_projection(anchor, self.state.notes[index].side);
         expanded |= self.reveal_original(file, first..last + 1);
         expanded |= projection_changed;
         if file_set_changed || expanded {
@@ -1573,7 +1671,7 @@ impl Viewer {
     ) {
         self.cancel_definition();
         self.center_match = None;
-        if !self.shown.contains(&fi) && self.note_file != Some(fi) {
+        if !self.displays_diff_file(fi) {
             self.warn("This file is hidden by the active filters.", cx);
             return;
         }
@@ -1609,7 +1707,12 @@ impl Viewer {
     ) {
         let top = self.scroll.logical_scroll_top();
         let at_gap = self.rows.get(top.item_ix) == Some(&Row::Gap(fi, id));
-        let gap = &mut self.gaps_mut(fi)[id];
+        let Some(gap) = self.gaps_mut(fi).get_mut(id) else {
+            return;
+        };
+        if gap.hidden.is_empty() {
+            return;
+        }
         let first = gap.hidden.start;
         gap.expand(from);
         let removed = gap.hidden.is_empty();
@@ -1827,15 +1930,12 @@ impl Viewer {
                         .join("\n"),
                 )
             } else {
+                self.review.files.get(file)?;
                 Some(self.diff_text(file))
             };
         }
         let range = self.selection?;
-        let file = if self.files.enabled {
-            self.files.text()?
-        } else {
-            self.review.files.get(range.0.file)?
-        };
+        let file = self.code_file(range.0.file)?;
         crate::selection::selected_text(&file.lines, range)
     }
     fn visible_line_ids(&self, file: usize) -> Vec<usize> {
@@ -1941,6 +2041,14 @@ impl Viewer {
         })
         .detach()
     }
+    pub(crate) fn can_edit_notes(&self) -> bool {
+        !self.files.enabled
+            && !self.is_loading(LoadTrigger::Refresh)
+            && !self.is_loading(LoadTrigger::Repository)
+            && self.incoming.is_none()
+            && self.review_load.is_none()
+    }
+
     pub fn begin_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(range) = self.selection {
             self.begin_range_note(range, w, cx);
@@ -1952,7 +2060,9 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(note) = Note::from_range(&self.review, a, b) {
+        if self.can_edit_notes()
+            && let Some(note) = Note::from_range(&self.review, a, b)
+        {
             let anchor = (a.file, a.line.min(b.line), a.line.max(b.line));
             self.start_draft(None, note, Some(anchor), w, cx);
         }
@@ -1964,8 +2074,15 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let anchor = if inline { self.anchors[index] } else { None };
-        self.start_draft(Some(index), self.state.notes[index].clone(), anchor, w, cx);
+        if !self.can_edit_notes() {
+            return;
+        }
+        let Some((note, &location)) = self.state.notes.get(index).zip(self.anchors.get(index))
+        else {
+            return;
+        };
+        let anchor = if inline { location } else { None };
+        self.start_draft(Some(index), note.clone(), anchor, w, cx);
         if anchor.is_none() {
             self.editing_card.scroll_to(w, cx);
         }
@@ -1986,16 +2103,14 @@ impl Viewer {
         self.ui.note_scroll.set_offset(Point::default());
         self.set_field(self.ui.note.clone(), note.comment.clone(), w, cx);
         let update_diff = self.inline_draft.is_some() || anchor.is_some();
-        if let Some((file, _, _)) = anchor {
-            self.previews.show_text(file);
-        }
         self.inline_draft = anchor;
+        self.note_revision += 1;
         self.draft = Some((index, note));
         self.selected_diff = None;
         self.selection = None;
         self.selection_drag = None;
         if update_diff {
-            self.rebuild();
+            self.rebuild_notes(cx);
         }
         if let Some((fi, _, _)) = anchor
             && let Some(ix) = self.rows.iter().position(|r| *r == Row::Draft(fi))
@@ -2013,12 +2128,16 @@ impl Viewer {
             &self.focus
         });
     }
-    pub fn cancel_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.focus_after_note_edit(w);
+    fn discard_note_draft(&mut self, cx: &mut Context<Self>) {
+        self.note_revision += 1;
         self.draft = None;
         if self.inline_draft.take().is_some() {
-            self.rebuild();
+            self.rebuild_notes(cx);
         }
+    }
+    pub fn cancel_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.focus_after_note_edit(w);
+        self.discard_note_draft(cx);
         cx.notify();
     }
     pub fn resolve_note(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -2045,11 +2164,14 @@ impl Viewer {
     }
     fn notes_changed(&mut self, cx: &mut Context<Self>) {
         self.anchors();
-        self.rebuild();
+        self.rebuild_notes(cx);
         self.save();
         cx.notify();
     }
     pub fn save_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit_notes() || self.draft.is_none() {
+            return;
+        }
         let comment = self.ui.note.read(cx).value().trim().to_owned();
         if comment.is_empty() {
             self.warn("Enter a review note first.", cx);
@@ -2108,10 +2230,12 @@ impl Viewer {
         cx.notify()
     }
     pub fn open_file(&mut self, fi: usize, cx: &mut Context<Self>) {
-        let f = &self.review.files[fi];
+        let Some(f) = self.review.files.get(fi) else {
+            return;
+        };
         let selected = self.selection.map(|(p, _)| p).filter(|p| p.file == fi);
         let line = selected
-            .and_then(|p| p.side.number(&f.lines[p.line]))
+            .and_then(|p| p.side.number(f.lines.get(p.line)?))
             .unwrap_or(1);
         let target = crate::editor::EditorTarget::from_review(
             &self.review,
@@ -2159,8 +2283,15 @@ impl Viewer {
         .detach();
     }
 
-    pub(crate) fn open_editor_choice(&mut self, snapshot: bool, cx: &mut Context<Self>) {
-        if let Some((choice, line)) = self.editor_warning.take() {
+    pub(crate) fn open_editor_choice(
+        &mut self,
+        request: usize,
+        snapshot: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor_request == request
+            && let Some((choice, line)) = self.editor_warning.take()
+        {
             self.open_path(
                 if snapshot {
                     choice.snapshot

@@ -1,4 +1,4 @@
-use super::{Instant, Results, Slide, Viewer};
+use super::{Instant, LoadTrigger, Results, Slide, Viewer};
 use crate::{blame::SelectedLine, snapshot::Selection};
 
 const SLIDE_DISTANCE: f32 = 30.;
@@ -120,7 +120,63 @@ impl WorkspaceTransition {
     }
 }
 
+// Mouse listeners live on GPUI's last painted frame. A row number only
+// identifies content within the document and layout that produced it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DocumentTarget {
+    mode: WorkspaceMode,
+    activation: u64,
+    layout: u64,
+    tab: Option<(crate::snapshot::TabId, u64)>,
+}
+
+impl DocumentTarget {
+    pub(crate) fn workspace_current(self, view: &Viewer) -> bool {
+        self.mode == view.mode()
+            && self.activation == view.workspace_activation
+            && !view.is_loading(LoadTrigger::Repository)
+    }
+
+    pub(crate) fn current(self, view: &Viewer) -> bool {
+        self == view.document_target(view.mode())
+            && !view.is_loading(LoadTrigger::Repository)
+            && (self.mode == WorkspaceMode::File || view.incoming.is_none())
+    }
+
+    pub(crate) fn file(self, view: &Viewer, file: usize) -> Option<&crate::git::File> {
+        if !self.current(view) {
+            return None;
+        }
+        view.code_file(file)
+    }
+
+    pub(crate) fn line(self, view: &Viewer, pos: crate::store::Pos) -> Option<&crate::git::Line> {
+        let line = self.file(view, pos.file)?.lines.get(pos.line)?;
+        pos.side.number(line)?;
+        Some(line)
+    }
+}
+
 impl Viewer {
+    pub(crate) fn document_target(&self, mode: WorkspaceMode) -> DocumentTarget {
+        DocumentTarget {
+            mode,
+            activation: self.workspace_activation,
+            layout: self.document_layout,
+            tab: match mode {
+                WorkspaceMode::File => self.files.tab().map(|t| (t.id, self.files.generation)),
+                WorkspaceMode::Diff => None,
+            },
+        }
+    }
+
+    pub(super) fn invalidate_document(&mut self) {
+        self.document_layout += 1;
+        self.header_press = None;
+        self.selection_drag = None;
+        self.selection_point.set(None);
+    }
+
     pub(crate) fn mode(&self) -> WorkspaceMode {
         if self.files.enabled {
             WorkspaceMode::File

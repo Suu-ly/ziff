@@ -6,7 +6,13 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-pub(crate) enum TabEvent {
+pub(crate) struct TabEvent {
+    pub activation: u64,
+    pub action: TabAction,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TabAction {
     Activate(TabId),
     Promote(TabId),
     Close(TabId),
@@ -38,6 +44,7 @@ impl TabHeader {
 }
 
 pub(crate) struct FileTabStrip {
+    activation: u64,
     tabs: Vec<TabHeader>,
     active: Option<usize>,
     preview: Option<TabId>,
@@ -54,6 +61,7 @@ impl EventEmitter<TabEvent> for FileTabStrip {}
 impl FileTabStrip {
     pub(crate) fn new(colors: Palette, cx: &mut Context<Self>) -> Self {
         Self {
+            activation: 0,
             tabs: Vec::new(),
             active: None,
             preview: None,
@@ -64,6 +72,11 @@ impl FileTabStrip {
             #[cfg(test)]
             render_count: 0,
         }
+    }
+
+    pub(crate) fn set_activation(&mut self, activation: u64, cx: &mut Context<Self>) {
+        self.activation = activation;
+        cx.notify();
     }
 
     pub(crate) fn set_colors(&mut self, colors: Palette, cx: &mut Context<Self>) {
@@ -114,7 +127,7 @@ impl Render for FileTabStrip {
             .overflow_hidden()
             .child(
                 row()
-                    .id("file-tabs")
+                    .id(("file-tabs", self.activation))
                     .track_focus(&self.focus)
                     .track_scroll(handle)
                     .w_full()
@@ -196,6 +209,7 @@ impl FileTabStrip {
         w: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let activation = self.activation;
         let id = tab.id;
         let hint = tab.hint.clone();
         let p = self.colors;
@@ -218,7 +232,10 @@ impl FileTabStrip {
             .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Close tab").build(w, cx))
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.stop_propagation();
-                cx.emit(TabEvent::Close(id));
+                cx.emit(TabEvent {
+                    activation,
+                    action: TabAction::Close(id),
+                });
             }));
         row()
             .id(("source-tab", id.0))
@@ -242,11 +259,12 @@ impl FileTabStrip {
             .child(close)
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx))
             .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
-                cx.emit(if event.click_count() > 1 {
-                    TabEvent::Promote(id)
+                let action = if event.click_count() > 1 {
+                    TabAction::Promote(id)
                 } else {
-                    TabEvent::Activate(id)
-                });
+                    TabAction::Activate(id)
+                };
+                cx.emit(TabEvent { activation, action });
             }))
     }
 }

@@ -162,26 +162,43 @@ impl Viewer {
         }
         let changed = self.search_projection.take().is_some();
         let f = &self.review.files[file];
-        if !self
-            .projection(file)
-            .is_some_and(|d| d.original_range_needed(range.clone(), side, &f.lines))
+        // Remember the hit even if a temporary draft projection already exposes it.
+        if self.state.show_whitespace
+            || !f
+                .compact
+                .as_ref()
+                .is_some_and(|d| d.original_range_needed(range.clone(), side, &f.lines))
         {
             return changed;
         }
-        let mut ranges = vec![range.clone()];
-        if let Some(note) = &self.note_projection
-            && note.file == file
-        {
-            ranges.push(note.range.clone());
-        }
-        let diff = crate::whitespace::WhitespaceDiff::with_reveal(f, &ranges).unwrap_or_default();
-        self.search_projection = Some(RangeProjection { file, range, diff });
+        self.search_projection = Some(RangeProjection {
+            file,
+            range,
+            diff: None,
+        });
+        self.refresh_search_projection();
         if let Some((anchor, first, last)) = self.inline_draft
             && anchor == file
         {
             self.reveal_original(file, first..last + 1);
         }
         true
+    }
+    pub(super) fn refresh_search_projection(&mut self) {
+        let Some(search) = &mut self.search_projection else {
+            return;
+        };
+        let mut ranges = vec![search.range.clone()];
+        if let Some(note) = &self.note_projection
+            && note.file == search.file
+        {
+            ranges.push(note.range.clone());
+        }
+        search.diff = crate::whitespace::WhitespaceDiff::with_reveal(
+            &self.review.files[search.file],
+            &ranges,
+        )
+        .unwrap_or_default();
     }
     pub fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         if !self.search_pending && !self.hits.is_empty() {

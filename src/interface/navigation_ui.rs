@@ -2,6 +2,64 @@ use super::picker_text::{MessageStyle, PickerText};
 use super::*;
 use crate::navigation::{Entry, PickerLayout, TREE_ROW_HEIGHT};
 
+use std::{path::Path, rc::Rc};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct TreeSource {
+    pub mode: WorkspaceMode,
+    activation: u64,
+    revision: TreeRevision,
+    listing: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TreeRevision {
+    Mounted(u64),
+    Incoming(usize),
+}
+
+impl TreeSource {
+    pub(super) fn current(self, viewer: &Viewer) -> bool {
+        self == viewer.tree_source(viewer.mode())
+            && (matches!(self.revision, TreeRevision::Incoming(_))
+                || !viewer.is_loading(LoadTrigger::Repository))
+    }
+
+    fn directory_current(self, viewer: &Viewer, row: usize, folder: &Path, expanded: bool) -> bool {
+        self.current(viewer)
+            && matches!(
+                viewer.tree_for(self.mode).rows().get(row).map(|r| &r.entry),
+                Some(Entry::Directory { path, expanded: current, .. })
+                    if path == folder && *current == expanded
+            )
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct TreeFile {
+    pub source: TreeSource,
+    pub index: usize,
+    pub path: Rc<Path>,
+}
+
+impl TreeFile {
+    pub(super) fn current(&self, viewer: &Viewer) -> bool {
+        let mode = self.source.mode;
+        if !self.source.current(viewer) || viewer.tree_for(mode).visible_row(self.index).is_none() {
+            return false;
+        }
+        let path = match mode {
+            WorkspaceMode::Diff => viewer.tree_review().files.get(self.index).map(|f| &f.path),
+            WorkspaceMode::File => viewer
+                .sidebar_snapshot()
+                .entries()
+                .get(self.index)
+                .map(|e| &e.path),
+        };
+        path.is_some_and(|p| p == &*self.path)
+    }
+}
+
 const INDENT: f32 = 8.;
 // Each virtual row owns just its segments. Skip the parts covered by the
 // row highlight while keeping the other branches visible on tree hover.
@@ -48,6 +106,26 @@ impl Viewer {
         .inset_0()
     }
 
+    fn tree_source(&self, mode: WorkspaceMode) -> TreeSource {
+        // A refresh can start and finish without replacing the mounted tree.
+        let revision = match &self.incoming {
+            Some(next) if mode == WorkspaceMode::Diff || next.snapshot.is_some() => {
+                TreeRevision::Incoming(self.comparison_id())
+            }
+            _ => TreeRevision::Mounted(self.mounted_revision),
+        };
+        TreeSource {
+            mode,
+            activation: self.workspace_activation,
+            revision,
+            listing: if mode == WorkspaceMode::File {
+                self.sidebar_snapshot().generation
+            } else {
+                0
+            },
+        }
+    }
+
     pub(super) fn file_tree(
         &self,
         mode: WorkspaceMode,
@@ -57,13 +135,13 @@ impl Viewer {
         if mode != self.mode() {
             return self.outgoing_tree(mode, w, cx).into_any_element();
         }
+        let source = self.tree_source(mode);
         let mut list = gpui_component::v_virtual_list(
             cx.entity(),
-            if mode == WorkspaceMode::File {
-                "snapshot-tree"
-            } else {
-                "changed-file-tree"
-            },
+            SharedString::from(format!(
+                "tree-{mode:?}-{}-{:?}-{}",
+                source.activation, source.revision, source.listing
+            )),
             self.tree_for(mode).row_sizes.clone(),
             move |v, range, w, cx| range.map(|ix| v.tree_item(mode, ix, w, cx)).collect(),
         )
@@ -233,6 +311,7 @@ impl Viewer {
         w: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let source = self.tree_source(mode);
         let tree_row = &self.tree_for(mode).rows()[ix];
         let p = self.colors;
         let active = match &tree_row.entry {
@@ -278,6 +357,7 @@ impl Viewer {
                 counts,
             } => {
                 let folder = path.clone();
+                let was_expanded = *expanded;
                 let hint = path.to_string_lossy().into_owned();
                 let style = TextStyle {
                     color: rgb(p.dim).into(),
@@ -319,6 +399,9 @@ impl Viewer {
                         gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
                     })
                     .on_click(cx.listener(move |v, _, _, cx| {
+                        if !source.directory_current(v, ix, &folder, was_expanded) {
+                            return;
+                        }
                         if v.files.enabled {
                             v.sidebar_snapshot_mut().tree.toggle(&folder);
                         } else if let Some(next) = &mut v.incoming {
@@ -334,12 +417,16 @@ impl Viewer {
                 let fi = *fi;
                 if mode == WorkspaceMode::File {
                     let entry = &self.sidebar_snapshot().entries()[fi];
-                    let path = entry.path.clone();
-                    let hint = path.display().to_string();
+                    let target = TreeFile {
+                        source,
+                        index: fi,
+                        path: Rc::from(entry.path.as_path()),
+                    };
+                    let hint = entry.path.display().to_string();
                     return base
                         .id(("tracked", fi))
                         .debug_selector(|| format!("tracked-{fi}"))
-                        .capture_any_mouse_down(self.tree_secondary_click(mode, fi, cx))
+                        .capture_any_mouse_down(self.tree_secondary_click(target.clone(), cx))
                         .child(
                             name_column.child(
                                 branch
@@ -357,8 +444,11 @@ impl Viewer {
                             gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
                         })
                         .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
+                            if !target.current(v) {
+                                return;
+                            }
                             v.open_snapshot_from(
-                                &path,
+                                &target.path,
                                 if e.modifiers().shift || e.click_count() > 1 {
                                     crate::snapshot::OpenMode::Permanent
                                 } else {
@@ -372,12 +462,15 @@ impl Viewer {
                         .into_any_element();
                 }
                 let f = &self.tree_review().files[fi];
-                let generation = self.comparison_id();
-                let path = f.path.clone();
+                let target = TreeFile {
+                    source,
+                    index: fi,
+                    path: Rc::from(f.path.as_path()),
+                };
                 let hint = paths_tooltip(f);
                 base.id(("file", fi))
                     .debug_selector(|| format!("sidebar-{fi}"))
-                    .capture_any_mouse_down(self.tree_secondary_click(mode, fi, cx))
+                    .capture_any_mouse_down(self.tree_secondary_click(target.clone(), cx))
                     .child(
                         name_column.child(
                             branch
@@ -416,12 +509,7 @@ impl Viewer {
                         gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
                     })
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        if v.comparison_id() == generation
-                            && v.tree_review()
-                                .files
-                                .get(fi)
-                                .is_some_and(|file| file.path == path)
-                        {
+                        if target.current(v) {
                             v.select_tree_file(fi, SelectionOrigin::TreeClick, cx)
                         }
                     }))
@@ -447,6 +535,8 @@ impl Viewer {
                 .element()
         };
         let picker = self.picker.as_ref().unwrap();
+        let version = picker.version;
+        let source = (picker.kind == PickerKind::Files).then(|| self.tree_source(self.mode()));
         let id = picker.results[ix];
         let p = self.colors;
         let (prefix, contents) = match picker.kind {
@@ -645,7 +735,15 @@ impl Viewer {
                         .build(w, cx)
                     })
                 })
-                .on_click(cx.listener(move |v, _, w, cx| v.choose_result(id, w, cx))),
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    if source.is_none_or(|s| s.current(v))
+                        && v.picker
+                            .as_ref()
+                            .is_some_and(|p| p.version == version && p.results.get(ix) == Some(&id))
+                    {
+                        v.choose_result(id, w, cx);
+                    }
+                })),
         )
     }
     fn picker_results(
@@ -656,6 +754,7 @@ impl Viewer {
         cx: &Context<Self>,
     ) -> Div {
         let picker = self.picker.as_ref().expect("open picker");
+        let version = picker.version;
         let visible = picker.prepare_viewport(layout);
         // The end gaps scroll with the rows. Position each visible row from
         // the same origin to avoid cumulative rounding during scale-in.
@@ -673,7 +772,9 @@ impl Viewer {
             }))
             .when(matches!(picker.kind, PickerKind::Commit(_)), |list| {
                 list.on_children_prepainted(cx.processor(move |v, _, _, cx| {
-                    v.load_visible_counts(visible.clone(), cx);
+                    if v.picker.as_ref().is_some_and(|p| p.version == version) {
+                        v.load_visible_counts(visible.clone(), cx);
+                    }
                 }))
             });
         column()
@@ -683,11 +784,11 @@ impl Viewer {
             .flex_shrink_0()
             .child(
                 column()
-                    .id("picker-results")
+                    .id(("picker-results", version.session))
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&picker.scroll)
-                    .child(content),
+                    .child(content.id(("picker-page", version.results))),
             )
             .child(scrollbar::area("picker-bar", &picker.scroll, self.colors))
     }
@@ -712,6 +813,7 @@ impl Viewer {
         let picker = self.picker.as_ref().expect("open picker");
         let p = self.colors;
         let kind = picker.kind;
+        let session = picker.version.session;
         let external = (kind == PickerKind::External).then(|| {
             self.integration
                 .as_ref()
@@ -834,7 +936,17 @@ impl Viewer {
             viewport: list_height * entrance.scale,
         };
         let title = external.map_or("", |ui| ui.command().label);
-        let popup = popup_surface("quick-picker", p)
+        // Integrations can add their own submit button. Give those controls the
+        // same lifetime as the choices they submit, including a new input value.
+        let popup_id = if external.is_some() {
+            ElementId::from(SharedString::from(format!(
+                "review-picker-{session}-{}",
+                picker.version.results
+            )))
+        } else {
+            ElementId::from(("quick-picker", session))
+        };
+        let popup = popup_surface(popup_id, p)
             .debug_selector(move || {
                 match kind {
                     PickerKind::Branch(_) => "Branch picker",
@@ -847,13 +959,14 @@ impl Viewer {
             .key_context("FilePicker")
             .w(width * entrance.scale)
             .h(height * entrance.scale)
-            .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+            .capture_key_down(cx.listener(move |v, e: &KeyDownEvent, w, cx| {
                 if v.review_busy() {
                     w.prevent_default();
                     cx.stop_propagation();
                     return;
                 }
-                let Some(picker) = v.picker.as_mut() else {
+                let Some(picker) = v.picker.as_mut().filter(|p| p.version.session == session)
+                else {
                     return;
                 };
                 match e.keystroke.key.as_str() {
@@ -891,7 +1004,10 @@ impl Viewer {
         });
         let popup = if let Some(ui) = external {
             ui.modal(crate::integration::ReviewModal {
-                host: crate::integration::ReviewHost(cx.weak_entity()),
+                host: crate::integration::ReviewHost {
+                    viewer: cx.weak_entity(),
+                    picker: Some(picker.version),
+                },
                 colors: p,
                 surface: popup,
                 input: self.picker_input(field, w, cx),
@@ -954,7 +1070,11 @@ impl Viewer {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, event: &MouseDownEvent, w, cx| {
-                    if v.review_busy() {
+                    if v.review_busy()
+                        || v.picker
+                            .as_ref()
+                            .is_none_or(|p| p.version.session != session)
+                    {
                         w.prevent_default();
                         cx.stop_propagation();
                         return;

@@ -7,6 +7,8 @@ use std::{cell::Cell, rc::Rc};
 use unicode_linebreak::linebreaks;
 
 struct ProseSelection {
+    viewer: WeakEntity<Viewer>,
+    generation: u64,
     anchor: usize,
     caret: usize,
     focus: FocusHandle,
@@ -14,6 +16,13 @@ struct ProseSelection {
 }
 
 impl ProseSelection {
+    fn current(&self, cx: &App) -> bool {
+        self.viewer.upgrade().is_some_and(|view| {
+            let hover = &view.read(cx).hover;
+            hover.generation == self.generation && !hover.content.is_empty()
+        })
+    }
+
     fn range(&self) -> Range<usize> {
         self.anchor.min(self.caret)..self.anchor.max(self.caret)
     }
@@ -80,12 +89,16 @@ impl Viewer {
         scale: f32,
         scroll: ScrollHandle,
         w: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let id = self.hover.generation as usize;
+        let generation = self.hover.generation;
+        let viewer = cx.weak_entity();
+        let id = generation as usize;
         let selection = w.use_keyed_state(("hover-selection", id), cx, |w, cx| {
             let focus = cx.focus_handle();
             ProseSelection {
+                viewer,
+                generation,
                 anchor: 0,
                 caret: 0,
                 capture: selection_scroll::DragCapture::new(&focus, w, cx),
@@ -144,16 +157,26 @@ impl Viewer {
                                     .when(*left, |s| s.rounded_l(dp(3.)))
                                     .when(*right, |s| s.rounded_r(dp(3.)))
                             });
-                        selectable(rect, &selection, link.as_deref(), hit)
+                        return selectable(
+                            rect,
+                            &selection,
+                            link.as_deref().map(|url| (start, url)),
+                            hit,
+                        );
                     }
                 }
+                .into_any_element()
             }));
         if let Some(copy) = layout.text.get(selected.clone()).filter(|s| !s.is_empty()) {
             let copy = copy.to_owned();
             body = body
-                .on_action(move |_: &gpui_component::input::Copy, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                })
+                .on_action(
+                    cx.listener(move |v, _: &gpui_component::input::Copy, _, cx| {
+                        if v.hover.generation == generation {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                        }
+                    }),
+                )
                 .on_action(|_: &MenuCopy, w, cx| {
                     w.dispatch_action(Box::new(gpui_component::input::Copy), cx)
                 });
@@ -173,6 +196,9 @@ impl Viewer {
                     layout.paint(at, scale, selected, p, w, cx);
                     let moving = selection.clone();
                     selection.read(cx).capture.listen(w, move |pointer, cx| {
+                        if !moving.read(cx).current(cx) {
+                            return;
+                        }
                         // Keep the panel open when the pointer crosses its boundary.
                         cx.stop_propagation();
                         let viewport = scroll.bounds();
@@ -395,14 +421,17 @@ impl Viewer {
 fn selectable(
     rect: Div,
     selection: &Entity<ProseSelection>,
-    link: Option<&str>,
+    link: Option<(usize, &str)>,
     index_at: impl Fn(Point<Pixels>) -> usize + 'static,
-) -> Div {
+) -> AnyElement {
     let down = selection.clone();
-    let mut fragment = rect
+    let fragment = rect
         .cursor_text()
         .on_mouse_down(MouseButton::Left, move |event, w, cx| {
             down.update(cx, |s, cx| {
+                if !s.current(cx) {
+                    return;
+                }
                 s.capture.start();
                 s.anchor = index_at(event.position);
                 s.caret = s.anchor;
@@ -410,19 +439,21 @@ fn selectable(
                 cx.notify();
             });
         });
-    if let Some(url) = link {
-        let url = url.to_owned();
-        let state = selection.clone();
-        fragment = fragment
-            .cursor_pointer()
-            .on_mouse_up(MouseButton::Left, move |_, w, cx| {
-                let s = state.read(cx);
-                if s.focus.is_focused(w) && s.range().is_empty() {
-                    cx.open_url(&url);
-                }
-            });
-    }
+    let Some((start, url)) = link else {
+        return fragment.into_any_element();
+    };
+    let url = url.to_owned();
+    let state = selection.clone();
     fragment
+        .id(("hover-link", start))
+        .cursor_pointer()
+        .on_click(move |_, w, cx| {
+            let s = state.read(cx);
+            if s.current(cx) && s.focus.is_focused(w) && s.range().is_empty() {
+                cx.open_url(&url);
+            }
+        })
+        .into_any_element()
 }
 
 #[cfg(test)]

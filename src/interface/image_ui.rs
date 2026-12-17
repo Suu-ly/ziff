@@ -25,29 +25,28 @@ impl Viewer {
                     .build(w, cx)
                 });
         }
-        icon_button(id, action, glyph, false, p, cx, move |v, _, cx| {
+        let button = icon_control(id, action, glyph, false, p);
+        self.header_control(Location::Diff(file), button, cx, move |v, cx| {
             v.set_svg_mode(file, to_preview, cx);
         })
         .debug_selector(move || format!("svg-{name}-{file}"))
     }
 
-    pub(super) fn file_svg_toggle(&self, text: bool, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn file_svg_toggle(
+        &self,
+        tab: crate::snapshot::TabId,
+        text: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let (action, icon) = if text {
             ("Show SVG preview", Symbol::Svg)
         } else {
             ("Show SVG text", Symbol::AlignLeft)
         };
-        icon_button(
-            "file-svg-toggle",
-            action,
-            icon,
-            false,
-            self.colors,
-            cx,
-            move |v, _, cx| {
-                v.set_file_svg_text(!text, cx);
-            },
-        )
+        let button = icon_control("file-svg-toggle", action, icon, false, self.colors);
+        self.header_control(Location::Tab(tab), button, cx, move |v, cx| {
+            v.set_file_svg_text(!text, cx);
+        })
     }
 
     pub(super) fn playback_button<H: ParentElement>(
@@ -69,9 +68,12 @@ impl Viewer {
             Location::Diff(file) => ("diff-playback", file),
             Location::Tab(tab) => ("file-playback", tab.0),
         };
+        let button = icon_control(id, action, icon, false, self.colors);
         header.child(
-            icon_button(id, action, icon, false, self.colors, cx, move |v, _, cx| {
-                v.previews.toggle(location, cx.background_executor().now());
+            self.header_control(location, button, cx, move |v, cx| {
+                if v.previews.playback(location, pair) == Some(paused) {
+                    v.previews.toggle(location, cx.background_executor().now());
+                }
             })
             .tab_stop(matches!(location, Location::Tab(_)) == self.files.enabled),
         )

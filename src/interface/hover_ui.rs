@@ -68,7 +68,8 @@ impl Viewer {
             pointer: self.hover.anchor,
             margin: self.state.zoom.px(4.),
         };
-        let key = ("hover-surface", self.hover.generation as usize);
+        let generation = self.hover.generation;
+        let key = ("hover-surface", generation as usize);
         let (placement, scroll) = w.with_global_id(key.into(), |id, w| {
             w.with_element_state(id, |previous, w| {
                 let surface = frame.surface(previous, entrance.scale, w);
@@ -76,40 +77,41 @@ impl Viewer {
             })
         });
         let body = self.hover_body(layout, entrance.scale, scroll.clone(), w, cx);
-        let card =
-            column()
-                .relative()
-                .id("semantic-hover")
-                .debug_selector(|| "Symbol information".into())
-                .w(extent.width * entrance.scale)
-                .h(extent.height * entrance.scale)
-                .overflow_hidden()
-                .rounded(dp(12.))
-                .bg(rgb(p.bg))
-                .border(px(entrance.scale))
-                .border_color(rgb(p.border))
-                .text_color(rgb(p.code_text))
-                .shadow_lg()
-                .occlude()
-                .on_mouse_move(cx.listener(|v, event: &MouseMoveEvent, _, _| {
+        let card = column()
+            .relative()
+            .id("semantic-hover")
+            .debug_selector(|| "Symbol information".into())
+            .w(extent.width * entrance.scale)
+            .h(extent.height * entrance.scale)
+            .overflow_hidden()
+            .rounded(dp(12.))
+            .bg(rgb(p.bg))
+            .border(px(entrance.scale))
+            .border_color(rgb(p.border))
+            .text_color(rgb(p.code_text))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_move(cx.listener(move |v, event: &MouseMoveEvent, _, _| {
+                if v.hover.generation == generation {
                     v.hover.track_pointer(event.position)
-                }))
-                .child(
-                    column()
-                        .id("hover-scroller")
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&scroll)
-                        .debug_selector(|| "Hover viewport".into())
-                        .child(
-                            column()
-                                .debug_selector(|| "Hover content".into())
-                                .flex_shrink_0()
-                                .p_3()
-                                .child(body),
-                        ),
-                )
-                .child(scrollbar::area("hover-bar", &scroll, p));
+                }
+            }))
+            .child(
+                column()
+                    .id("hover-scroller")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .debug_selector(|| "Hover viewport".into())
+                    .child(
+                        column()
+                            .debug_selector(|| "Hover content".into())
+                            .flex_shrink_0()
+                            .p_3()
+                            .child(body),
+                    ),
+            )
+            .child(scrollbar::area("hover-bar", &scroll, p));
         entrance.panel(card, placement)
     }
 
@@ -120,6 +122,7 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.colors;
+        let generation = self.hover.generation;
         let scroll = w
             .use_keyed_state(
                 ("definition-scroll", self.hover.generation as usize),
@@ -136,7 +139,7 @@ impl Viewer {
             .max_h(dp(240.))
             .child(
                 column()
-                    .id("definition-scroller")
+                    .id(("definition-scroller", generation))
                     .min_h_0()
                     .track_scroll(&scroll)
                     .overflow_y_scroll()
@@ -164,7 +167,12 @@ impl Viewer {
                                             .build(w, cx)
                                     })
                                     .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.open_definition(target.clone(), w, cx)
+                                        if v.hover.generation == generation
+                                            && v.definition_choices().and_then(|items| items.get(i))
+                                                == Some(&target)
+                                        {
+                                            v.open_definition(target.clone(), w, cx);
+                                        }
                                     }))
                             })),
                     ),
@@ -176,8 +184,10 @@ impl Viewer {
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|v, _, _, cx| {
-                    v.dismiss_hover(cx);
+                cx.listener(move |v, _, _, cx| {
+                    if v.hover.generation == generation {
+                        v.dismiss_hover(cx);
+                    }
                     cx.stop_propagation();
                 }),
             )

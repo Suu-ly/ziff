@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.4.0 — 2026-12-17
+
+### Review drafts
+
+- Refresh keeps your draft visible and pauses editing while the diff loads. You can cancel the draft or resume editing if the refresh fails.
+- Drafts follow moved lines and renamed files when Ziff can uniquely match the selection and its context. If the match is ambiguous, Ziff discards the draft and leaves the saved note intact.
+- Changing filters keeps the file and whitespace changes you’re editing visible until you save or cancel. You can also edit notes on hidden files in the Notes panel.
+
+### Mouse and keyboard
+
+- A click started before a refresh, tab switch or menu update can no longer act on a different note, file or menu item.
+- Fold controls and SVG preview toggles keep keyboard focus when the view updates.
+
 ## 1.3.0 — 2026-12-16
 
 ### Review notes

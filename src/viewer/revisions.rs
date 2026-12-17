@@ -229,7 +229,7 @@ impl Viewer {
             return;
         }
         self.open_swatches = None;
-        let mut picker = FilePicker::new(Some(self.segment_focus[segment].clone()));
+        let mut picker = self.new_picker(Some(self.segment_focus[segment].clone()));
         picker.kind = kind;
         let field = match kind {
             PickerKind::Branch(_) => {
@@ -455,10 +455,13 @@ impl Viewer {
         if picker.loading_counts {
             return;
         }
-        let workset: Vec<_> = picker.results[range]
+        let Some(visible) = picker.results.get(range) else {
+            return;
+        };
+        let workset: Vec<_> = visible
             .iter()
             .filter(|id| !picker.counts.contains_key(id))
-            .map(|&id| (id, picker.commits[id].clone()))
+            .filter_map(|&id| Some((id, picker.commits.get(id)?.clone())))
             .collect();
         if workset.is_empty() {
             return;
@@ -512,11 +515,21 @@ impl Viewer {
                 return;
             }
             PickerKind::Files => {
-                self.choose_file(id, w, cx);
+                let available = if self.files.enabled {
+                    self.sidebar_snapshot().entries().get(id).is_some()
+                } else {
+                    self.tree_review().files.get(id).is_some()
+                        && self.tree_files().binary_search(&id).is_ok()
+                };
+                if available {
+                    self.choose_file(id, w, cx);
+                }
                 return;
             }
             PickerKind::Branch(side) => {
-                let selected = &picker.branches[id];
+                let Some(selected) = picker.branches.get(id) else {
+                    return;
+                };
                 let same_remote = side.remote_head(&self.review).is_some()
                     && side.is_current_branch(&self.review, selected);
                 if !same_remote {
@@ -536,6 +549,9 @@ impl Viewer {
                 side.set_pin(&mut pins, None);
             }
             PickerKind::Commit(side) => {
+                if id >= picker.commits.len() {
+                    return;
+                }
                 let choice = picker.commit_choice(id);
                 if self.session.is_some()
                     && choice.pinned_sha.is_none()

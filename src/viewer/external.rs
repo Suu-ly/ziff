@@ -2,7 +2,7 @@ use super::*;
 use crate::integration::{self, Operation, Request, ReviewProvider, SessionChange, Target};
 use anyhow::{Result, ensure};
 
-const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const TIMED_OUT: &str =
     "Loading the review timed out after 15 seconds. Check your network and retry.";
 
@@ -144,7 +144,7 @@ impl Viewer {
             self.dismiss_picker(w, cx);
             self.open_swatches = None;
             self.review_load = None;
-            let mut picker = FilePicker::new(w.focused(cx));
+            let mut picker = self.new_picker(w.focused(cx));
             picker.kind = PickerKind::External;
             self.picker = Some(picker);
             self.set_field(self.ui.quick.clone(), "", w, cx);
@@ -163,6 +163,9 @@ impl Viewer {
             .as_ref()
             .filter(|p| p.kind == PickerKind::External)?;
         if picker.requests.is_empty() {
+            if choice.is_some() {
+                return None;
+            }
             let input = self.ui.quick.read(cx).value();
             self.integration.as_ref()?.provider.validate(&input).ok()?;
             Some(Link::Input(input.to_string()))
@@ -204,14 +207,19 @@ impl Viewer {
         );
     }
 
-    pub(super) fn refresh_external(&mut self, target: Target, cx: &mut Context<Self>) {
+    pub(super) fn refresh_external(
+        &mut self,
+        target: Target,
+        budget: Duration,
+        cx: &mut Context<Self>,
+    ) {
         self.load_external(
             Load {
                 link: Link::Request(target),
                 checkout: self.review.root.clone(),
                 chosen: false,
                 refresh: true,
-                budget: LOAD_TIMEOUT,
+                budget,
             },
             cx,
         );
@@ -416,8 +424,6 @@ impl Viewer {
             }
             w.focus(&self.focus);
         }
-        let draft = if refresh { self.draft.take() } else { None };
-        let was_inline = self.inline_draft.is_some();
         integration::import_notes(&mut self.state, notes);
         self.copied.clear();
         if unchanged {
@@ -429,7 +435,8 @@ impl Viewer {
             self.schedule_histories(cx);
             self.reset_note_layout();
             self.anchors();
-            self.rebuild();
+            self.refresh_note_draft(None);
+            self.rebuild_notes(cx);
             cx.background_spawn(async move {
                 drop((review.files, index));
             })
@@ -441,9 +448,6 @@ impl Viewer {
             self.session = Some(session);
             self.install_comparison(review, mapped, cx);
         }
-        if let Some(draft) = draft {
-            self.restore_review_draft(draft, was_inline, w, cx);
-        }
         self.save();
         if comments_missing {
             self.warn(
@@ -452,32 +456,5 @@ impl Viewer {
             );
         }
         cx.notify();
-    }
-
-    // The input entity retains unsaved text. A new reply can shift imported
-    // slots and a new version can move the original selection to another file.
-    fn restore_review_draft(
-        &mut self,
-        mut draft: (Option<usize>, Note),
-        was_inline: bool,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(origin) = &draft.1.origin
-            && let Some((slot, note)) = self
-                .state
-                .notes
-                .iter()
-                .enumerate()
-                .find(|(_, n)| n.origin.as_ref().is_some_and(|o| o.id == origin.id))
-        {
-            draft = (Some(slot), note.clone());
-        }
-        self.inline_draft = was_inline.then(|| draft.1.locate(&self.review)).flatten();
-        self.draft = Some(draft);
-        if self.inline_draft.is_none() && self.page != Page::Notes {
-            self.open_panel(Page::Notes, w, cx);
-        }
-        self.rebuild();
     }
 }

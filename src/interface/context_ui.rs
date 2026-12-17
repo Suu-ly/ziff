@@ -5,6 +5,7 @@ use crate::whitespace::{Cells, WhitespaceDiff};
 
 #[derive(Clone, Copy)]
 pub(super) struct DiffLocation {
+    pub document: DocumentTarget,
     pub file: usize,
     pub side: Side,
     /// Original patch indices for the visible row. Headers have neither.
@@ -12,8 +13,9 @@ pub(super) struct DiffLocation {
 }
 
 impl DiffLocation {
-    pub(super) fn header(file: usize, status: char) -> Self {
+    pub(super) fn header(view: &Viewer, file: usize, status: char) -> Self {
         Self {
+            document: view.document_target(WorkspaceMode::Diff),
             file,
             side: if status == 'D' {
                 Side::Base
@@ -45,6 +47,7 @@ impl DiffLocation {
                 .filter(|_| self.side == Side::Source)
                 .and_then(|layout| {
                     viewer.code_word_at(
+                        self.document,
                         Pos {
                             file: self.file,
                             side: self.side,
@@ -56,14 +59,23 @@ impl DiffLocation {
                     )
                 })
                 .filter(|word| viewer.can_define(*word, cx));
-            viewer.open_diff_menu(target, MenuOrigin::Document(word), position, w, cx);
+            viewer.open_diff_menu(
+                target,
+                MenuOrigin::Document(self.document, word),
+                position,
+                w,
+                cx,
+            );
         })
     }
 
     fn document_target(self, viewer: &Viewer) -> Option<MenuTarget> {
+        let file = self.document.file(viewer, self.file)?;
+        for index in [self.cells.0, self.cells.1].into_iter().flatten() {
+            file.lines.get(index)?;
+        }
         let review = &viewer.review;
         if viewer.files.enabled {
-            let file = viewer.files.text()?;
             let line = self
                 .cells
                 .1
@@ -71,7 +83,6 @@ impl DiffLocation {
                 .unwrap_or(1);
             return Some(MenuTarget::source(review, &file.path, line));
         }
-        let file = review.files.get(self.file)?;
         Some(self.diff_target(review, file, viewer.projection(self.file)))
     }
 
@@ -130,7 +141,7 @@ fn paired_source_line(
             Some(diff) => diff.split.get(i)?.1,
             None => *file.paired.get(i)?,
         };
-        file.lines[cells.1?].new
+        file.lines.get(cells.1?)?.new
     };
     (0..count).find_map(|distance| {
         source(at + distance).or_else(|| at.checked_sub(distance).and_then(source))
@@ -167,8 +178,17 @@ impl MenuTarget {
 }
 
 enum MenuOrigin {
-    Document(Option<CodeWord>),
-    Tree,
+    Document(DocumentTarget, Option<CodeWord>),
+    Tree(navigation_ui::TreeFile),
+}
+
+impl MenuOrigin {
+    fn current(&self, view: &Viewer) -> bool {
+        match self {
+            Self::Document(document, _) => document.current(view),
+            Self::Tree(file) => file.current(view),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,7 +205,7 @@ enum Item {
 pub(crate) struct DiffMenu {
     pub(crate) target: EditorTarget,
     file_view: Option<FileDestination>,
-    word: Option<CodeWord>,
+    origin: MenuOrigin,
     items: Vec<Item>,
     position: Point<Pixels>,
     text: Option<String>,
@@ -196,16 +216,16 @@ pub(crate) struct DiffMenu {
 }
 
 impl DiffMenu {
-    fn enabled(&self, item: Item) -> bool {
-        item != Item::Note || self.note_range.is_some()
+    fn enabled(&self, item: Item, can_edit_notes: bool) -> bool {
+        item != Item::Note || (can_edit_notes && self.note_range.is_some())
     }
 
-    fn navigate(&mut self, delta: isize) {
+    fn navigate(&mut self, delta: isize, can_edit_notes: bool) {
         let items = &self.items;
         loop {
             self.selected =
                 (self.selected as isize + delta).rem_euclid(items.len() as isize) as usize;
-            if self.enabled(items[self.selected]) {
+            if self.enabled(items[self.selected], can_edit_notes) {
                 break;
             }
         }
@@ -215,22 +235,21 @@ impl DiffMenu {
 impl Viewer {
     pub(super) fn tree_secondary_click(
         &self,
-        mode: WorkspaceMode,
-        index: usize,
+        file: navigation_ui::TreeFile,
         cx: &Context<Self>,
     ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
-        let generation = self.comparison_id();
         secondary_click(cx, move |viewer, position, w, cx| {
-            if viewer.mode() != mode || viewer.comparison_id() != generation {
+            if !file.current(viewer) {
                 return;
             }
-            let target = match mode {
+            let index = file.index;
+            let target = match file.source.mode {
                 WorkspaceMode::Diff => {
                     let review = viewer.tree_review();
                     let Some(file) = review.files.get(index) else {
                         return;
                     };
-                    DiffLocation::header(index, file.status).diff_target(review, file, None)
+                    DiffLocation::header(viewer, index, file.status).diff_target(review, file, None)
                 }
                 WorkspaceMode::File => {
                     let Some(entry) = viewer.sidebar_snapshot().entries().get(index) else {
@@ -244,7 +263,7 @@ impl Viewer {
                     MenuTarget::source(review, &entry.path, 1)
                 }
             };
-            viewer.open_diff_menu(target, MenuOrigin::Tree, position, w, cx);
+            viewer.open_diff_menu(target, MenuOrigin::Tree(file.clone()), position, w, cx);
         })
     }
 
@@ -256,9 +275,11 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (word, text) = match origin {
-            MenuOrigin::Document(word) => (word, self.selected_code().filter(|s| !s.is_empty())),
-            MenuOrigin::Tree => (None, None),
+        let (word, text) = match &origin {
+            MenuOrigin::Document(_, word) => {
+                (*word, self.selected_code().filter(|s| !s.is_empty()))
+            }
+            MenuOrigin::Tree(_) => (None, None),
         };
         let note_range = if text.is_none() || self.files.enabled {
             None
@@ -290,7 +311,7 @@ impl Viewer {
         self.cancel_definition();
         self.hover.reset();
         self.diff_menu = Some(DiffMenu {
-            word,
+            origin,
             target: target.editor,
             file_view: target.file_view,
             items,
@@ -303,6 +324,17 @@ impl Viewer {
         });
         w.focus(&focus);
         cx.notify();
+    }
+
+    pub(super) fn dismiss_stale_menu(&mut self, w: &mut Window) {
+        if let Some(menu) = &self.diff_menu
+            && !menu.origin.current(self)
+        {
+            if menu.focus.is_focused(w) {
+                w.focus(&self.focus);
+            }
+            self.diff_menu = None;
+        }
     }
 
     fn take_diff_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Option<DiffMenu> {
@@ -320,9 +352,15 @@ impl Viewer {
         let Some(menu) = self.take_diff_menu(w, cx) else {
             return;
         };
+        if !menu.origin.current(self)
+            || !menu.items.contains(&item)
+            || !menu.enabled(item, self.can_edit_notes())
+        {
+            return;
+        }
         match item {
             Item::Definition => {
-                if let Some(word) = menu.word {
+                if let MenuOrigin::Document(_, Some(word)) = menu.origin {
                     self.go_to_word(word, menu.position, w, cx);
                 }
             }
@@ -358,8 +396,10 @@ impl Viewer {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let p = self.colors;
+        let keys = menu.focus.clone();
+        let backdrop = menu.focus.clone();
         let panel = column()
-            .id("diff-context-menu")
+            .id(&menu.focus)
             .debug_selector(|| "Diff context menu".into())
             .track_focus(&menu.focus)
             .w(dp(240.))
@@ -369,13 +409,18 @@ impl Viewer {
             .bg(rgb(p.layer))
             .shadow_lg()
             .occlude()
-            .capture_key_down(cx.listener(|v, event: &KeyDownEvent, w, cx| {
-                let Some(menu) = &mut v.diff_menu else { return };
+            .capture_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
+                let can_edit_notes = v.can_edit_notes();
+                let Some(menu) = v.diff_menu.as_mut().filter(|menu| menu.focus == keys) else {
+                    return;
+                };
                 match event.keystroke.key.as_str() {
-                    "down" => menu.navigate(1),
-                    "up" => menu.navigate(-1),
+                    "down" => menu.navigate(1, can_edit_notes),
+                    "up" => menu.navigate(-1, can_edit_notes),
                     "enter" | "space" => {
-                        let item = menu.items[menu.selected];
+                        let Some(&item) = menu.items.get(menu.selected) else {
+                            return;
+                        };
                         v.perform_menu_item(item, w, cx);
                     }
                     "escape" => {
@@ -402,7 +447,9 @@ impl Viewer {
                     Item::Copy => "⌘C".into(),
                     _ => String::new(),
                 };
-                let enabled = menu.enabled(item);
+                let enabled = menu.enabled(item, self.can_edit_notes());
+                let hover = menu.focus.clone();
+                let click = menu.focus.clone();
                 row()
                     .id(("context-item", i))
                     .debug_selector(move || format!("Context {title}"))
@@ -419,24 +466,32 @@ impl Viewer {
                             .debug_selector(move || format!("Shortcut {hint}")),
                     )
                     .when(!enabled, |r| {
-                        r.tooltip(|w, cx| {
-                            gpui_component::tooltip::Tooltip::new(
-                                "Select a range on one side to add a note",
-                            )
-                            .build(w, cx)
+                        let reason = if self.can_edit_notes() {
+                            "Select a range on one side to add a note"
+                        } else {
+                            "Wait for the refresh to finish to add a note"
+                        };
+                        r.tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(reason).build(w, cx)
                         })
                     })
                     .when(enabled, |r| {
                         r.cursor_pointer()
                             .on_hover(cx.listener(move |v, over, _, cx| {
-                                if *over && let Some(menu) = &mut v.diff_menu {
+                                if *over
+                                    && let Some(menu) = &mut v.diff_menu
+                                    && menu.focus == hover
+                                    && menu.items.get(i) == Some(&item)
+                                {
                                     menu.selected = i;
                                     cx.notify();
                                 }
                             }))
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 cx.stop_propagation();
-                                v.perform_menu_item(item, w, cx);
+                                if v.diff_menu.as_ref().is_some_and(|m| m.focus == click) {
+                                    v.perform_menu_item(item, w, cx);
+                                }
                             }))
                     })
             }));
@@ -448,8 +503,10 @@ impl Viewer {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .on_any_mouse_down(cx.listener(|v, _, w, cx| {
-                        v.take_diff_menu(w, cx);
+                    .on_any_mouse_down(cx.listener(move |v, _, w, cx| {
+                        if v.diff_menu.as_ref().is_some_and(|m| m.focus == backdrop) {
+                            v.take_diff_menu(w, cx);
+                        }
                         w.prevent_default();
                         cx.stop_propagation();
                     })),

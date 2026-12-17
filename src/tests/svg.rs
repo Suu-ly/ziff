@@ -520,3 +520,88 @@ fn svg_preview_retains_the_original_scroll_offset(cx: &mut gpui::TestAppContext)
     assert_eq!(before.item_ix, top(cx).item_ix);
     assert_eq!(before.offset_in_item, top(cx).offset_in_item);
 }
+
+#[gpui::test]
+fn obsolete_svg_text_cannot_start_a_selection_in_preview(cx: &mut gpui::TestAppContext) {
+    let repo = setup();
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.switch_view(true, w, cx);
+            v.open_snapshot_file(Path::new("a.svg"), OpenMode::Permanent, cx);
+        })
+    });
+    advance_animation(cx, WORKSPACE_MS);
+    click(cx, "Show SVG text");
+    let at = cx.debug_bounds("code-0-0-source").unwrap().center();
+    stale::before_event::<gpui::MouseDownEvent>(&view, cx, |v, _, cx| {
+        v.set_file_svg_text(false, cx)
+    });
+    cx.simulate_click(at, Default::default());
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.files.tab().unwrap().preview().is_some());
+        assert!(v.selection.is_none() && v.selection_drag.is_none() && v.blame.is_none());
+    });
+}
+
+#[gpui::test]
+fn diff_svg_toggle_keeps_its_keyboard_focus(cx: &mut gpui::TestAppContext) {
+    let repo = setup();
+    let (_data, view, cx) = open_view(&repo, cx);
+    click(cx, "svg-Text-0");
+    assert!(!cx.update(|_, cx| view.read(cx).previews.showing(0)));
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_, cx| view.read(cx).previews.showing(0)),
+        "Enter failed to toggle SVG back"
+    );
+}
+
+#[gpui::test]
+fn diff_svg_toggle_keeps_review_shortcuts_active(cx: &mut gpui::TestAppContext) {
+    let repo = setup();
+    let (_data, view, cx) = open_view(&repo, cx);
+    click(cx, "svg-Text-0");
+    cx.simulate_keystrokes("cmd-d");
+    assert!(
+        cx.update(|_, cx| view.read(cx).files.enabled),
+        "cmd-d did not switch to files"
+    );
+}
+
+#[gpui::test]
+fn hiding_a_focused_header_restores_viewer_focus_and_preserves_find_focus(
+    cx: &mut gpui::TestAppContext,
+) {
+    let repo = setup();
+    let (_data, view, cx) = open_view(&repo, cx);
+    click(cx, "svg-Text-0");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.exclude = "a.svg".into();
+            v.refilter(cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|w, cx| view.read(cx).focus.is_focused(w)));
+    cx.simulate_keystrokes("cmd-f");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.exclude.clear();
+            v.refilter(cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|w, cx| {
+        view.read(cx)
+            .ui
+            .find
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(w)
+    }));
+}

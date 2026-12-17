@@ -24,7 +24,152 @@ impl NoteExit {
     }
 }
 
+// Capture the updated revision, path and surrounding context for a new note.
+fn relocated_selection(review: &Review, note: &Note, (file, first, last): Anchor) -> Option<Note> {
+    let pos = |line, byte| Pos {
+        file,
+        side: note.side,
+        line,
+        byte,
+    };
+    // A selection of just the newline has equal display columns.
+    let end = if first == last && note.start_col == note.end_col {
+        review.files[file].lines[last].selection_end()
+    } else {
+        note.end_col
+    };
+    Note::from_range(review, pos(first, note.start_col), pos(last, end))
+}
+
 impl Viewer {
+    // Keep the input entity (including its undo history) alive. Only remap the
+    // draft that's still open when the comparison finishes, since Cancel can
+    // dismiss it while the worker is running.
+    pub(super) fn refresh_note_draft(&mut self, mapped: Option<&refresh::MappedRefresh>) {
+        let Some((index, note, anchor)) = self.refreshed_draft(mapped) else {
+            self.draft = None;
+            self.inline_draft = None;
+            return;
+        };
+        if self.inline_draft.is_some_and(|previous| previous != anchor) {
+            self.collapsed.remove(&anchor.0);
+        }
+        self.draft = Some((index, note));
+        self.inline_draft = self.inline_draft.map(|_| anchor);
+    }
+
+    fn refreshed_draft(
+        &self,
+        mapped: Option<&refresh::MappedRefresh>,
+    ) -> Option<(Option<usize>, Note, Anchor)> {
+        let (index, note) = self.draft.as_ref()?;
+        if !note.belongs(&self.review, self.session.as_ref()) {
+            return None;
+        }
+        let Some(index) = *index else {
+            let previous_file = self.inline_draft?.0;
+            let file = match mapped {
+                Some(mapping) => mapping.file_by_path(previous_file)?,
+                None => previous_file,
+            };
+            let anchor = note.locate_in_file(&self.review, file)?;
+            let relocated = relocated_selection(&self.review, note, anchor)?;
+            return Some((None, relocated, anchor));
+        };
+
+        // The provider can change both the slot and the path of a comment.
+        let index = match &note.origin {
+            Some(origin) => self
+                .state
+                .notes
+                .iter()
+                .position(|n| n.origin.as_ref().is_some_and(|o| o.id == origin.id))?,
+            None => index,
+        };
+        let current = self.state.notes.get(index)?;
+        let anchor = self.anchors.get(index).copied().flatten()?;
+        let hidden_by_resolution = self.inline_draft.is_none()
+            && !note.resolved
+            && current.resolved
+            && !self.resolved_slide.is_open();
+        if hidden_by_resolution || current.side != note.side {
+            return None;
+        }
+        let original = if note.origin.is_some() {
+            note.locate_in_file(&self.review, anchor.0)?
+        } else {
+            note.locate(&self.review)?
+        };
+        (original == anchor).then(|| (Some(index), current.clone(), anchor))
+    }
+
+    pub(super) fn rebuild_notes(&mut self, cx: &mut Context<Self>) {
+        let changed = self.sync_draft_reveal(FilterChange::Preferences);
+        if let Some((file, _, last)) = self.inline_draft {
+            // The editor follows the last line. Keep folds inside the selection intact.
+            self.reveal_original(file, last..last + 1);
+        }
+        self.rebuild();
+        if changed {
+            self.queue_highlights(cx);
+        }
+    }
+
+    // The filtered list (and hence the search results and totals) stays unchanged.
+    pub(super) fn sync_draft_reveal(&mut self, change: FilterChange) -> bool {
+        if self
+            .draft_reveal
+            .as_ref()
+            .is_some_and(|r| Some(r.anchor) == self.inline_draft)
+        {
+            return false;
+        }
+        let previous_file = self.note_file;
+        if let Some(reveal) = self.draft_reveal.take() {
+            self.note_file = reveal.previous_file;
+            self.replace_note_projection(reveal.previous_projection);
+        }
+        if let Some(anchor) = self.inline_draft {
+            self.prepare_inline_draft(anchor, change);
+        }
+        if previous_file == self.note_file {
+            return false;
+        }
+        if self
+            .active_file
+            .is_some_and(|file| !self.displays_diff_file(file))
+        {
+            self.active_file = self.note_file.or_else(|| self.shown.first().copied());
+        }
+        self.update_sidebar();
+        true
+    }
+
+    fn prepare_inline_draft(&mut self, anchor: Anchor, change: FilterChange) {
+        let (file, _, _) = anchor;
+        let hidden = self.shown.binary_search(&file).is_err();
+        if hidden && matches!(change, FilterChange::NewComparison) {
+            self.draft = None;
+            self.inline_draft = None;
+            return;
+        }
+        let Some((_, note)) = &self.draft else {
+            return;
+        };
+        if self.projects_note(anchor) {
+            return;
+        }
+        let projection = self.note_projection_for(anchor, note.side);
+        if projection.is_none() && (!hidden || self.note_file == Some(file)) {
+            return;
+        }
+        self.draft_reveal = Some(DraftReveal {
+            anchor,
+            previous_file: self.note_file.replace(file),
+            previous_projection: self.replace_note_projection(projection),
+        });
+    }
+
     pub(super) fn reset_note_layout(&mut self) {
         self.note_transfers.clear();
         self.note_exits.clear();

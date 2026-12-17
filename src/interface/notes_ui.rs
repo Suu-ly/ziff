@@ -41,6 +41,62 @@ impl PanelNote<'_> {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct NoteTarget {
+    document: DocumentTarget,
+    revision: u64,
+    inline: bool,
+}
+
+impl NoteTarget {
+    pub(super) fn new(viewer: &Viewer, inline: bool) -> Self {
+        Self {
+            document: viewer.document_target(WorkspaceMode::Diff),
+            revision: viewer.note_revision,
+            inline,
+        }
+    }
+
+    fn visible(self, viewer: &Viewer) -> bool {
+        self.revision == viewer.note_revision && (self.inline || viewer.page == Page::Notes)
+    }
+
+    fn current(self, viewer: &Viewer) -> bool {
+        if !self.visible(viewer) {
+            return false;
+        }
+        // The panel operates on saved notes even while a replacement diff loads.
+        if self.inline {
+            self.document.current(viewer)
+        } else {
+            self.document.workspace_current(viewer)
+        }
+    }
+
+    fn can_navigate(self, viewer: &Viewer) -> bool {
+        self.document.current(viewer) && viewer.can_edit_notes()
+    }
+
+    pub(super) fn editing(self, viewer: &Viewer) -> bool {
+        // The editor remains mounted over the incoming diff for cancellation.
+        self.visible(viewer)
+            && self.document == viewer.document_target(viewer.mode())
+            && !viewer.is_loading(LoadTrigger::Repository)
+            && viewer.draft.is_some()
+            && viewer.inline_draft.is_some() == self.inline
+    }
+
+    fn live(self, viewer: &Viewer, index: usize, resolved: bool) -> bool {
+        self.current(viewer)
+            && viewer
+                .state
+                .notes
+                .get(index)
+                .is_some_and(|note| note.resolved == resolved)
+            && viewer.anchors.get(index).is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
 enum NoteAction {
     Edit,
     Copy,
@@ -50,6 +106,19 @@ enum NoteAction {
 }
 
 impl NoteAction {
+    fn enabled(self, viewer: &Viewer, index: usize) -> bool {
+        match self {
+            Self::Copy | Self::Open => true,
+            Self::Edit => viewer.can_edit_notes(),
+            // Both operations discard an edit on the affected note. During
+            // refresh only Cancel may dismiss the read-only draft.
+            Self::Resolve | Self::Delete => {
+                viewer.can_edit_notes()
+                    || !matches!(&viewer.draft, Some((Some(i), _)) if *i == index)
+            }
+        }
+    }
+
     fn activate(
         self,
         viewer: &mut Viewer,
@@ -110,7 +179,9 @@ impl Viewer {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let p = self.colors;
-        let button = button_shape("annotate")
+        let document = self.document_target(WorkspaceMode::Diff);
+        let selection = self.selection;
+        let button = button_shape(("annotate", self.document_layout))
             .debug_selector(|| "Add note".into())
             .h(dp(34.))
             .px_3()
@@ -124,9 +195,15 @@ impl Viewer {
             .focus(move |s| s.border_color(rgb(p.text)))
             .child(Symbol::AddNote.icon(p.on_accent))
             .child(label("Add note", p.on_accent).font_weight(FontWeight::SEMIBOLD))
-            .on_click(cx.listener(|v, _, w, cx| {
+            .on_click(cx.listener(move |v, _, w, cx| {
                 cx.stop_propagation();
-                v.begin_note(w, cx)
+                if v.can_edit_notes()
+                    && document.current(v)
+                    && selection == v.selection
+                    && v.inline_draft.is_none()
+                {
+                    v.begin_note(w, cx)
+                }
             }));
         self.entrance("add-note-entry", w, cx)
             .panel(button, Placement::Selection(at))
@@ -180,6 +257,7 @@ impl Viewer {
         let resolved = section.unwrap_or(card.note.resolved);
         let interactive = card.interactive(resolved) && (section.is_some() || !self.files.enabled);
         let inline = section.is_none();
+        let target = NoteTarget::new(self, inline);
         let copied = card
             .exit
             .map_or_else(|| self.copied.contains_key(&Some(i)), |exit| exit.copied);
@@ -241,14 +319,25 @@ impl Viewer {
                             return None;
                         }
                         let selected = resolved && matches!(action, NoteAction::Resolve);
-                        Some(if interactive {
+                        let disabled = !target.current(self) || !action.enabled(self, i);
+                        Some(if interactive && !disabled {
                             icon_button((id, i), title, glyph, selected, p, cx, move |v, w, cx| {
-                                action.activate(v, i, inline, w, cx)
+                                if target.live(v, i, resolved) && action.enabled(v, i) {
+                                    action.activate(v, i, inline, w, cx)
+                                }
                             })
                             .into_any_element()
                         } else {
-                            // A shrinking copy has no hit targets or tab stops.
+                            // Keep spacing without adding a tab stop. A disabled action
+                            // must also prevent the parent card from navigating.
                             row()
+                                .when(interactive && disabled, |r| {
+                                    r.opacity(0.5)
+                                        .cursor(CursorStyle::Arrow)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                })
                                 .size(dp(ICON_BUTTON_SIZE))
                                 .justify_center()
                                 .rounded_full()
@@ -262,6 +351,7 @@ impl Viewer {
 
     pub(super) fn notes(&self, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.colors;
+        let target = NoteTarget::new(self, false);
         let mut notes = self.panel_notes().peekable();
         let virtualize = notes.clone().nth(32).is_some();
         let scroll = self.notes_scroll.offset().y;
@@ -282,7 +372,7 @@ impl Viewer {
                     },
                 ))
             })
-            .id("notes-page")
+            .id(("notes-page", self.note_revision))
             .track_scroll(&self.notes_scroll)
             .flex_1()
             .min_h_0()
@@ -298,7 +388,7 @@ impl Viewer {
             );
         }
 
-        let can_copy = notes.clone().any(|card| card.interactive(false));
+        let can_copy = target.current(self) && notes.clone().any(|card| card.interactive(false));
         let copied = can_copy && self.copied.contains_key(&None);
         let (hover_surface, hover_ink) = p.copy_hover();
         let copy = row()
@@ -326,7 +416,11 @@ impl Viewer {
                     .cursor_pointer()
                     .focus(move |s| s.border_color(rgb(p.accent)))
                     .hover(move |s| s.bg(rgb(hover_surface)))
-                    .on_click(cx.listener(|v, _, _, cx| v.copy_notes(None, cx)))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if target.current(v) {
+                            v.copy_notes(None, cx);
+                        }
+                    }))
             })
             .child(
                 if copied { Symbol::Check } else { Symbol::Copy }
@@ -404,7 +498,17 @@ impl Viewer {
         }
         let expanded = self.resolved_slide.is_open();
         let progress = self.resolved_slide.value();
-        let toggle = control("resolved-notes", false, p)
+        let toggle = if target.current(self) {
+            control("resolved-notes", false, p).on_click(cx.listener(move |v, _, _, cx| {
+                if target.current(v) {
+                    v.resolved_slide.set(!expanded);
+                    cx.notify();
+                }
+            }))
+        } else {
+            button_frame("resolved-notes").opacity(0.5)
+        };
+        let toggle = toggle
             .debug_selector(|| "Resolved notes".into())
             .justify_start()
             .gap_2()
@@ -418,11 +522,7 @@ impl Viewer {
             )
             .child(heading("Resolved notes").text_size(dp(14.)))
             .child(div().flex_1())
-            .child(label(resolved_count.to_string(), p.dim))
-            .on_click(cx.listener(move |v, _, _, cx| {
-                v.resolved_slide.set(!expanded);
-                cx.notify();
-            }));
+            .child(label(resolved_count.to_string(), p.dim));
         let disclosure = div()
             .relative()
             .w_full()
@@ -517,6 +617,7 @@ impl Viewer {
     ) -> Stateful<Div> {
         let i = card.index;
         let key = (i, resolved);
+        let revision = self.note_revision;
         let exiting = card.exit.is_some();
         let slot = match (exiting, resolved) {
             (false, false) => "open-slot",
@@ -542,7 +643,9 @@ impl Viewer {
                     .when(!exiting, |s| {
                         s.on_children_prepainted(cx.processor(
                             move |v, bounds: Vec<Bounds<Pixels>>, w, cx| {
-                                if let Some(slot) = bounds.first() {
+                                if v.note_revision == revision
+                                    && let Some(slot) = bounds.first()
+                                {
                                     v.measure_note(key, slot.size, w, cx);
                                 }
                             },
@@ -568,6 +671,7 @@ impl Viewer {
         } else {
             format!("Lines {a}–{b}")
         };
+        let target = NoteTarget::new(self, false);
         let interactive = item.interactive(resolved);
         let editing = interactive
             && self.inline_draft.is_none()
@@ -575,6 +679,8 @@ impl Viewer {
                 .draft
                 .as_ref()
                 .is_some_and(|(index, _)| *index == Some(i));
+        let linked = interactive && loc.is_some() && !editing;
+        let disabled = linked && !target.can_navigate(self);
         column()
             .id(("review-note", i))
             .when(interactive, |card| {
@@ -584,7 +690,7 @@ impl Viewer {
             .flex_shrink_0()
             .border_1()
             .border_color(transparent_black())
-            .when(interactive && loc.is_some() && !editing, |card| {
+            .when(linked && !disabled, |card| {
                 card.focusable()
                     .tab_stop(true)
                     .cursor_pointer()
@@ -592,7 +698,9 @@ impl Viewer {
                     .hover(move |s| s.bg(rgb(p.tint)))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         cx.stop_propagation();
-                        v.go_to_note(i, w, cx);
+                        if target.live(v, i, resolved) && target.can_navigate(v) {
+                            v.go_to_note(i, w, cx);
+                        }
                     }))
             })
             .p_3()
@@ -608,7 +716,7 @@ impl Viewer {
                         16.,
                     ))
                     .child(
-                        label(name.to_owned(), p.text)
+                        label(name.to_owned(), if disabled { p.dim } else { p.text })
                             .id(("note-title", i))
                             .debug_selector(|| name.to_owned())
                             .min_w_0()

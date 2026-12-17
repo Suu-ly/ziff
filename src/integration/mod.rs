@@ -136,20 +136,30 @@ pub trait IntegrationUi {
 }
 
 #[derive(Clone)]
-pub struct ReviewHost(pub(crate) WeakEntity<Viewer>);
+pub struct ReviewHost {
+    pub(crate) viewer: WeakEntity<Viewer>,
+    pub(crate) picker: Option<crate::navigation::PickerVersion>,
+}
 
 impl ReviewHost {
     pub fn submit(&self, choice: Option<usize>, cx: &mut App) {
-        let _ = self.0.update(cx, |v, cx| v.submit_review(choice, cx));
+        let _ = self.viewer.update(cx, |v, cx| {
+            if self
+                .picker
+                .is_none_or(|version| v.picker.as_ref().is_some_and(|p| p.version == version))
+            {
+                v.submit_review(choice, cx);
+            }
+        });
     }
     pub fn refresh(&self, cx: &mut App) {
-        let _ = self.0.update(cx, |v, cx| v.refresh(cx));
+        let _ = self.viewer.update(cx, |v, cx| v.refresh(cx));
     }
     pub fn notify(&self, cx: &mut App) {
-        cx.notify(self.0.entity_id());
+        cx.notify(self.viewer.entity_id());
     }
     pub fn warn(&self, message: String, cx: &mut App) {
-        let _ = self.0.update(cx, |v, cx| v.warn(message, cx));
+        let _ = self.viewer.update(cx, |v, cx| v.warn(message, cx));
     }
 }
 

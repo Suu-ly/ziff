@@ -762,6 +762,7 @@ fn find_seeds_only_from_selected_code_in_both_views(cx: &mut gpui::TestAppContex
         let line = cx.update(|_, cx| {
             view.read(cx)
                 .code_file(0)
+                .unwrap()
                 .lines
                 .iter()
                 .position(|l| l.new == Some(1))

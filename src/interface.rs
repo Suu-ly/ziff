@@ -1,3 +1,4 @@
+use crate::image_preview::Location;
 use crate::navigation::{PickerKind, RefSide};
 use crate::selection::{SelectionDrag, SelectionUnit};
 use crate::shortcuts::Command as Shortcut;
@@ -117,7 +118,7 @@ fn search_row() -> Div {
 pub fn column() -> Div {
     div().flex().flex_col()
 }
-fn popup_surface(id: &'static str, p: Palette) -> Stateful<Div> {
+fn popup_surface(id: impl Into<ElementId>, p: Palette) -> Stateful<Div> {
     column()
         .id(id)
         .overflow_hidden()
@@ -471,6 +472,20 @@ fn icon_button(
     cx: &Context<Viewer>,
     action: impl Fn(&mut Viewer, &mut Window, &mut Context<Viewer>) + 'static,
 ) -> Stateful<Div> {
+    icon_control(id, name, glyph, selected, p).on_click(cx.listener(move |v, _, w, cx| {
+        cx.stop_propagation();
+        action(v, w, cx);
+        cx.notify()
+    }))
+}
+
+fn icon_control(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    glyph: Symbol,
+    selected: bool,
+    p: Palette,
+) -> Stateful<Div> {
     let name = name.into();
     let tip = name.clone();
     control(id, selected, p)
@@ -484,11 +499,6 @@ fn icon_button(
                 .icon(if selected { p.accent } else { p.text })
                 .into_any_element(),
         })
-        .on_click(cx.listener(move |v, _, w, cx| {
-            cx.stop_propagation();
-            action(v, w, cx);
-            cx.notify()
-        }))
 }
 
 fn paths_tooltip(f: &crate::git::File) -> String {
@@ -1159,6 +1169,7 @@ impl Viewer {
     fn toolbar(&self, w: &Window, cx: &Context<Self>) -> Div {
         let p = self.colors;
         let switching = self.is_loading(LoadTrigger::Repository);
+        let document = self.document_target(WorkspaceMode::Diff);
         let displayed = crate::navigation::displayed_files(&self.shown, self.note_file);
         let folded = !switching
             && !displayed.is_empty()
@@ -1199,7 +1210,7 @@ impl Viewer {
             .when(!self.files.enabled, |bar| {
                 bar.child(
                     icon_button(
-                        "fold",
+                        ("fold", self.document_layout),
                         if folded { "Expand all" } else { "Collapse all" },
                         if folded {
                             Symbol::Expand
@@ -1210,7 +1221,7 @@ impl Viewer {
                         p,
                         cx,
                         move |v, _, _| {
-                            if switching {
+                            if switching || !document.current(v) {
                                 return;
                             }
                             if folded {
@@ -1229,6 +1240,9 @@ impl Viewer {
                             v.rebuild()
                         },
                     )
+                    // Rebuilding the rows invalidates a pending press, but the
+                    // keyboard focus stays on the toolbar control.
+                    .track_focus(&self.fold_focus)
                     .size(dp(TAB_HEIGHT)),
                 )
             })
@@ -1257,6 +1271,10 @@ impl Viewer {
                 };
                 s.rounded_t(dp(CARD_RADIUS))
                     .child(startup::diff(self.colors, ink, layout))
+                    .when(
+                        self.is_loading(LoadTrigger::Refresh) && self.inline_draft.is_some(),
+                        |s| s.relative().child(self.refresh_draft_overlay(cx)),
+                    )
             })
             .when(
                 skeleton.is_none() && self.rows.is_empty() && self.inline_draft.is_none(),
@@ -1303,6 +1321,7 @@ impl Viewer {
                 },
             )
             .when(show_rows, |s| {
+                let row_id = SharedString::from(format!("diff-row-{}", self.document_layout));
                 s.child(
                     column()
                         .relative()
@@ -1329,6 +1348,7 @@ impl Viewer {
                                                     let file = v.rows[ix].file();
                                                     r.on_any_mouse_down(
                                                         DiffLocation::header(
+                                                            v,
                                                             file,
                                                             v.review.files[file].status,
                                                         )
@@ -1336,7 +1356,12 @@ impl Viewer {
                                                     )
                                                 },
                                             )
-                                            .id(("diff-row", ix))
+                                            .id(match v.rows[ix] {
+                                                Row::Header(file) => {
+                                                    ElementId::from(("diff-header", file))
+                                                }
+                                                _ => ElementId::named_usize(row_id.clone(), ix),
+                                            })
                                             .debug_selector(|| format!("row-{ix}"))
                                             .into_any_element()
                                     }),
@@ -1628,6 +1653,43 @@ impl Viewer {
         }
     }
 
+    // GPUI retains focus and pending mouse presses by element ID. Headers
+    // survive layout changes, but a press belongs to the original document.
+    fn header_control(
+        &self,
+        location: Location,
+        button: Stateful<Div>,
+        cx: &Context<Self>,
+        action: impl Fn(&mut Viewer, &mut Context<Viewer>) + 'static,
+    ) -> Stateful<Div> {
+        let document = self.document_target(match location {
+            Location::Diff(_) => WorkspaceMode::Diff,
+            Location::Tab(_) => WorkspaceMode::File,
+        });
+        let target = (document, location);
+        button
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _, _, _| {
+                    v.header_press = Some(target);
+                }),
+            )
+            .on_click(cx.listener(move |v, event: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                if matches!(event, ClickEvent::Mouse(_)) && v.header_press.take() != Some(target) {
+                    return;
+                }
+                let valid = match location {
+                    Location::Diff(file) => document.file(v, file).is_some(),
+                    Location::Tab(_) => document.current(v),
+                };
+                if valid {
+                    action(v, cx);
+                    cx.notify();
+                }
+            }))
+    }
+
     pub(crate) fn file_header(
         &self,
         fi: usize,
@@ -1638,6 +1700,7 @@ impl Viewer {
         let p = self.colors;
         let base = div().flex().w_full().min_w_0();
         let closed = self.collapsed.contains(&fi);
+        let location = Location::Diff(fi);
         let hint = paths_tooltip(f);
         let style = TextStyle {
             color: rgb(p.text).into(),
@@ -1664,14 +1727,14 @@ impl Viewer {
         base.h(dp(HEADER_HEIGHT))
             .overflow_hidden()
             .id(("card-title", fi))
-            .capture_any_mouse_down(DiffLocation::header(fi, f.status).secondary_click(cx))
+            .capture_any_mouse_down(DiffLocation::header(self, fi, f.status).secondary_click(cx))
             .debug_selector(|| format!("card-title-{fi}"))
             .bg(rgb(p.layer))
             .rounded_t(dp(CARD_RADIUS))
             .when(closed, |s| s.rounded_b(dp(CARD_RADIUS)))
             .child(
                 row()
-                    .id(("header", fi))
+                    .id(("header", self.mounted_revision))
                     .w_full()
                     .min_w_0()
                     .pl_3()
@@ -1679,28 +1742,29 @@ impl Viewer {
                     .py(dp(DIFF_BAND_PADDING))
                     .gap_2()
                     .child(
-                        row()
-                            .id(("toggle-file", fi))
-                            .gap_2()
-                            .min_w_0()
-                            .flex_1()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.toggle_file(fi);
-                                cx.notify()
-                            }))
-                            .tooltip(move |w, cx| {
-                                gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
-                            })
-                            .child(
-                                if closed {
-                                    Symbol::Disclosure
-                                } else {
-                                    Symbol::Next
-                                }
-                                .icon(p.dim),
-                            )
-                            .child(identity),
+                        self.header_control(
+                            location,
+                            row()
+                                .id(("toggle-file", fi))
+                                .gap_2()
+                                .min_w_0()
+                                .flex_1()
+                                .cursor_pointer()
+                                .tooltip(move |w, cx| {
+                                    gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
+                                })
+                                .child(
+                                    if closed {
+                                        Symbol::Disclosure
+                                    } else {
+                                        Symbol::Next
+                                    }
+                                    .icon(p.dim),
+                                )
+                                .child(identity),
+                            cx,
+                            move |v, _| v.toggle_file(fi),
+                        ),
                     )
                     .child(self.review_checkbox(fi, cx).tab_stop(!self.files.enabled))
                     .when_some(self.previews.pair(fi).filter(|_| !closed), |r, pair| {
@@ -1716,27 +1780,29 @@ impl Viewer {
                         }
                     })
                     .child(
-                        self.editor_button(("open", fi), cx, move |v, cx| v.open_file(fi, cx))
-                            .tab_stop(!self.files.enabled)
-                            .debug_selector(move || format!("open-file-{fi}")),
+                        self.editor_button(("open", fi), location, cx, move |v, cx| {
+                            v.open_file(fi, cx)
+                        })
+                        .tab_stop(!self.files.enabled)
+                        .debug_selector(move || format!("open-file-{fi}")),
                     ),
             )
     }
     fn editor_button(
         &self,
         id: impl Into<ElementId>,
+        location: Location,
         cx: &Context<Self>,
         open: impl Fn(&mut Viewer, &mut Context<Viewer>) + 'static,
     ) -> Stateful<Div> {
-        icon_button(
+        let button = icon_control(
             id,
             format!("Open in {}", self.state.editor),
             Symbol::Open,
             false,
             self.colors,
-            cx,
-            move |v, _, cx| open(v, cx),
-        )
+        );
+        self.header_control(location, button, cx, open)
     }
 
     fn review_checkbox(&self, file: usize, cx: &Context<Self>) -> Stateful<Div> {
@@ -1747,7 +1813,7 @@ impl Viewer {
         } else {
             "Mark as reviewed"
         };
-        control(("review-file", file), false, p)
+        let button = control(("review-file", file), false, p)
             .size(dp(32.))
             .debug_selector(move || format!("review-file-{file}"))
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
@@ -1764,11 +1830,12 @@ impl Viewer {
                             self.check_started.get(&file).copied(),
                         ))
                     }),
-            )
-            .on_click(cx.listener(move |v, _, _, cx| {
-                cx.stop_propagation();
+            );
+        self.header_control(Location::Diff(file), button, cx, move |v, cx| {
+            if v.reviewed.contains(&file) == checked {
                 v.toggle_reviewed(file, cx);
-            }))
+            }
+        })
     }
 
     pub(crate) fn diff_row(&self, ix: usize, w: &Window, cx: &Context<Self>) -> Div {
@@ -1790,6 +1857,7 @@ impl Viewer {
                 let gap = &self
                     .projection(fi)
                     .map_or(f.gaps.as_slice(), |diff| &diff.gaps)[id];
+                let document = self.document_target(WorkspaceMode::Diff);
                 let remaining = gap.hidden.len();
                 let count = gap.expansion_count();
                 let reveal_all = count == remaining;
@@ -1806,7 +1874,11 @@ impl Viewer {
                         false,
                         p,
                         cx,
-                        move |v, _, cx| v.expand_gap(fi, id, from, cx),
+                        move |v, _, cx| {
+                            if document.file(v, fi).is_some() && v.rows.get(ix) == Some(&r) {
+                                v.expand_gap(fi, id, from, cx);
+                            }
+                        },
                     )
                     .tab_stop(!self.files.enabled)
                 };
@@ -1898,6 +1970,7 @@ impl Viewer {
         let p = self.colors;
         let files = mode == WorkspaceMode::File;
         let active = mode == self.mode();
+        let document = self.document_target(mode);
         let f = match mode {
             WorkspaceMode::File => self.files.text().expect("loaded tab"),
             WorkspaceMode::Diff => &self.review.files[fi],
@@ -1922,6 +1995,7 @@ impl Viewer {
             return base
                 .on_any_mouse_down(
                     DiffLocation {
+                        document,
                         file: fi,
                         side,
                         cells,
@@ -1929,6 +2003,12 @@ impl Viewer {
                     .secondary_click(cx),
                 )
                 .bg(rgb(p.bg));
+        };
+        let pos = Pos {
+            file: fi,
+            side,
+            line: li,
+            byte: 0,
         };
         let line = &f.lines[li];
         let kind = (!files)
@@ -1951,6 +2031,7 @@ impl Viewer {
                     g.debug_selector(move || format!("gutter-{fi}-{}-{line}", gutter_side.label()))
                         .on_any_mouse_down(
                             DiffLocation {
+                                document,
                                 file: fi,
                                 side: gutter_side,
                                 cells,
@@ -1964,18 +2045,23 @@ impl Viewer {
                 .pr_1()
                 .text_size(dp(10.))
                 .line_height(dp(18.))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |v, e: &MouseUpEvent, _, cx| {
-                        if !e.modifiers.platform
-                            && !e.modifiers.control
-                            && e.click_count == 1
-                            && let Some(line) = n
-                        {
-                            v.blame_line(fi, gutter_side, line, cx);
+                .id((gutter_side.label(), li))
+                .on_click(cx.listener(move |v, event: &ClickEvent, _, cx| {
+                    if event.standard_click()
+                        && !event.modifiers().platform
+                        && !event.modifiers().control
+                        && event.click_count() == 1
+                        && let Some(line) = n
+                        && let Some(file) = document.file(v, fi)
+                        && let Some(index) = match gutter_side {
+                            Side::Source => cells.1,
+                            Side::Base => cells.0,
                         }
-                    }),
-                )
+                        && file.lines.get(index).and_then(|l| gutter_side.number(l)) == Some(line)
+                    {
+                        v.blame_line(fi, gutter_side, line, cx);
+                    }
+                }))
         };
         // Unified context lines represent both sides; split cells represent just one.
         let represented_side = if split || line.old.is_none() || line.new.is_none() {
@@ -2060,6 +2146,7 @@ impl Viewer {
         let base = base
             .on_any_mouse_down(
                 DiffLocation {
+                    document,
                     file: fi,
                     side,
                     cells,
@@ -2181,7 +2268,7 @@ impl Viewer {
                         && event.standard_click()
                         && event.click_count() == 1
                         && v.selection.is_some_and(|(a, b)| a == b)
-                        && let Some(n) = side.number(&v.code_file(fi).lines[li])
+                        && let Some(n) = document.line(v, pos).and_then(|line| side.number(line))
                     {
                         v.blame_line(fi, side, n, cx);
                     }
@@ -2189,18 +2276,17 @@ impl Viewer {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v, e: &MouseDownEvent, w, cx| {
+                        let Some(line) = document.line(v, pos) else {
+                            return;
+                        };
                         if e.modifiers.platform {
                             cx.stop_propagation();
                             w.prevent_default();
                             if side == Side::Source {
                                 v.hover_code(
                                     CodePointer {
-                                        pos: Pos {
-                                            file: fi,
-                                            side,
-                                            line: li,
-                                            byte: 0,
-                                        },
+                                        document,
+                                        pos,
                                         point: e.position,
                                         command: true,
                                         click: true,
@@ -2215,15 +2301,13 @@ impl Viewer {
                         if e.modifiers.control {
                             return;
                         }
+                        let unit = SelectionUnit::from_clicks(e.click_count);
+                        let hit = unit.hit(&layout, e.position, line);
                         v.cancel_definition();
                         v.dismiss_hover(cx);
-                        let unit = SelectionUnit::from_clicks(e.click_count);
-                        let hit = unit.hit(&layout, e.position, &v.code_file(fi).lines[li]);
                         let start = Pos {
-                            file: fi,
-                            side,
-                            line: li,
                             byte: hit.start,
+                            ..pos
                         };
                         let gesture = SelectionDrag {
                             unit,
@@ -2233,8 +2317,9 @@ impl Viewer {
                         v.selected_diff = None;
                         if unit == SelectionUnit::Revision {
                             v.selection_drag = None;
-                            v.selection =
-                                crate::selection::revision_range(&v.code_file(fi).lines, start);
+                            v.selection = v
+                                .code_file(fi)
+                                .and_then(|f| crate::selection::revision_range(&f.lines, start));
                         } else {
                             v.selection_drag = Some(gesture);
                             v.selection = Some(gesture.selection_to(start, hit.end));
@@ -2247,12 +2332,8 @@ impl Viewer {
                     if e.pressed_button.is_none() {
                         v.hover_code(
                             CodePointer {
-                                pos: Pos {
-                                    file: fi,
-                                    side,
-                                    line: li,
-                                    byte: 0,
-                                },
+                                document,
+                                pos,
                                 point: e.position,
                                 command: e.modifiers.platform,
                                 click: false,
@@ -2711,9 +2792,15 @@ impl Viewer {
             .gap(dp(12.))
             .bg(rgb(p.panel))
             .when(!compact, |card| {
+                let location = n.location(&self.review, self.inline_draft);
                 card.child(
                     label(
-                        format!("Note on {}:{}–{}", n.path.display(), n.first, n.last),
+                        format!(
+                            "Note on {}:{}–{}",
+                            location.path.display(),
+                            location.first,
+                            location.last
+                        ),
                         p.accent,
                     )
                     .id("note-location")
@@ -2727,12 +2814,31 @@ impl Viewer {
     fn note_editor(&self, input_cap: Option<Pixels>, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.colors;
         let outgoing = input_cap.filter(|_| self.files.enabled);
+        let target = notes_ui::NoteTarget::new(self, input_cap.is_some());
+        let editable = self.can_edit_notes();
+        let save = if editable {
+            button("save-note", "Save note", true, p, cx, move |v, w, cx| {
+                if target.editing(v) {
+                    v.save_note(w, cx)
+                }
+            })
+        } else {
+            button_body(
+                button_frame("save-note").bg(rgb(p.layer)),
+                "Save note".into(),
+                p.dim,
+                cx,
+            )
+        };
         column()
             .id("note-editor-fields")
             .key_context("NoteEditor")
             .debug_selector(|| "Note editor fields".into())
             .gap(dp(12.))
-            .on_action(cx.listener(|v, _: &SaveNote, w, cx| {
+            .on_action(cx.listener(move |v, _: &SaveNote, w, cx| {
+                if !editable || !v.can_edit_notes() || !target.editing(v) {
+                    return;
+                }
                 let composing = v.ui.note.update(cx, |input, cx| {
                     if input.marked_text_range(w, cx).is_some() {
                         input.unmark_text(w, cx);
@@ -2745,8 +2851,8 @@ impl Viewer {
                     v.save_note(w, cx);
                 }
             }))
-            .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
-                if e.keystroke.key == "escape" && v.picker.is_none() {
+            .capture_key_down(cx.listener(move |v, e: &KeyDownEvent, w, cx| {
+                if e.keystroke.key == "escape" && v.picker.is_none() && target.editing(v) {
                     v.cancel_note(w, cx);
                     w.prevent_default();
                     cx.stop_propagation();
@@ -2758,23 +2864,21 @@ impl Viewer {
                 frame: selection_scroll::InputFrame::Note {
                     available: input_cap,
                     outgoing: outgoing.is_some(),
+                    disabled: !editable,
                     scroll: self.ui.note_scroll.clone(),
                 },
             })
             .child(
                 row()
                     .gap_2()
-                    .id("note-form-actions")
+                    .id(("note-form-actions", self.note_revision))
                     .debug_selector(|| "Note editor actions".into())
+                    .child(save)
                     .child(
-                        button("save-note", "Save note", true, p, cx, |v, w, cx| {
-                            v.save_note(w, cx)
-                        })
-                        .tab_stop(outgoing.is_none()),
-                    )
-                    .child(
-                        button("cancel", "Cancel", false, p, cx, |v, w, cx| {
-                            v.cancel_note(w, cx)
+                        button("cancel", "Cancel", false, p, cx, move |v, w, cx| {
+                            if target.editing(v) {
+                                v.cancel_note(w, cx)
+                            }
                         })
                         .tab_stop(outgoing.is_none()),
                     ),
@@ -2900,6 +3004,7 @@ impl Viewer {
 
     fn editor_choice(&self, choice: &crate::editor::Mismatch, cx: &Context<Self>) -> Div {
         let p = self.colors;
+        let request = self.editor_request;
         let name = choice
             .local
             .file_name()
@@ -2910,6 +3015,7 @@ impl Viewer {
         );
         column().gap_2().child(warning(message, p)).child(
             row()
+                .id(("editor-choice", request))
                 .flex_wrap()
                 .gap_1()
                 .child(button(
@@ -2918,7 +3024,7 @@ impl Viewer {
                     true,
                     p,
                     cx,
-                    |v, _, cx| v.open_editor_choice(true, cx),
+                    move |v, _, cx| v.open_editor_choice(request, true, cx),
                 ))
                 .child(button(
                     "local-choice",
@@ -2926,7 +3032,7 @@ impl Viewer {
                     false,
                     p,
                     cx,
-                    |v, _, cx| v.open_editor_choice(false, cx),
+                    move |v, _, cx| v.open_editor_choice(request, false, cx),
                 ))
                 .child(button(
                     "editor-cancel",
@@ -2934,7 +3040,11 @@ impl Viewer {
                     false,
                     p,
                     cx,
-                    |v, _, _| v.editor_warning = None,
+                    move |v, _, _| {
+                        if v.editor_request == request {
+                            v.editor_warning = None
+                        }
+                    },
                 )),
         )
     }
@@ -3001,6 +3111,7 @@ impl Viewer {
 
 impl Render for Viewer {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.dismiss_stale_menu(w);
         let p = self.colors;
         let switching = self.is_loading(LoadTrigger::Repository);
         let skeleton = self

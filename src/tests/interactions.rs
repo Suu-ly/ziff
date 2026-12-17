@@ -2,7 +2,7 @@ use super::*;
 use crate::navigation::{PickerKind, RefSide};
 use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, VisualTestContext, point, px, size};
 
-fn click_count(
+pub(super) fn click_count(
     cx: &mut VisualTestContext,
     position: gpui::Point<gpui::Pixels>,
     click_count: usize,
@@ -588,6 +588,7 @@ fn whole_lines_and_revisions_follow_the_clicked_side(cx: &mut gpui::TestAppConte
         let id = cx.update(|_, cx| {
             view.read(cx)
                 .code_file(0)
+                .unwrap()
                 .lines
                 .iter()
                 .position(|l| side.number(l) == Some(number))
@@ -743,7 +744,7 @@ fn small_folds_disappear_on_click_find_and_note_navigation(cx: &mut gpui::TestAp
                 v.toggle_whitespace(cx);
             }
             // The edit on line 9 leaves just five leading lines outside context.
-            let file = v.code_file(0);
+            let file = v.code_file(0).unwrap();
             assert_eq!(
                 file.gaps.iter().map(|g| g.hidden.len()).collect::<Vec<_>>(),
                 [0, 25, 6]
@@ -781,6 +782,7 @@ fn small_folds_disappear_on_click_find_and_note_navigation(cx: &mut gpui::TestAp
             assert!(v.rows.contains(&Row::Gap(0, 2)));
             let line = v
                 .code_file(0)
+                .unwrap()
                 .lines
                 .iter()
                 .position(|l| l.new == Some(46))
@@ -852,6 +854,7 @@ fn code_drag_scrolls_in_both_directions_and_stays_in_its_file(cx: &mut gpui::Tes
             (
                 v.document_scroll().viewport_bounds(),
                 v.code_file(0)
+                    .unwrap()
                     .lines
                     .iter()
                     .position(|l| l.new == Some(1))
@@ -914,6 +917,7 @@ fn input_drag_scrolls_only_the_focused_find_or_note_field(cx: &mut gpui::TestApp
                     v.close_find(w, cx);
                     let line = v
                         .code_file(0)
+                        .unwrap()
                         .lines
                         .iter()
                         .position(|l| l.new == Some(1))
@@ -1004,6 +1008,7 @@ fn code_drag_stops_when_focus_moves_to_find(cx: &mut gpui::TestAppContext) {
     let line = cx.update(|_, cx| {
         view.read(cx)
             .code_file(0)
+            .unwrap()
             .lines
             .iter()
             .position(|l| l.new == Some(1))

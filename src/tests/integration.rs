@@ -67,7 +67,11 @@ impl ReviewProvider for Fixture {
                     .to_owned(),
             )
         };
-        let mut snapshot = snapshot(&[("c", "Example note")]);
+        let mut snapshot = if self.repo.join("new-comment").exists() {
+            snapshot(&[("new", "Inserted comment"), ("c", "Example note")])
+        } else {
+            snapshot(&[("c", "Example note")])
+        };
         snapshot.version = Revision {
             source: rev("topic")?,
             base: rev("main")?,
@@ -82,7 +86,14 @@ impl ReviewProvider for Fixture {
         if self.repo.join("unavailable").exists() {
             snapshot.discussions = None;
         } else {
-            snapshot.discussions.as_mut().unwrap()[0].positions[0].path = Some("file00.txt".into());
+            let thread = &mut snapshot.discussions.as_mut().unwrap()[0];
+            thread.resolved = self.repo.join("resolved").exists();
+            let path = if self.repo.join("moved-comment").exists() {
+                "moved.txt"
+            } else {
+                "file00.txt"
+            };
+            thread.positions[0].path = Some(path.into());
         }
         Ok(snapshot)
     }
@@ -415,6 +426,275 @@ fn open_remote_review(cx: &mut gpui::VisualTestContext) {
 }
 
 #[gpui::test]
+fn external_refresh_rebinds_a_panel_edit_when_imports_shift(cx: &mut gpui::TestAppContext) {
+    let (upstream, checkout) = remote_review_checkout();
+    let (data, view, cx) = open_with(&checkout, fixture(upstream.path()), cx);
+    open_remote_review(cx);
+    let original = cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.edit_note(0, false, w, cx);
+            v.state.notes[0].origin.as_ref().unwrap().id.clone()
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("work in progress");
+    // The commits stay the same, but the first imported slot changes identity.
+    fs::write(upstream.path().join("new-comment"), "").unwrap();
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.can_edit_notes() && v.inline_draft.is_none());
+        assert_eq!(v.draft.as_ref().unwrap().0, Some(1));
+        assert_eq!(v.ui.note.read(cx).value().as_str(), "work in progress");
+        assert_eq!(v.state.notes[1].comment, "Example note");
+    });
+    let save = cx.debug_bounds("Save note").unwrap().center();
+    cx.simulate_click(save, Default::default());
+    let saved = State::load(data.path()).unwrap();
+    assert_eq!(saved.notes[0].comment, "Inserted comment");
+    assert_eq!(saved.notes[1].comment, "work in progress");
+    assert!(saved.notes[1].origin.as_ref().unwrap().id == original);
+}
+
+#[gpui::test]
+fn external_refresh_follows_a_renamed_and_reordered_comment(cx: &mut gpui::TestAppContext) {
+    for (inline, expanded) in [(false, true), (false, false), (true, false)] {
+        let (upstream, checkout) = remote_review_checkout();
+        let root = upstream.path();
+        run(root, &["switch", "-q", "topic"]);
+        fs::write(root.join("file00.txt"), "first\nsecond\n").unwrap();
+        commit(root, "unique selection");
+        run(root, &["branch", "-f", "remote-topic", "topic"]);
+        let (data, view, cx) = open_with(&checkout, fixture(root), cx);
+        open_remote_review(cx);
+        let original = cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.resolved_slide.set_animated(expanded, false);
+                v.edit_note(0, inline, w, cx);
+                v.state.notes[0].origin.as_ref().unwrap().id.clone()
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("unsaved");
+        run(root, &["mv", "file00.txt", "moved.txt"]);
+        commit(root, "rename the reviewed file");
+        run(root, &["branch", "-f", "remote-topic", "topic"]);
+        for flag in ["moved-comment", "new-comment", "resolved"] {
+            fs::write(root.join(flag), "").unwrap();
+        }
+        cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                let current = &v.state.notes[1];
+                assert_eq!(current.origin.as_ref().unwrap().id, original);
+                assert_eq!(current.path, Path::new("moved.txt"));
+                assert!(current.resolved && v.anchors[1].is_some());
+                assert_eq!(current.comment, "Example note");
+                assert_eq!(v.resolved_slide.is_open(), expanded);
+                if inline || expanded {
+                    let (index, draft) = v.draft.as_ref().unwrap();
+                    assert_eq!(*index, Some(1));
+                    assert_eq!(draft.path, current.path);
+                    assert_eq!(v.inline_draft, if inline { v.anchors[1] } else { None });
+                    assert_eq!(v.draft_row.is_some(), inline);
+                    assert_eq!(v.ui.note.read(cx).value().as_str(), "unsaved");
+                    v.save_note(w, cx);
+                } else {
+                    assert!(v.draft.is_none());
+                    v.resolved_slide.set_animated(true, false);
+                    v.edit_note(1, false, w, cx);
+                    assert_eq!(v.ui.note.read(cx).value().as_str(), "Example note");
+                }
+            })
+        });
+        let saved = State::load(data.path()).unwrap();
+        assert_eq!(saved.notes[0].comment, "Inserted comment");
+        let expected = if inline || expanded {
+            "unsaved"
+        } else {
+            "Example note"
+        };
+        assert_eq!(saved.notes[1].comment, expected);
+        assert_eq!(saved.notes[1].origin.as_ref().unwrap().id, original);
+        assert!(saved.notes[1].resolved);
+        assert_eq!(saved.notes[1].path, Path::new("moved.txt"));
+    }
+}
+
+#[gpui::test]
+fn external_resolution_only_discards_a_newly_hidden_panel_edit(cx: &mut gpui::TestAppContext) {
+    for override_resolution in [false, true] {
+        let (upstream, checkout) = remote_review_checkout();
+        let (_data, view, cx) = open_with(&checkout, fixture(upstream.path()), cx);
+        open_remote_review(cx);
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                if override_resolution {
+                    v.resolve_note(0, cx);
+                    v.resolve_note(0, cx);
+                }
+                v.resolved_slide.set_animated(false, false);
+                v.edit_note(0, false, w, cx);
+                v.set_field(v.ui.note.clone(), "unsaved", w, cx);
+            })
+        });
+        fs::write(upstream.path().join("resolved"), "").unwrap();
+        cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(!v.resolved_slide.is_open());
+            assert_eq!(v.state.notes[0].resolved, !override_resolution);
+            assert_eq!(v.state.notes[0].comment, "Example note");
+            assert_eq!(v.draft.is_some(), override_resolution);
+            assert!(v.warnings.ids().is_empty());
+        });
+    }
+}
+
+#[gpui::test]
+fn external_refresh_validates_a_moved_inline_draft_in_the_provider_file(
+    cx: &mut gpui::TestAppContext,
+) {
+    for (contents, keep) in [
+        ("first\nsecond\n", true),
+        ("first\nchanged context\n", false),
+        ("first\nsecond\nfirst\nsecond\n", false),
+    ] {
+        let (upstream, checkout) = remote_review_checkout();
+        let root = upstream.path();
+        run(root, &["switch", "-q", "topic"]);
+        fs::write(root.join("file00.txt"), "first\nsecond\n").unwrap();
+        fs::write(root.join("duplicate.txt"), "first\nsecond\n").unwrap();
+        fs::write(root.join("moved.txt"), contents).unwrap();
+        commit(root, "possible comment locations");
+        run(root, &["branch", "-f", "remote-topic", "topic"]);
+        let (_data, view, cx) = open_with(&checkout, fixture(root), cx);
+        open_remote_review(cx);
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.edit_note(0, true, w, cx);
+                v.set_field(v.ui.note.clone(), "unsaved", w, cx);
+                v.state.exclude = "*.txt".into();
+                v.refilter(cx);
+                assert_eq!(v.tree.matches(), [1]);
+                v.collapsed.insert(2);
+            })
+        });
+        // Only the provider position changes. The old file and a duplicate still exist.
+        fs::write(root.join("moved-comment"), "").unwrap();
+        cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.state.notes[0].path, Path::new("moved.txt"));
+                assert_eq!(v.state.notes[0].comment, "Example note");
+                assert_eq!(v.draft.is_some(), keep);
+                if keep {
+                    assert_eq!(v.inline_draft, v.anchors[0]);
+                    assert!(v.draft_row.is_some());
+                    assert_eq!(v.ui.note.read(cx).value().as_str(), "unsaved");
+                    assert_eq!(v.tree.matches(), [2]);
+                    v.cancel_note(w, cx);
+                }
+                assert!(v.tree.matches().is_empty() && v.rows.is_empty());
+            })
+        });
+    }
+}
+
+#[gpui::test]
+fn external_refresh_discards_a_new_inline_draft_in_a_filtered_file(cx: &mut gpui::TestAppContext) {
+    let (upstream, checkout) = remote_review_checkout();
+    let root = upstream.path();
+    run(root, &["switch", "-q", "topic"]);
+    fs::write(root.join("file00.txt"), "first\nsecond\n").unwrap();
+    commit(root, "unique selection");
+    run(root, &["branch", "-f", "remote-topic", "topic"]);
+    let (_data, view, cx) = open_with(&checkout, fixture(root), cx);
+    open_remote_review(cx);
+    notes::start_inline_note(&view, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.exclude = "file00.txt".into();
+            v.refilter(cx);
+            assert!(v.shown.is_empty() && v.draft_row.is_some());
+            v.refresh(cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).inline_draft.is_some()));
+
+    // External refresh installs the comparison without a preview tree.
+    fs::write(root.join("other.txt"), "diff").unwrap();
+    commit(root, "advance source");
+    run(root, &["branch", "-f", "remote-topic", "topic"]);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.draft.is_none() && v.inline_draft.is_none() && v.draft_row.is_none());
+        assert!(v.note_file.is_none());
+        assert_eq!(v.tree.matches(), [1]);
+        assert_eq!(v.state.notes.len(), 1);
+        assert_eq!(v.state.notes[0].comment, "Example note");
+    });
+}
+
+#[gpui::test]
+fn external_refresh_timeout_and_cancellation_leave_editing_available(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (upstream, checkout) = remote_review_checkout();
+    let (data, view, cx) = open_with(&checkout, fixture(upstream.path()), cx);
+    open_remote_review(cx);
+    for timeout in [true, false] {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.edit_note(0, false, w, cx);
+                assert_eq!(v.ui.note.read(cx).value().as_str(), "Example note");
+                v.set_field(v.ui.note.clone(), "unsaved", w, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                if timeout {
+                    v.refresh_with_budget(std::time::Duration::ZERO, cx);
+                } else {
+                    v.refresh(cx);
+                }
+                notes::assert_refresh_blocks_notes(v, w, cx);
+                if !timeout {
+                    v.open_external(w, cx);
+                    v.dismiss_picker(w, cx);
+                }
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(v.can_edit_notes());
+            assert_eq!(v.draft.as_ref().unwrap().0, Some(0));
+            assert_eq!(v.ui.note.read(cx).value().as_str(), "unsaved");
+            assert_eq!(v.state.notes[0].comment, "Example note");
+            if timeout {
+                assert!(!v.warnings.ids().is_empty());
+            }
+        });
+        assert_eq!(
+            State::load(data.path()).unwrap().notes[0].comment,
+            "Example note"
+        );
+        cx.update(|w, cx| view.update(cx, |v, cx| v.cancel_note(w, cx)));
+    }
+}
+
+#[gpui::test]
 fn external_latest_follows_the_remote_without_pinning_the_review(cx: &mut gpui::TestAppContext) {
     let (upstream, checkout) = remote_review_checkout();
     let local = checkout.path();
@@ -706,6 +986,8 @@ fn external_picker_separates_reviewed_commits_from_moving_remote_heads(
 fn review_opens_in_diff_with_chosen_checkout_and_refreshes_notes(cx: &mut gpui::TestAppContext) {
     let initial = panels::comparison(1);
     let checkout = panels::comparison(2);
+    fs::write(checkout.path().join("file00.txt"), "first\nsecond\n").unwrap();
+    commit(checkout.path(), "unique selection");
     run(
         checkout.path(),
         &[
@@ -778,16 +1060,25 @@ fn review_opens_in_diff_with_chosen_checkout_and_refreshes_notes(cx: &mut gpui::
     fs::write(checkout.path().join("unrelated"), "changed").unwrap();
     commit(checkout.path(), "advance the source");
     run(checkout.path(), &["branch", "-f", "remote-topic", "topic"]);
-    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
-    cx.run_until_parked();
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
-            assert_eq!(v.draft.as_ref().unwrap().0, Some(0));
-            assert_eq!(v.ui.note.read(cx).value().as_str(), "work in progress");
-            assert!(v.inline_draft.is_some());
-            v.cancel_note(w, cx);
+            v.refresh(cx);
+            notes::assert_refresh_blocks_notes(v, w, cx);
         })
     });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.can_edit_notes() && v.inline_draft.is_some());
+        assert_eq!(v.draft.as_ref().unwrap().0, Some(0));
+        assert_eq!(v.ui.note.read(cx).value().as_str(), "work in progress");
+        assert_eq!(v.state.notes[0].comment, "Example note");
+    });
+    cx.update(|w, cx| view.update(cx, |v, cx| v.cancel_note(w, cx)));
+    assert_eq!(
+        State::load(data.path()).unwrap().notes[0].comment,
+        "Example note"
+    );
     for side in [RefSide::Source, RefSide::Target] {
         cx.update(|w, cx| {
             view.update(cx, |v, cx| v.pick_revision(PickerKind::Commit(side), w, cx))
@@ -1192,4 +1483,29 @@ fn stale_positions_remain_resolved_and_deletions_are_namespaced() {
         state.notes[0].origin.as_ref().unwrap().id.provider,
         "second"
     );
+}
+
+#[gpui::test]
+fn external_submit_cannot_confirm_replacement_choices(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_with(&repo, fixture(repo.path()), cx);
+    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_input("review:list");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    advance_animation(cx, 200);
+    let at = cx.debug_bounds("Submit").unwrap().center();
+    stale::before_click(&view, cx, at, |v, _, cx| {
+        let picker = v.picker.as_mut().unwrap();
+        assert_eq!(picker.requests.len(), 2);
+        picker.requests.reverse();
+        picker.set_results(vec![0, 1]);
+        cx.notify();
+    });
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        let p = v.picker.as_ref().unwrap();
+        assert_eq!(p.requests[0].number, 20);
+        assert!(v.review_load.is_none() && v.session.is_none() && p.review_error.is_none());
+    });
 }

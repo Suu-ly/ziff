@@ -1,13 +1,14 @@
 use crate::{menus::*, viewer::Viewer};
 use gpui::{prelude::*, *};
 use gpui_component::input::{self, InputState, Rope};
+use std::rc::Rc;
 
 /// GPUI Component performs the edits and groups undo steps. Remember its observed
 /// text revisions so the native menu reflects the boundaries of those groups.
 pub struct FieldEdits {
     revisions: Vec<Rope>,
     position: usize,
-    replay: Option<HistoryStep>,
+    replay: Option<Rc<HistoryStep>>,
     selected: bool,
     can_delete: bool,
 }
@@ -32,7 +33,7 @@ impl FieldEdits {
         if &self.revisions[self.position] == value {
             return None;
         }
-        match self.replay.take() {
+        match self.replay.take().as_deref() {
             Some(HistoryStep::Undo) => {
                 self.position = self.revisions[..self.position]
                     .iter()
@@ -106,7 +107,10 @@ impl Viewer {
     }
     fn record_replay(&mut self, step: HistoryStep, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(field) = self.focused_field(w, cx).cloned() {
-            let edits = self.field_edits.get_mut(&field.entity_id()).unwrap();
+            let Some(edits) = self.field_edits.get_mut(&field.entity_id()) else {
+                cx.stop_propagation();
+                return;
+            };
             let available = edits.availability();
             if !(match step {
                 HistoryStep::Undo => available.undo,
@@ -115,12 +119,20 @@ impl Viewer {
                 cx.stop_propagation();
                 return;
             }
-            edits.replay = Some(step);
+            let replay = Rc::new(step);
+            edits.replay = Some(replay.clone());
             // The component may undo several keystrokes in one dispatch.
             let view = cx.entity();
             w.defer(cx, move |w, cx| {
                 view.update(cx, |v, cx| {
-                    let edits = v.field_edits.get_mut(&field.entity_id()).unwrap();
+                    // Observation, another replay, or set_field can supersede this step.
+                    let Some(edits) = v.field_edits.get_mut(&field.entity_id()).filter(|e| {
+                        e.replay
+                            .as_ref()
+                            .is_some_and(|current| Rc::ptr_eq(current, &replay))
+                    }) else {
+                        return;
+                    };
                     edits.observe(&field, w, cx);
                     edits.replay = None;
                     cx.notify();
@@ -131,6 +143,7 @@ impl Viewer {
     }
     pub fn edit_actions(&self, root: Div, w: &Window, cx: &Context<Self>) -> Div {
         let field = self.focused_field(w, cx);
+        let editable = field.is_some_and(|f| f != &self.ui.note || self.can_edit_notes());
         let a = field
             .and_then(|f| self.field_edits.get(&f.entity_id()))
             .map(FieldEdits::availability)
@@ -140,9 +153,10 @@ impl Viewer {
         let file = field.is_none()
             && self
                 .selectable_file()
-                .is_some_and(|i| !self.code_file(i).lines.is_empty());
-        let paste = field.is_some() && clipboard_has_text(cx);
-        root.when(field.is_some(), |s| {
+                .and_then(|i| self.code_file(i))
+                .is_some_and(|file| !file.lines.is_empty());
+        let paste = editable && clipboard_has_text(cx);
+        root.when(editable, |s| {
             s.capture_action(
                 cx.listener(|v, _: &input::Undo, w, cx| v.record_replay(HistoryStep::Undo, w, cx)),
             )
@@ -150,13 +164,13 @@ impl Viewer {
                 cx.listener(|v, _: &input::Redo, w, cx| v.record_replay(HistoryStep::Redo, w, cx)),
             )
         })
-        .when(a.undo, |s| {
+        .when(editable && a.undo, |s| {
             s.on_action(|_: &MenuUndo, w, cx| w.dispatch_action(Box::new(input::Undo), cx))
         })
-        .when(a.redo, |s| {
+        .when(editable && a.redo, |s| {
             s.on_action(|_: &MenuRedo, w, cx| w.dispatch_action(Box::new(input::Redo), cx))
         })
-        .when(a.selected, |s| {
+        .when(editable && a.selected, |s| {
             s.on_action(|_: &MenuCut, w, cx| w.dispatch_action(Box::new(input::Cut), cx))
         })
         .when(code_selected || a.selected, |s| {
@@ -166,7 +180,7 @@ impl Viewer {
             s.on_action(|_: &MenuPaste, w, cx| w.dispatch_action(Box::new(input::Paste), cx))
                 .on_action(|_: &PastePlain, w, cx| w.dispatch_action(Box::new(input::Paste), cx))
         })
-        .when(a.delete, |s| {
+        .when(editable && a.delete, |s| {
             s.on_action(|_: &MenuDelete, w, cx| w.dispatch_action(Box::new(input::Delete), cx))
         })
         .when(a.text || file, |s| {
@@ -180,10 +194,15 @@ impl Viewer {
 // Query the pasteboard's advertised types without reading the user's clipboard.
 #[cfg(not(test))]
 fn clipboard_has_text(_: &App) -> bool {
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardType};
+    // The plain text type GPUI 0.2.2 reads on macOS.
+    thread_local! {
+        static TEXT: Retained<NSPasteboardType> = NSPasteboardType::from_str("public.utf8-plain-text");
+    }
     NSPasteboard::generalPasteboard()
         .types()
-        .is_some_and(|types| types.containsObject(unsafe { NSPasteboardTypeString }))
+        .is_some_and(|types| TEXT.with(|text| types.containsObject(text)))
 }
 #[cfg(test)]
 fn clipboard_has_text(cx: &App) -> bool {

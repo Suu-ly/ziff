@@ -491,23 +491,30 @@ impl Note {
         })
     }
     pub fn locate(&self, r: &Review) -> Option<(usize, usize, usize)> {
-        if self.origin.as_ref().is_some_and(|o| o.outdated) {
-            return None;
-        }
-        let (fi, f) = r.files.iter().enumerate().find(|(_, f)| {
+        let fi = r.files.iter().position(|f| {
             if self.side == Side::Base {
                 f.before == self.path
             } else {
                 f.path == self.path || f.before == self.path
             }
         })?;
-        let same = self.rev
-            == if self.side == Side::Base {
-                &r.base
-            } else {
-                &r.head
-            }
-            .as_str();
+        self.locate_in_file(r, fi)
+    }
+    pub(crate) fn locate_in_file(
+        &self,
+        r: &Review,
+        fi: usize,
+    ) -> Option<crate::annotations::Anchor> {
+        if self.origin.as_ref().is_some_and(|o| o.outdated) {
+            return None;
+        }
+        let f = r.files.get(fi)?;
+        let (rev, path) = match self.side {
+            Side::Base => (&r.base, &f.before),
+            Side::Source => (&r.head, &f.path),
+        };
+        // A provider can move a discussion even when both revisions stay fixed.
+        let same = self.rev == *rev && (self.origin.is_none() || self.path == *path);
         let rows: Vec<_> = f
             .lines
             .iter()

@@ -218,17 +218,17 @@ impl BlameCache {
 }
 
 impl Viewer {
-    fn blame_key(&self, file: usize, side: Side) -> FileKey {
-        let f = self.code_file(file);
+    fn blame_key(&self, file: usize, side: Side) -> Option<FileKey> {
+        let f = self.code_file(file)?;
         let (rev, path) = match side {
             Side::Base => (&self.review.base, &f.before),
             Side::Source => (&self.review.head, &f.path),
         };
-        FileKey {
+        Some(FileKey {
             root: self.review.root.clone(),
             revision: rev.clone(),
             path: path.clone(),
-        }
+        })
     }
 
     pub(crate) fn observe_blame_files(&mut self, cards: &[CardFrame], cx: &mut Context<Self>) {
@@ -274,12 +274,15 @@ impl Viewer {
                 .await;
             let _ = viewer.update(cx, |v, cx| {
                 for file in v.blame_cache.visible.clone() {
-                    let f = &v.review.files[file];
+                    let Some(f) = v.review.files.get(file) else {
+                        continue;
+                    };
                     for side in [Side::Source, Side::Base] {
-                        if (side == Side::Source && f.status != 'D')
-                            || (side == Side::Base && f.status != 'A')
+                        if ((side == Side::Source && f.status != 'D')
+                            || (side == Side::Base && f.status != 'A'))
+                            && let Some(key) = v.blame_key(file, side)
                         {
-                            v.blame_cache.enqueue(v.blame_key(file, side), false);
+                            v.blame_cache.enqueue(key, false);
                         }
                     }
                 }
@@ -289,7 +292,9 @@ impl Viewer {
     }
 
     pub fn blame_line(&mut self, file: usize, side: Side, line: usize, cx: &mut Context<Self>) {
-        let key = self.blame_key(file, side);
+        let Some(key) = self.blame_key(file, side) else {
+            return;
+        };
         self.blame_cache.wanted = Some(Request {
             file,
             key: key.clone(),

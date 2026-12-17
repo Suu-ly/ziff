@@ -1,6 +1,6 @@
 use super::*;
 use crate::image_preview::Blob;
-use crate::interface::file_tabs::TabEvent;
+use crate::interface::file_tabs::{TabAction, TabEvent};
 use crate::shortcuts::FileTabCommand;
 use crate::snapshot::{Document, OpenMode, Selection};
 use std::path::Path;
@@ -58,11 +58,11 @@ impl Viewer {
             &self.sidebar_scroll
         }
     }
-    pub fn code_file(&self, id: usize) -> &git::File {
+    pub fn code_file(&self, id: usize) -> Option<&git::File> {
         if self.files.enabled {
-            self.files.text().expect("loaded tab")
+            self.files.text().filter(|_| id == 0)
         } else {
-            &self.review.files[id]
+            self.review.files.get(id)
         }
     }
     pub(crate) fn active_tab_editor_target(&self) -> Option<crate::editor::EditorTarget> {
@@ -91,7 +91,9 @@ impl Viewer {
         if self.files.enabled {
             self.files.text().map(|_| 0)
         } else {
-            self.active_file.or_else(|| self.shown.first().copied())
+            self.active_file
+                .or_else(|| self.shown.first().copied())
+                .filter(|&i| self.review.files.get(i).is_some())
         }
     }
     fn stash_selection(&mut self) {
@@ -135,6 +137,7 @@ impl Viewer {
             self.blame_cache.reset_view();
             self.blame = None;
         }
+        self.invalidate_document();
         self.files.tab_mut().unwrap().show_text = text;
         if text {
             self.restore_selection();
@@ -177,7 +180,11 @@ impl Viewer {
         self.hover.reset();
         self.cancel_definition();
         self.files.enabled = files;
-        self.tree_layout += 1;
+        self.workspace_activation += 1;
+        self.file_tabs.update(cx, |strip, cx| {
+            strip.set_activation(self.workspace_activation, cx);
+        });
+        self.invalidate_document();
         self.restore_selection();
         self.blame_cache.reset_view();
         if files {
@@ -433,8 +440,14 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match *event {
-            TabEvent::Promote(id) => {
+        if event.activation != self.workspace_activation
+            || !self.files.enabled
+            || self.is_loading(LoadTrigger::Repository)
+        {
+            return;
+        }
+        match event.action {
+            TabAction::Promote(id) => {
                 if let Some(index) = self.files.tab_index(id) {
                     if self.files.promote(id) {
                         self.sync_tab_headers(cx);
@@ -443,13 +456,13 @@ impl Viewer {
                     w.focus(&self.focus);
                 }
             }
-            TabEvent::Activate(id) => {
+            TabAction::Activate(id) => {
                 if let Some(index) = self.files.tab_index(id) {
                     self.activate_tab(index, SelectionOrigin::Navigation, cx);
                     w.focus(&self.files.tabs[index].focus);
                 }
             }
-            TabEvent::Close(id) => {
+            TabAction::Close(id) => {
                 if let Some(index) = self.files.tab_index(id) {
                     self.close_file_tab(index, w, cx);
                 }
@@ -626,6 +639,7 @@ impl Viewer {
         cx.notify();
     }
     fn active_tab_changed(&mut self, origin: SelectionOrigin, cx: &mut Context<Self>) {
+        self.invalidate_document();
         self.file_destination = None;
         self.diff_menu = None;
         self.cancel_definition();

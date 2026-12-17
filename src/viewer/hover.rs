@@ -11,12 +11,14 @@ pub(super) const HOVER_DELAY: Duration = Duration::from_millis(75);
 
 #[derive(Clone, Copy)]
 pub(crate) struct CodeWord {
+    document: DocumentTarget,
     key: Pos,
     byte: usize,
     adapter: LanguageAdapter,
 }
 
 pub(crate) struct CodePointer {
+    pub document: DocumentTarget,
     pub pos: Pos,
     pub point: Point<Pixels>,
     pub command: bool,
@@ -256,6 +258,7 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let CodePointer {
+            document,
             pos,
             point,
             command,
@@ -268,16 +271,19 @@ impl Viewer {
         {
             return;
         }
-        if click {
+        // A click on the current line supersedes a pending jump even between words.
+        if click && document.line(self, pos).is_some() {
             self.definition_jump = None;
         }
-        let Some(word) = self.code_word_at(pos, layout, point) else {
+        let Some(word) = self.code_word_at(document, pos, layout, point) else {
             return;
         };
         if self.hover.key != Some(word.key) {
             let glyph = layout.position_for_index(word.byte).unwrap_or(point);
             let anchor = gpui::point(point.x, glyph.y + layout.line_height());
-            self.track_word(word, point, anchor);
+            if !self.track_word(word, point, anchor) {
+                return;
+            }
             if (!command || pos.side != Side::Source)
                 && let Some(symbol) = self.hover.symbol.clone()
             {
@@ -306,18 +312,20 @@ impl Viewer {
 
     pub(crate) fn code_word_at(
         &self,
+        document: DocumentTarget,
         pos: Pos,
         layout: &TextLayout,
         point: Point<Pixels>,
     ) -> Option<CodeWord> {
-        let f = self.code_file(pos.file);
+        let f = document.file(self, pos.file)?;
         let path = if pos.side == Side::Base {
             &f.before
         } else {
             &f.path
         };
         let (adapter, _) = LanguageAdapter::detect(path)?;
-        let line = &f.lines[pos.line];
+        let line = f.lines.get(pos.line)?;
+        pos.side.number(line)?;
         let byte = layout.index_for_position(point).ok()?;
         let byte = line.text.floor_char_boundary(byte.min(line.text.len()));
         let identifier = |c: char| c == '$' || unicode_ident::is_xid_continue(c);
@@ -326,7 +334,12 @@ impl Viewer {
         }
         let start = line.text[..byte].trim_end_matches(identifier).len();
         let key = Pos { byte: start, ..pos };
-        Some(CodeWord { key, byte, adapter })
+        Some(CodeWord {
+            document,
+            key,
+            byte,
+            adapter,
+        })
     }
 
     pub(crate) fn missing_server(&mut self, adapter: LanguageAdapter, cx: &mut Context<Self>) {
@@ -355,28 +368,26 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.track_word(word, point, point);
-        self.preview_definition(w, cx);
-        self.follow_definition(w, cx);
+        if self.track_word(word, point, point) {
+            self.preview_definition(w, cx);
+            self.follow_definition(w, cx);
+        }
     }
 
-    fn track_word(&mut self, word: CodeWord, point: Point<Pixels>, anchor: Point<Pixels>) {
-        let CodeWord { key, byte, .. } = word;
-        let pos = key;
-        let start = key.byte;
-        let f = self.code_file(pos.file);
+    fn symbol_for_word(&self, word: CodeWord) -> Option<(Symbol, usize)> {
+        let pos = word.key;
+        let start = pos.byte;
+        let f = word.document.file(self, pos.file)?;
         let path = if pos.side == Side::Base {
             &f.before
         } else {
             &f.path
         };
-        let line = &f.lines[pos.line];
-        let Some(line_number) = pos.side.number(line) else {
-            return;
-        };
+        let line = f.lines.get(pos.line)?;
+        let line_number = pos.side.number(line)?;
         let identifier = |c: char| c == '$' || unicode_ident::is_xid_continue(c);
-        let start_utf16 = line.text[..start].encode_utf16().count();
-        let token = &line.text[start..];
+        let start_utf16 = line.text.get(..start)?.encode_utf16().count();
+        let token = line.text.get(start..)?;
         let length = token
             .chars()
             .take_while(|c| identifier(*c))
@@ -398,7 +409,7 @@ impl Viewer {
                 },
                 path: path.clone(),
             },
-            position: at(start_utf16 + line.text[start..byte].encode_utf16().count()),
+            position: at(start_utf16 + line.text.get(start..word.byte)?.encode_utf16().count()),
             range: at(start_utf16)..at(start_utf16 + length),
         };
         let end_byte = start
@@ -407,13 +418,21 @@ impl Viewer {
                 .take_while(|c| identifier(*c))
                 .map(char::len_utf8)
                 .sum::<usize>();
+        Some((symbol, end_byte))
+    }
+
+    fn track_word(&mut self, word: CodeWord, point: Point<Pixels>, anchor: Point<Pixels>) -> bool {
+        let Some((symbol, end_byte)) = self.symbol_for_word(word) else {
+            return false;
+        };
         self.hover.reset();
-        self.hover.key = Some(key);
+        self.hover.key = Some(word.key);
         self.hover.end_byte = end_byte;
         self.hover.symbol = Some(symbol);
         self.hover.anchor = anchor;
         self.hover.track_pointer(point);
         self.hover.scroll = Some(self.document_scroll().logical_scroll_top());
+        true
     }
 
     pub(super) fn schedule_hover(
