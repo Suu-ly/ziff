@@ -801,6 +801,18 @@ impl Viewer {
         }));
         cx.notify();
     }
+    pub(crate) fn prepare_restart(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.draft.is_some() {
+            self.warn("Save or cancel your note before restarting.", cx);
+            return false;
+        }
+        if !self.saved_ok || self.state.save(&self.data_dir).is_err() {
+            self.warn("Could not save your review. Restart cancelled.", cx);
+            return false;
+        }
+        self.filter_save.take();
+        true
+    }
     pub fn save(&mut self) {
         if self.saved_ok {
             match self.state.save(&self.data_dir) {
@@ -1886,6 +1898,14 @@ impl Viewer {
         }
         self.hovered_font = None;
         self.server_notices.reveal = None;
+        if page == Page::Settings
+            && self
+                .integration
+                .as_ref()
+                .is_some_and(|i| i.ui.settings_badge(cx))
+        {
+            self.settings_scroll.set_offset(Point::default());
+        }
         self.page = page;
         self.open_swatches = None;
         self.panel_content = page;

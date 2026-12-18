@@ -808,6 +808,25 @@ impl Viewer {
                             cx,
                             |v, w, cx| v.toggle_panel(Page::Settings, w, cx),
                         )
+                        .when(
+                            self.integration
+                                .as_ref()
+                                .is_some_and(|i| i.ui.settings_badge(cx)),
+                            |button| {
+                                button.child(
+                                    div()
+                                        .debug_selector(|| "Settings badge".into())
+                                        .absolute()
+                                        .top(dp(1.))
+                                        .right(dp(1.))
+                                        .size(dp(10.))
+                                        .rounded_full()
+                                        .bg(rgb(p.accent))
+                                        .border(dp(2.))
+                                        .border_color(rgb(p.panel)),
+                                )
+                            },
+                        )
                         .debug_selector(|| "Settings".into()),
                     ),
             )
@@ -2724,7 +2743,8 @@ impl Viewer {
             .gap_4()
             .when_some(self.integration.as_ref(), |s, i| {
                 let (title, content) = i.ui.settings(p, cx);
-                s.child(group(title, content))
+                s.children(i.ui.settings_header(p, cx))
+                    .child(group(title, content))
             })
             .child(group("Repository", column().child(repo)))
             .child(group(

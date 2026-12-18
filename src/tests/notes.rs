@@ -1140,3 +1140,23 @@ fn refresh_draft_follows_consecutive_renames_and_reordering(cx: &mut gpui::TestA
     assert_eq!(saved.notes[0].path, Path::new("after.txt"));
     assert_eq!(saved.notes[0].first, 1);
 }
+
+#[gpui::test]
+fn restart_requires_a_saved_review_and_no_open_note(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    show_notes(&view, cx, &["first"]);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            for inline in [false, true] {
+                v.edit_note(0, inline, w, cx);
+                assert!(!v.prepare_restart(cx));
+                assert!(v.draft.is_some());
+                v.cancel_note(w, cx);
+            }
+            assert!(v.prepare_restart(cx));
+            v.saved_ok = false;
+            assert!(!v.prepare_restart(cx));
+        })
+    });
+}

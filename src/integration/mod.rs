@@ -130,6 +130,12 @@ pub trait IntegrationUi {
     fn attach(&mut self, host: ReviewHost, cx: &mut App);
     fn signed_in(&self, cx: &mut App);
     fn settings(&self, colors: Palette, cx: &App) -> (&'static str, Div);
+    fn settings_header(&self, _colors: Palette, _cx: &App) -> Option<Stateful<Div>> {
+        None
+    }
+    fn settings_badge(&self, _cx: &App) -> bool {
+        false
+    }
     fn modal_style(&self) -> ModalStyle;
     fn modal(&self, modal: ReviewModal) -> Stateful<Div>;
     fn choice(&self, target: &Target) -> String;
@@ -151,6 +157,12 @@ impl ReviewHost {
                 v.submit_review(choice, cx);
             }
         });
+    }
+    /// Flush the current review without discarding a note being composed.
+    pub fn prepare_restart(&self, cx: &mut App) -> bool {
+        self.viewer
+            .update(cx, |v, cx| v.prepare_restart(cx))
+            .unwrap_or(false)
     }
     pub fn refresh(&self, cx: &mut App) {
         let _ = self.viewer.update(cx, |v, cx| v.refresh(cx));
