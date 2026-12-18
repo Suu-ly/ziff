@@ -1,6 +1,6 @@
 # Ziff
 
-See the [changelog](CHANGELOG.md) for release notes.
+See the [changelog](CHANGELOG.md) for release notes and [Publishing a version](#publishing-a-version) for maintainer instructions.
 
 A native macOS branch review app. Open `dist/Ziff.app` in Finder, then use the two split buttons in the title bar to choose the source and target. Each button opens branch search on the left and commit history on the right. Each picker highlights the current choice and scrolls it into view. Clearing the search returns to that choice. Local branches appear first, followed by remote-tracking branches. Each group is sorted by the committer date of its tip, newest first. The source and target pickers share remote branch listings in memory for five minutes. After that, opening either picker shows cached results while Ziff checks the remotes in the background. Use **Refresh** to force a check the next time you open a picker. Switching repositories clears the cache. Branches that have never been fetched appear alphabetically below the existing results. Selecting one fetches just that branch into its remote-tracking ref and leaves your checkout unchanged. If a remote is offline, its last known branches stay visible with a warning. Ziff retries on the next picker opening after 30 seconds. Type to fuzzy-search the list. A cloud marks remote branches. Hover over a branch to read its full name.
 
@@ -73,6 +73,50 @@ The standard launcher calls `ziff::run(ziff::AppConfig::default())`. To add a re
 - Choose a stable provider ID. The application uses it for the profile directory and imported comment identities. A profile imports the original saved review once. Only the original provider should opt into importing legacy discussions and shortcuts through `owns_legacy_reviews`. The standard and integration profiles then evolve independently.
 - Run `sh scripts/verify.sh` to check formatting, test the viewer with and without a synthetic provider, and build the standard launcher. Downstream GPUI tests can enable the `test-support` development feature to use `integration::test_window` with a temporary support directory.
 - Use `sh scripts/bundle-app.sh <executable> <destination.app> [resource-script]` to stage a prebuilt executable. The optional script receives the staged app path before signing. Use `sh scripts/package-app.sh <signed.app> <destination.pkg>` to package that same bundle and verify its expanded contents.
+
+## Publishing a version
+
+### Prepare and test the installer
+
+1. Start from the reviewed `master` branch. Set the same new version in `Cargo.toml` and `CFBundleShortVersionString` in `Info.plist`. Increment the numeric `CFBundleVersion` build number. Date the release notes in `CHANGELOG.md`.
+2. Run the following from the repository root on the target Mac. Review the lockfile diff for unrelated dependency changes. Stop on any failed check.
+
+```sh
+cargo check
+git diff -- Cargo.toml Cargo.lock Info.plist CHANGELOG.md
+sh scripts/verify.sh
+sh scripts/package.sh
+plutil -extract CFBundleShortVersionString raw -o - dist/Ziff.app/Contents/Info.plist
+lipo -archs dist/Ziff.app/Contents/MacOS/Ziff
+shasum -a 256 dist/Ziff.pkg
+```
+
+3. Test `dist/Ziff.pkg` on a test Mac. Check that `/Applications/Ziff.app` opens and that `/usr/local/bin/ziff` opens the current Git checkout. The packager verifies the embedded app and launcher. The app uses an ad hoc signature. For public distribution with Gatekeeper trust, sign with Developer ID and notarize the release. Calculate the checksum again after any signing or stapling.
+
+### Publish the source and installer
+
+Commit the reviewed version files and release notes. For a source-only sync, skip the version bump and packaging steps. Check the remote URLs and review all outgoing commits before pushing. These commands assume the maintainer checkout names its two remotes `origin` and `github`.
+
+```sh
+git status --short --branch
+git remote -v
+git fetch origin master
+git fetch github master
+git log --oneline origin/master..master
+git log --oneline github/master..master
+```
+
+Once you have reviewed the commits, push and verify both branches.
+
+```sh
+git push origin master
+git push github master
+git rev-parse master
+git ls-remote origin refs/heads/master
+git ls-remote github refs/heads/master
+```
+
+All three commit IDs should match. If a push is rejected, reconcile the histories and rerun verification before retrying. A Git push publishes source only. Distribute the verified installer separately with its version, architecture, commit ID and SHA-256 checksum.
 
 ## Build
 
