@@ -3122,6 +3122,10 @@ fn review_state_assets_render_in_both_appearances() {
     for dark in [false, true] {
         for (state, fill) in [
             (
+                ReviewState::NoRepository,
+                if dark { 0x253d53 } else { 0xd9e9f7 },
+            ),
+            (
                 ReviewState::NoChanges,
                 if dark { 0x21413cu32 } else { 0xd8eee3 },
             ),
@@ -3161,7 +3165,10 @@ fn review_state_assets_render_in_both_appearances() {
                 assert_eq!(pixels.pixel(66, 104), Some(blush), "{path} left cheek");
                 assert_eq!(pixels.pixel(121, 101), Some(blush), "{path} right cheek");
             }
-            if matches!(state, ReviewState::Filtered | ReviewState::NoFiles) {
+            if matches!(
+                state,
+                ReviewState::Filtered | ReviewState::NoFiles | ReviewState::NoRepository
+            ) {
                 // Leave clear space above the shadow and below its lowest edge.
                 assert_eq!(pixels.pixel(130, 166).unwrap().alpha(), 0, "{path}");
                 let bottom = pixels.pixels().chunks_exact(260).next_back().unwrap();

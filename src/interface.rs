@@ -237,6 +237,7 @@ fn review_state_message(state: ReviewState, palette: Palette) -> Div {
             img(state.asset_path(dark))
                 .debug_selector(move || {
                     match state {
+                        ReviewState::NoRepository => "Repository state illustration",
                         ReviewState::NoNotes => "Notes state illustration",
                         ReviewState::NoFiles => "File state illustration",
                         _ => "Review state illustration",
@@ -1298,22 +1299,20 @@ impl Viewer {
             .when(
                 skeleton.is_none() && self.rows.is_empty() && self.inline_draft.is_none(),
                 |s| {
+                    let chooser = || {
+                        button(
+                            "choose-checkout",
+                            "Choose repository",
+                            true,
+                            self.colors,
+                            cx,
+                            |v, _, cx| v.pick_repo(cx),
+                        )
+                    };
                     if self.state.repo.as_os_str().is_empty() {
                         return s.child(
-                            column()
-                                .size_full()
-                                .items_center()
-                                .justify_center()
-                                .gap_2()
-                                .child(heading("Open a Git repository to start reviewing"))
-                                .child(button(
-                                    "choose-checkout",
-                                    "Choose repository",
-                                    true,
-                                    self.colors,
-                                    cx,
-                                    |v, _, cx| v.pick_repo(cx),
-                                )),
+                            review_state_message(ReviewState::NoRepository, self.colors)
+                                .child(chooser().mt(dp(4.))),
                         );
                     }
                     let state = if self.review.root.as_os_str().is_empty() && !self.error.is_empty()
@@ -1326,16 +1325,7 @@ impl Viewer {
                     };
                     s.child(review_state_message(state, self.colors)).when(
                         self.review.root.as_os_str().is_empty() && self.pending.is_none(),
-                        |s| {
-                            s.child(row().justify_center().child(button(
-                                "choose-checkout",
-                                "Choose repository",
-                                true,
-                                self.colors,
-                                cx,
-                                |v, _, cx| v.pick_repo(cx),
-                            )))
-                        },
+                        |s| s.child(row().justify_center().child(chooser())),
                     )
                 },
             )

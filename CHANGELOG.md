@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.4.1 — 2026-12-18
+
+- When no repository is open, Ziff now shows a blue folder with a Git branch badge. The prompt uses the same text size as the other empty states.
+
 ## 1.4.0 — 2026-12-17
 
 ### Review drafts

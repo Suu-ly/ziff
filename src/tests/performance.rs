@@ -58,7 +58,37 @@ fn git_preserves_blank_lines_and_cancels_at_publication() {
 fn empty_checkout_offers_a_chooser(cx: &mut gpui::TestAppContext) {
     let (_data, view, cx) = open_view(&std::path::PathBuf::new(), cx);
     assert!(cx.update(|_, cx| view.read(cx).pending.is_none()));
-    assert!(cx.debug_bounds("Choose repository").is_some());
+    for direction in [0, 1] {
+        let zoom = cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.change_zoom(direction, w, cx);
+                v.state.zoom
+            })
+        });
+        cx.run_until_parked();
+        let pane = cx.debug_bounds("Diff pane").unwrap();
+        let art = cx.debug_bounds("Repository state illustration").unwrap();
+        let label = cx
+            .debug_bounds("Open a Git repository to start reviewing")
+            .unwrap();
+        let chooser = cx.debug_bounds("Choose repository").unwrap();
+        assert!((art.size.width - zoom.px(130.)).abs() <= px(1.));
+        assert!((art.size.height - zoom.px(96.)).abs() <= px(1.));
+        assert!((label.top() - art.bottom() - zoom.px(4.)).abs() <= px(1.));
+        assert!((label.size.height - zoom.px(18.)).abs() <= px(1.));
+        assert!((chooser.top() - label.bottom() - zoom.px(8.)).abs() <= px(1.));
+        for item in [art, label, chooser] {
+            assert!((item.center().x - pane.center().x).abs() <= px(1.));
+        }
+        let center_y = (art.top() + chooser.bottom()) / 2.;
+        assert!((center_y - pane.center().y).abs() <= px(1.));
+    }
+
+    let repo = sample_review();
+    cx.update(|_, cx| view.update(cx, |v, cx| v.open_checkout(repo.path().into(), cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("card-title-0").is_some());
+    assert!(cx.debug_bounds("sidebar-0").is_some());
 }
 
 #[gpui::test]

@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
 pub enum ReviewState {
+    NoRepository,
     NoChanges,
     Filtered,
     LoadError,
@@ -10,7 +11,8 @@ pub enum ReviewState {
 }
 
 impl ReviewState {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
+        Self::NoRepository,
         Self::NoChanges,
         Self::Filtered,
         Self::LoadError,
@@ -20,6 +22,7 @@ impl ReviewState {
 
     pub fn title(self) -> &'static str {
         match self {
+            Self::NoRepository => "Open a Git repository to start reviewing",
             Self::NoChanges => "No changes to review",
             Self::Filtered => "All files are filtered",
             Self::LoadError => "Couldn’t load comparison",
@@ -30,6 +33,10 @@ impl ReviewState {
 
     fn artwork(self) -> (&'static str, &'static str) {
         match self {
+            Self::NoRepository => (
+                "no-repository.svg",
+                include_str!("../assets/review-states/no-repository.svg"),
+            ),
             Self::NoChanges => (
                 "no-changes-to-review.svg",
                 include_str!("../assets/review-states/no-changes-to-review.svg"),
