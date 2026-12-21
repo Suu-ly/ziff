@@ -305,6 +305,12 @@ fn find_keeps_options_inline_and_moves_above_narrow_panels(cx: &mut gpui::TestAp
                 assert_eq!(b.size, size(px(28.), px(28.)));
                 assert!((b.center().y - field.center().y).abs() <= px(1.));
             }
+            let icon = cx.debug_bounds("Whole Word icon").unwrap();
+            assert_eq!(icon.size, size(px(16.), px(16.)));
+            assert_eq!(
+                icon.center(),
+                cx.debug_bounds("Whole Word").unwrap().center()
+            );
             if above {
                 assert!(find.bottom() <= panel.top());
             } else {
@@ -913,6 +919,116 @@ fn duplicate_warning_refreshes_pauses_and_reverses(cx: &mut gpui::TestAppContext
 }
 
 #[gpui::test]
+fn install_toast_changes_in_place_without_extending_its_deadline(cx: &mut gpui::TestAppContext) {
+    use crate::lsp::{LanguageAdapter::*, Tools, install::Status};
+    let repo = comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    // Drive the shared server through its stages without a real download.
+    let begin = |cx: &mut gpui::VisualTestContext, adapter| {
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.state.animations.floating = false;
+                v.server_notices.requested(adapter);
+            })
+        });
+    };
+    let stage = |cx: &mut gpui::VisualTestContext, adapter, status| {
+        cx.update(|_, cx| {
+            let server = view.read(cx).language_servers[&adapter].clone();
+            server.update(cx, |s, cx| {
+                s.status = status;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+    };
+    let current = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| view.read(cx).server_notices.current())
+    };
+
+    begin(cx, Rust);
+    stage(cx, Rust, Status::Checking);
+    assert_eq!(current(cx), None);
+    stage(cx, Rust, Status::Installing("Downloading"));
+    assert!(cx.debug_bounds("Installing language server").is_some());
+    let button = cx.debug_bounds("Open Settings").unwrap();
+    advance_animation(cx, 3000);
+    stage(cx, Rust, Status::Installing("Verifying"));
+    cx.simulate_mouse_move(button.center(), None, Default::default());
+    stage(cx, Rust, Status::Ready(Tools::new("rust-analyzer".into())));
+    assert!(cx.debug_bounds("Installed language server").is_some());
+    assert_eq!(cx.debug_bounds("Open Settings"), Some(button));
+    advance_animation(cx, 9000);
+    assert_eq!(current(cx), Some(Rust));
+    cx.simulate_mouse_move(point(px(1.), px(1.)), None, Default::default());
+    advance_animation(cx, 4999);
+    assert_eq!(current(cx), Some(Rust));
+    advance_animation(cx, 1);
+    assert_eq!(current(cx), None);
+
+    begin(cx, Go);
+    stage(cx, Go, Status::Installing("Compiling"));
+    assert_eq!(current(cx), Some(Go));
+    advance_animation(cx, 8000);
+    stage(cx, Go, Status::Installing("Installing"));
+    assert_eq!(current(cx), None);
+    stage(cx, Go, Status::Ready(Tools::new("gopls".into())));
+    assert_eq!(current(cx), None);
+
+    begin(cx, Python);
+    stage(cx, Python, Status::Checking);
+    stage(cx, Python, Status::Ready(Tools::new("ty".into())));
+    assert_eq!(current(cx), None);
+    begin(cx, Kotlin);
+    stage(cx, Kotlin, Status::Installing("Downloading"));
+    advance_animation(cx, 7900);
+    stage(cx, Kotlin, Status::Failed("offline".into()));
+    assert!(cx.debug_bounds("Missing language server").is_some());
+    advance_animation(cx, 7999);
+    assert_eq!(current(cx), Some(Kotlin));
+    advance_animation(cx, 1);
+    assert_eq!(current(cx), None);
+}
+
+#[gpui::test]
+fn only_the_window_starting_an_automatic_install_shows_a_toast(cx: &mut gpui::TestAppContext) {
+    use crate::lsp::{LanguageAdapter::*, install::Status};
+    use gpui::AppContext;
+    let repo = comparison(1);
+    let (data, view, cx) = open_view(&repo, cx);
+    let mut other = None;
+    cx.add_window_view(|w, cx| {
+        let viewer = cx.new(|cx| crate::viewer::Viewer::new(data.path().into(), w, cx));
+        other = Some(viewer.clone());
+        gpui_component::Root::new(viewer, w, cx)
+    });
+    let other = other.unwrap();
+    cx.update(|_, cx| {
+        let server = view.read(cx).language_servers[&Python].clone();
+        assert_eq!(server, other.read(cx).language_servers[&Python]);
+        for window in [&view, &other] {
+            window.update(cx, |v, cx| assert!(v.server_ready(Python, cx).is_some()));
+        }
+        assert!(matches!(server.read(cx).status, Status::Checking));
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(view.read(cx).server_notices.current(), Some(Python));
+        assert_eq!(other.read(cx).server_notices.current(), None);
+        let server = view.read(cx).language_servers[&Kotlin].clone();
+        server.update(cx, |s, cx| s.install(cx));
+        other.update(cx, |v, cx| assert!(v.server_ready(Kotlin, cx).is_some()));
+    });
+    cx.run_until_parked();
+    advance_animation(cx, 8400);
+    advance_animation(cx, 300);
+    cx.update(|_, cx| {
+        assert_eq!(view.read(cx).server_notices.current(), None);
+        assert_eq!(other.read(cx).server_notices.current(), None);
+    });
+}
+
+#[gpui::test]
 fn missing_server_notices_queue_pause_and_reveal_settings(cx: &mut gpui::TestAppContext) {
     use crate::lsp::{LanguageAdapter::*, install::Status};
     let repo = comparison(1);
@@ -1004,7 +1120,7 @@ fn missing_server_notices_queue_pause_and_reveal_settings(cx: &mut gpui::TestApp
         assert!(v.page == Page::Settings);
         assert!(matches!(
             v.language_servers[&Kotlin].read(cx).status,
-            Status::Missing
+            Status::Failed(_)
         ));
         v.language_servers[&Go]
             .clone()

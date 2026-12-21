@@ -27,7 +27,7 @@ use gpui_component::{
     Theme, ThemeMode, VirtualListScrollHandle,
     input::{InputEvent, InputState},
 };
-pub(crate) use server_notices::{ServerToast, WarningToast};
+pub(crate) use server_notices::{ServerMessage, ServerToast, WarningToast};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -192,6 +192,7 @@ pub struct Viewer {
     pub find_open: bool,
     pub diff_menu: Option<crate::interface::context_ui::DiffMenu>,
     pub folder_counts_slide: Slide,
+    pub recent_tabs_slide: Slide,
     pub sidebar_focus: FocusHandle,
     pub notes_scroll: ScrollHandle,
     pub editing_card: ScrollAnchor,
@@ -524,6 +525,7 @@ impl Viewer {
         subscriptions.push(cx.observe_window_activation(window, |v: &mut Self, w, cx| {
             if !w.is_window_active() {
                 v.selection_drag = None;
+                v.finish_tab_cycle(cx);
             }
             cx.notify();
         }));
@@ -551,6 +553,7 @@ impl Viewer {
         let whitespace_slide = Slide::switch(state.show_whitespace);
         let signs_slide = Slide::switch(state.show_line_signs);
         let folder_counts_slide = Slide::switch(state.show_folder_line_counts);
+        let recent_tabs_slide = Slide::switch(state.cycle_recent_tabs);
         let reviewed_slide = Slide::switch(state.show_reviewed);
         let preset_slides = state.presets.map(|hidden| Slide::switch(!hidden));
         let notes_scroll = ScrollHandle::new();
@@ -597,6 +600,7 @@ impl Viewer {
             find_open: false,
             diff_menu: None,
             folder_counts_slide,
+            recent_tabs_slide,
             open_swatches: None,
             color_pickers: std::array::from_fn(|_| ColorPickerUi {
                 bounds: Default::default(),

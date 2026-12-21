@@ -166,6 +166,10 @@ pub struct Palette {
     pub border: u32,
     pub accent: u32,
     pub tint: u32,
+    pub tint_hover: u32,
+    pub tint_pressed: u32,
+    pub tint_hover_ink: u32,
+    pub tint_pressed_ink: u32,
     pub on_accent: u32,
     pub plus: u32,
     pub minus: u32,
@@ -312,6 +316,8 @@ impl Palette {
             readable_ink(choice.seed(name, dark), dark, |ink| mix(bg, ink, 20))
         };
         let accent = tone(interface.accent);
+        let tint_hover = mix(bg, accent, 25);
+        let tint_pressed = mix(bg, accent, 30);
         let (panel, layer) = match interface.background {
             ColorChoice::Theme => (bg, mix(bg, if dark { 0xffffff } else { 0 }, 6)),
             choice => {
@@ -338,6 +344,10 @@ impl Palette {
                 0xffffff
             },
             tint: mix(bg, accent, 20),
+            tint_hover,
+            tint_pressed,
+            tint_hover_ink: readable_ink(accent, dark, |_| tint_hover),
+            tint_pressed_ink: readable_ink(accent, dark, |_| tint_pressed),
             plus,
             minus,
             add_bg: mix(bg, plus, 11),
@@ -352,11 +362,39 @@ impl Palette {
         }
     }
     pub fn warning(&self) -> u32 {
+        self.warning_on(self.layer)
+    }
+
+    pub(crate) fn warning_on(&self, surface: u32) -> u32 {
         readable_ink(
             if self.dark { 0xffa657 } else { 0xb54b00 },
             self.dark,
-            |_| self.layer,
+            |_| surface,
         )
+    }
+
+    // Picker labels are shaped before GPUI applies hover styles. Use ink
+    // that works on both backgrounds without reshaping on pointer movement.
+    pub(crate) fn for_row(self, selected: bool) -> Self {
+        if !selected {
+            return self;
+        }
+        let ink = |color| readable_ink(color, self.dark, |_| self.tint_hover);
+        Self {
+            text: ink(self.text),
+            dim: ink(self.dim),
+            plus: ink(self.plus),
+            minus: ink(self.minus),
+            ..self
+        }
+    }
+
+    pub(crate) fn row_hover(&self, selected: bool) -> u32 {
+        if selected {
+            self.tint_hover
+        } else {
+            self.layer
+        }
     }
 
     pub fn note_bg(&self) -> u32 {
@@ -420,6 +458,60 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_rows_and_buttons_keep_their_accent_and_contrast() {
+        for &name in THEMES {
+            for system_dark in [false, true] {
+                let choices = ColorChoice::PRESETS
+                    .into_iter()
+                    .chain([0, 0xffffff, 0xff00ff, 0x777777].map(ColorChoice::Custom));
+                for accent in choices {
+                    let p = Palette::with_colors(
+                        name,
+                        system_dark,
+                        InterfaceColors {
+                            accent,
+                            background: ColorChoice::Teal,
+                        },
+                    );
+                    assert_eq!(p.row_hover(false), p.layer);
+                    assert_eq!(p.row_hover(true), p.tint_hover);
+                    assert_ne!(p.tint_hover, p.layer);
+                    assert_ne!(p.tint_hover, p.tint);
+                    assert_ne!(p.tint_pressed, p.tint_hover);
+                    let row = p.for_row(true);
+                    for bg in [p.tint, p.tint_hover] {
+                        for ink in [
+                            row.text,
+                            row.dim,
+                            row.plus,
+                            row.minus,
+                            row.warning_on(p.tint_hover),
+                        ] {
+                            assert!(
+                                contrast(ink, bg) >= 4.5,
+                                "{name} {accent:?} {ink:x} on {bg:x}"
+                            );
+                        }
+                    }
+                    for (bg, ink) in [
+                        (p.tint_hover, p.tint_hover_ink),
+                        (p.tint_pressed, p.tint_pressed_ink),
+                    ] {
+                        assert!(
+                            contrast(ink, bg) >= 4.5,
+                            "{name} {accent:?} {ink:x} on {bg:x}"
+                        );
+                        assert!(
+                            contrast(p.accent, bg) >= 3.,
+                            "{name} {accent:?} accent icon on {bg:x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn interface_color_choices_are_independent_in_every_theme() {

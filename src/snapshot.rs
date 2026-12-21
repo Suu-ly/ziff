@@ -317,6 +317,21 @@ pub struct Selection {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TabId(pub usize);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum TabDirection {
+    Forward,
+    Backward,
+}
+
+impl TabDirection {
+    pub fn step(self, current: usize, count: usize) -> usize {
+        match self {
+            Self::Forward => (current + 1) % count,
+            Self::Backward => (current + count - 1) % count,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OpenMode {
     Preview,
@@ -456,6 +471,9 @@ pub struct Workspace {
     pub sidebar: VirtualListScrollHandle,
     pub tree_edge: ScrollEdge,
     pub tabs: Vec<Tab>,
+    // Most recent first. The active tab moves through this fixed order until Ctrl is released.
+    recent: Vec<TabId>,
+    cycling: bool,
     closed: VecDeque<ClosedTab>,
     moved_tab: Option<(PathBuf, PathBuf)>,
     pub active: Option<usize>,
@@ -481,6 +499,8 @@ impl Default for Workspace {
             sidebar: VirtualListScrollHandle::new(),
             tree_edge: Default::default(),
             tabs: Vec::new(),
+            recent: Vec::new(),
+            cycling: false,
             closed: VecDeque::new(),
             moved_tab: None,
             active: None,
@@ -541,6 +561,7 @@ impl Workspace {
             .filter(|id| self.tab_indices.contains_key(id));
         self.tab_paths
             .retain(|_, id| self.tab_indices.contains_key(id));
+        self.recent.retain(|id| self.tab_indices.contains_key(id));
     }
     pub fn tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active?)
@@ -563,7 +584,36 @@ impl Workspace {
     pub fn activate(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active = Some(index);
+            self.record_visit();
         }
+    }
+    fn record_visit(&mut self) {
+        self.cycling = false;
+        if let Some(id) = self.tab().map(|tab| tab.id)
+            && self.recent.first() != Some(&id)
+        {
+            self.recent.retain(|&other| other != id);
+            self.recent.insert(0, id);
+        }
+    }
+    pub fn cycling_tabs(&self) -> bool {
+        self.cycling
+    }
+    pub fn cycle_recent(&mut self, direction: TabDirection) {
+        let Some(tab) = self.tab() else { return };
+        let Some(current) = self.recent.iter().position(|&id| id == tab.id) else {
+            return;
+        };
+        let next = direction.step(current, self.recent.len());
+        self.active = self.tab_index(self.recent[next]);
+        self.cycling = true;
+    }
+    pub fn finish_cycle(&mut self) -> bool {
+        if !self.cycling {
+            return false;
+        }
+        self.record_visit();
+        true
     }
     pub fn promote(&mut self, id: TabId) -> bool {
         if self.preview_tab != Some(id) {
@@ -591,6 +641,7 @@ impl Workspace {
             OpenMode::Permanent => None,
         };
         let index = if let Some(i) = replaced.and_then(|id| self.tab_index(id)) {
+            self.recent.retain(|&id| id != self.tabs[i].id);
             self.tab_indices.remove(&self.tabs[i].id);
             self.tab_paths.remove(&self.tabs[i].path);
             self.tabs[i] = tab;
@@ -688,6 +739,7 @@ impl Workspace {
 
     pub fn close(&mut self, index: usize) {
         let tab = self.tabs.remove(index);
+        let closed_active = self.active == Some(index);
         if self.closed.len() == CLOSED_TAB_LIMIT {
             self.closed.pop_front();
         }
@@ -710,6 +762,9 @@ impl Workspace {
                 }
             })
         });
+        if closed_active {
+            self.record_visit();
+        }
     }
     pub fn request_listing(&mut self, revision: &(PathBuf, String)) -> ListingRequest {
         if &self.request.revision != revision
@@ -734,6 +789,7 @@ impl Workspace {
 
     // GPU handles stay here. The old file buffers and tree can be reclaimed off-thread.
     pub fn begin_listing(&mut self, revision: (PathBuf, String)) -> impl Send + use<> {
+        self.finish_cycle();
         if self.revision.as_ref() != Some(&revision) {
             self.closed.clear();
         }
@@ -756,6 +812,7 @@ impl Workspace {
             .is_some_and(|(root, _)| root != &revision.0)
         {
             self.tabs.clear();
+            self.recent.clear();
             self.preview_tab = None;
             self.tab_indices.clear();
             self.tab_paths.clear();
@@ -814,6 +871,7 @@ impl Workspace {
                 .filter(|_| !self.tabs.is_empty())
                 .map(|i| i.min(self.tabs.len() - 1))
         });
+        self.record_visit();
         self.tree.install(tree);
         self.listing_data = listing;
         moved || self.tabs.len() != count
@@ -855,9 +913,11 @@ mod tests {
         assert_eq!(files.tabs.len(), 2);
         assert_eq!(files.tabs[0].id, loading.id);
         let id = files.tabs[1].id;
+        assert_eq!(files.recent, [id, loading.id]);
         files.begin_listing(("repo".into(), "two".into()));
         files.accept(listing(&["c"]));
         assert_eq!(files.preview_tab, Some(id));
+        assert_eq!(files.recent, [id]);
         assert_eq!(files.tab_index(id), Some(0));
         files.begin_listing(("repo".into(), "three".into()));
         files.accept(listing(&["a"]));
@@ -865,6 +925,7 @@ mod tests {
         files.open_new(Path::new("a"), OpenMode::Preview, focus());
         files.begin_listing(("other".into(), "one".into()));
         assert!(files.preview_tab.is_none());
+        assert!(files.recent.is_empty());
     }
 
     #[gpui::test]

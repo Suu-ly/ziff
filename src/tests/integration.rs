@@ -39,17 +39,21 @@ impl ReviewProvider for Fixture {
     fn authenticate(&self, _: &Operation) -> anyhow::Result<SessionChange> {
         Ok(SessionChange::Existing)
     }
-    fn resolve(&self, request: Request<'_, str>) -> anyhow::Result<Vec<Target>> {
+    fn resolve(&self, request: Request<'_, str>) -> anyhow::Result<Vec<ReviewChoice>> {
+        let choice = |number: u64| ReviewChoice {
+            target: target(number),
+            label: number.to_string(),
+        };
         match request.value.split('?').next().unwrap() {
-            "review:list" => Ok(vec![target(19), target(20)]),
+            "review:list" => Ok(vec![choice(19), choice(20)]),
             "review:missing" => anyhow::bail!("Missing change"),
             "review:slow" => {
                 request.operation.output(Command::new("sleep").arg("5"))?;
                 unreachable!()
             }
-            "review:19" => Ok(vec![target(19)]),
-            "review:21" => Ok(vec![target(21)]),
-            _ => Ok(vec![target(20)]),
+            "review:19" => Ok(vec![choice(19)]),
+            "review:21" => Ok(vec![choice(21)]),
+            _ => Ok(vec![choice(20)]),
         }
     }
     fn matches_remote(&self, _: &Target, url: &str) -> bool {
@@ -127,9 +131,6 @@ impl IntegrationUi for TestUi {
             trailing_width: 40.,
             hint: "Review link",
         }
-    }
-    fn choice(&self, target: &Target) -> String {
-        target.number.to_string()
     }
     fn modal(&self, m: ReviewModal) -> Stateful<Div> {
         let button = div()
@@ -245,6 +246,33 @@ fn scroll_body(cx: &mut gpui::VisualTestContext, scroll: &gpui::ScrollHandle, de
         ..Default::default()
     });
     cx.run_until_parked();
+}
+
+#[gpui::test]
+fn long_review_choices_reserve_space_for_the_repository(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_with(&repo, fixture(repo.path()), cx);
+    cx.simulate_resize(size(px(410.), px(370.)));
+    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_input("review:list");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let choices = &mut v.picker.as_mut().unwrap().requests;
+            choices[1].label = format!("#20  {}", "feature".repeat(40));
+            cx.notify();
+        })
+    });
+    advance_animation(cx, 200);
+    let row = cx.debug_bounds("review-choice-1").unwrap();
+    let repo = cx.debug_bounds("Repository group/repo").unwrap();
+    assert!(repo.size.width > px(0.) && repo.right() <= row.right());
+    assert!(repo.left() > row.center().x);
+    cx.simulate_mouse_move(row.center(), None, Default::default());
+    cx.run_until_parked();
+    advance_animation(cx, 600);
+    assert!(cx.debug_bounds("Full review label").is_some());
 }
 
 #[gpui::test]
@@ -1505,7 +1533,7 @@ fn external_submit_cannot_confirm_replacement_choices(cx: &mut gpui::TestAppCont
     cx.update(|_, cx| {
         let v = view.read(cx);
         let p = v.picker.as_ref().unwrap();
-        assert_eq!(p.requests[0].number, 20);
+        assert_eq!(p.requests[0].target.number, 20);
         assert!(v.review_load.is_none() && v.session.is_none() && p.review_error.is_none());
     });
 }

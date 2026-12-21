@@ -1,5 +1,4 @@
-//! The shared installation decides whether to announce a missing tool. Only
-//! the window requesting it should display a notice or own a dismissal timer.
+//! Installations are shared. Only the window that starts a check owns its notices.
 use super::*;
 use crate::lsp::{LanguageAdapter, Tools, install::Status};
 use std::collections::VecDeque;
@@ -16,8 +15,16 @@ enum Phase {
 #[derive(Clone, Copy)]
 pub(crate) struct ServerToast {
     pub adapter: LanguageAdapter,
+    pub message: ServerMessage,
     pub progress: f32,
     pub exiting: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServerMessage {
+    Installing,
+    Installed,
+    Missing,
 }
 
 pub(crate) struct WarningToast {
@@ -110,23 +117,32 @@ impl ToastClock {
     }
 }
 
+enum RequestPhase {
+    Checking,
+    Installing,
+}
+
 #[derive(Default)]
 pub(crate) struct ServerNotices {
-    checking: HashSet<LanguageAdapter>,
-    queue: VecDeque<LanguageAdapter>,
+    // Progress can continue after the toast expires or the user opens Settings.
+    requests: HashMap<LanguageAdapter, RequestPhase>,
+    queue: VecDeque<(LanguageAdapter, ServerMessage)>,
     clock: ToastClock,
     pub(crate) reveal: Option<LanguageAdapter>,
 }
 
 impl ServerNotices {
-    #[cfg(test)]
+    pub(crate) fn requested(&mut self, adapter: LanguageAdapter) {
+        self.requests.insert(adapter, RequestPhase::Checking);
+    }
+
     pub(crate) fn current(&self) -> Option<LanguageAdapter> {
-        self.queue.front().copied()
+        self.queue.front().map(|&(adapter, _)| adapter)
     }
 
     pub(crate) fn dismiss(&mut self, adapter: LanguageAdapter, cx: &Context<Viewer>) {
-        if self.queue.front() != Some(&adapter) {
-            self.queue.retain(|a| *a != adapter);
+        if self.current() != Some(adapter) {
+            self.queue.retain(|&(a, _)| a != adapter);
             return;
         }
         match self.clock.phase {
@@ -136,11 +152,31 @@ impl ServerNotices {
         }
     }
 
-    fn announce(&mut self, adapter: LanguageAdapter, now: Instant) {
-        if self.queue.front() == Some(&adapter) {
-            self.clock.refresh(now);
-        } else if !self.queue.contains(&adapter) {
-            self.queue.push_back(adapter);
+    fn started(&mut self, adapter: LanguageAdapter) {
+        if let Some(phase @ RequestPhase::Checking) = self.requests.get_mut(&adapter) {
+            *phase = RequestPhase::Installing;
+            self.queue.push_back((adapter, ServerMessage::Installing));
+        }
+    }
+
+    fn ready(&mut self, adapter: LanguageAdapter, cx: &Context<Viewer>) {
+        if let Some((_, message)) = self.queue.iter_mut().find(|(a, _)| *a == adapter) {
+            match message {
+                ServerMessage::Installing => *message = ServerMessage::Installed,
+                ServerMessage::Missing => self.dismiss(adapter, cx),
+                ServerMessage::Installed => {}
+            }
+        }
+    }
+
+    fn unavailable(&mut self, adapter: LanguageAdapter, now: Instant) {
+        if let Some((_, message)) = self.queue.iter_mut().find(|(a, _)| *a == adapter) {
+            *message = ServerMessage::Missing;
+            if self.current() == Some(adapter) {
+                self.clock.refresh(now);
+            }
+        } else {
+            self.queue.push_back((adapter, ServerMessage::Missing));
         }
     }
 
@@ -150,7 +186,7 @@ impl ServerNotices {
     }
 
     pub(crate) fn hover(&mut self, adapter: LanguageAdapter, over: bool) {
-        if self.clock.phase == Phase::Showing && self.queue.front() == Some(&adapter) {
+        if self.clock.phase == Phase::Showing && self.current() == Some(adapter) {
             self.clock.hovered = over;
         }
     }
@@ -164,12 +200,13 @@ impl ServerNotices {
         if self.clock.finished(cx.background_executor().now(), animate) {
             self.advance();
         }
-        let adapter = *self.queue.front()?;
+        let &(adapter, message) = self.queue.front()?;
         let progress = self.clock.tick(blocked, animate, cx, move |v, cx| {
             v.server_notices.dismiss(adapter, cx)
         })?;
         Some(ServerToast {
             adapter,
+            message,
             progress,
             exiting: self.clock.phase == Phase::Exiting,
         })
@@ -249,11 +286,12 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> Option<async_channel::Receiver<Tools>> {
         let server = &self.language_servers[&adapter];
-        if matches!(
-            server.read(cx).status,
-            Status::Available | Status::Installing(_)
-        ) {
-            self.server_notices.checking.insert(adapter);
+        // Hover and definition requests can arrive before the usual file warm-up.
+        if matches!(server.read(cx).status, Status::Available) {
+            if self.files.cycling_tabs() {
+                return None;
+            }
+            self.server_notices.requested(adapter);
         }
         server.update(cx, |s, cx| s.ready(cx))
     }
@@ -264,18 +302,21 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let server = &self.language_servers[&adapter];
-        if !matches!(server.read(cx).status, Status::Missing) {
-            self.server_notices.dismiss(adapter, cx);
+        let notices = &mut self.server_notices;
+        match &server.read(cx).status {
+            Status::Checking => return notices.dismiss(adapter, cx),
+            Status::Installing(_) => return notices.started(adapter),
+            Status::Ready(_) => notices.ready(adapter, cx),
+            Status::Available | Status::Removed => notices.dismiss(adapter, cx),
+            Status::Missing | Status::Failed(_) => {
+                if notices.requests.contains_key(&adapter)
+                    && server.update(cx, |s, _| s.claim_missing_notice())
+                {
+                    notices.unavailable(adapter, cx.background_executor().now());
+                }
+            }
         }
-        if matches!(server.read(cx).status, Status::Installing(_)) {
-            return;
-        }
-        if self.server_notices.checking.remove(&adapter)
-            && server.update(cx, |s, _| s.claim_missing_notice())
-        {
-            self.server_notices
-                .announce(adapter, cx.background_executor().now());
-        }
+        notices.requests.remove(&adapter);
     }
 
     pub(crate) fn reveal_server(

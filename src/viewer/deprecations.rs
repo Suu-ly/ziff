@@ -106,7 +106,8 @@ impl Viewer {
             .files
             .tab()
             .filter(|tab| {
-                tab.preview().is_none()
+                !self.files.cycling_tabs()
+                    && tab.preview().is_none()
                     && self
                         .files
                         .highlight_table()

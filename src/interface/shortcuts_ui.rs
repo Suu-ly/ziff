@@ -47,7 +47,7 @@ impl Viewer {
                     .pt(dp(if i == 0 { 8. } else { 4. }))
                     .when(i + 1 == panel.commands.len(), |row| row.pb_2())
                     .child(
-                        self.shortcut_row(i, cmd, panel, cx)
+                        self.shortcut_row(i, cmd, panel, w, cx)
                             .when(i == 0, |row| row.debug_selector(|| "First shortcut".into()))
                             .when(i + 1 == panel.commands.len(), |row| {
                                 row.debug_selector(|| "Last shortcut".into())
@@ -87,15 +87,20 @@ impl Viewer {
         i: usize,
         cmd: Shortcut,
         panel: &ShortcutPanel,
+        w: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let p = self.colors;
+        let focused = panel.rows[i].is_focused(w);
+        // Clear is the row's only focusable child.
+        let clear_focused = !focused && panel.rows[i].contains_focused(w, cx);
+        let recording = panel.capture == Some(cmd);
+        let selected = focused || recording;
+        let p = self.colors.for_row(selected);
         let name = self.state.shortcuts.label(cmd);
         let keys = self.state.shortcuts.hint(cmd);
         let bound = !keys.is_empty();
-        let recording = panel.capture == Some(cmd);
         let caps = if recording {
-            label("Press keys…", p.accent)
+            label("Press keys…", p.tint_hover_ink)
         } else if bound {
             label(keys, p.text)
                 .debug_selector(move || format!("Shortcut keys {}", name))
@@ -121,7 +126,7 @@ impl Viewer {
                     .tab_stop(true)
                     .cursor_pointer()
                     .focus(move |s| s.bg(rgb(p.tint)))
-                    .hover(move |s| s.bg(rgb(p.layer)))
+                    .hover(move |s| s.bg(rgb(p.row_hover(clear_focused))))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         cx.stop_propagation();
                         v.clear_shortcut(cmd, cx)
@@ -132,14 +137,14 @@ impl Viewer {
             .child(
                 row()
                     .id(("shortcut-row", i))
+                    .text_color(rgb(p.text))
                     .w_full()
                     .rounded(dp(8.))
                     .debug_selector(move || format!("Bind {}", name))
                     .track_focus(&panel.rows[i])
                     .cursor_pointer()
-                    .focus(move |s| s.bg(rgb(p.tint)))
-                    .hover(move |s| s.bg(rgb(p.tint)))
-                    .when(recording, |s| s.bg(rgb(p.tint)))
+                    .when(selected, |s| s.bg(rgb(p.tint)))
+                    .hover(move |s| s.bg(rgb(if selected { p.tint_hover } else { p.tint })))
                     .gap_2()
                     .px_2()
                     .py_1()

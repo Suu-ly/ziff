@@ -26,11 +26,14 @@ impl Adapter {
         root.join(format!("{}-{}", self.id(), self.version()))
     }
     pub fn executable(self, root: &Path) -> PathBuf {
-        self.destination(root).join(match self {
+        self.destination(root).join(self.executable_path())
+    }
+    pub(super) fn executable_path(self) -> &'static str {
+        match self {
             Self::TypeScript => "lib/tsc",
             Self::Kotlin => "bin/intellij-server",
             _ => self.id(),
-        })
+        }
     }
     fn package(self, arch: &str) -> Result<(String, &'static str)> {
         ensure!(
@@ -119,6 +122,9 @@ fn find(name: &str) -> Option<PathBuf> {
         .map(|dir| dir.join(name))
         .find(|p| p.is_file())
 }
+pub(super) fn go_tool() -> Option<PathBuf> {
+    if cfg!(test) { None } else { find("go") }
+}
 fn output(program: &Path, args: &[&str]) -> Option<String> {
     let result = Command::new(program)
         .args(args)
@@ -187,9 +193,8 @@ pub fn prepare(
     let dir = adapter.destination(stage.path());
     fs::create_dir(&dir)?;
     if adapter == Adapter::Go {
-        ensure!(!cfg!(test), "Automatic Go installs disabled in tests");
+        let go = go_tool().context("Install Go to use gopls, then retry.")?;
         progress("Compiling");
-        let go = find("go").context("Install Go to use gopls, then retry.")?;
         let result = Command::new(go)
             .current_dir(stage.path())
             .env("GOBIN", &dir)

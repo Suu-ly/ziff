@@ -1260,6 +1260,101 @@ fn check_cached_file_tabs(cx: &mut VisualTestContext, view: &gpui::Entity<Viewer
     );
 }
 
+#[gpui::test]
+fn recent_tab_cycle_commits_only_on_control_release(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(4);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, WORKSPACE_MS);
+    for i in 0..4 {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.open_snapshot_file(
+                    Path::new(&format!("file{i:02}.txt")),
+                    OpenMode::Permanent,
+                    cx,
+                );
+            })
+        });
+    }
+    cx.run_until_parked();
+    let check = |cx: &mut VisualTestContext, keys: &str, expected| {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let files = &view.read(cx).files;
+            assert_eq!(files.active, Some(expected), "{keys}");
+            assert_eq!(
+                files.tab().unwrap().path,
+                Path::new(&format!("file{expected:02}.txt"))
+            );
+        });
+    };
+    check(cx, "ctrl-tab", 0);
+    check(cx, "ctrl-shift-tab", 3);
+    cx.update(|_, cx| view.update(cx, |v, _| v.state.cycle_recent_tabs = true));
+    // The last visits are 3, 0, 2, 1. Holding Ctrl keeps that order stable.
+    check(cx, "ctrl-tab", 0);
+    check(cx, "ctrl-tab", 2);
+    check(cx, "ctrl-shift-tab", 0);
+    check(cx, "ctrl-tab ctrl-tab ctrl-tab", 3);
+    check(cx, "ctrl-tab ctrl-tab", 2);
+    cx.simulate_modifiers_change(Modifiers::default());
+    check(cx, "ctrl-tab", 3);
+    cx.simulate_modifiers_change(Modifiers::default());
+    check(cx, "ctrl-tab", 2);
+    cx.simulate_modifiers_change(Modifiers::default());
+    check(cx, "cmd-shift-[", 1);
+    check(cx, "cmd-1", 0);
+    check(cx, "ctrl-shift-tab", 3);
+    cx.simulate_modifiers_change(Modifiers::default());
+    check(cx, "cmd-w", 2);
+    check(cx, "ctrl-tab", 0);
+    cx.simulate_modifiers_change(Modifiers::default());
+    check(cx, "cmd-shift-t", 3);
+    check(cx, "ctrl-tab", 0);
+}
+
+#[gpui::test]
+fn cycling_past_a_file_does_not_install_its_server(cx: &mut gpui::TestAppContext) {
+    use crate::lsp::{LanguageAdapter::Python, install::Status};
+    let repo = repository();
+    fs::write(repo.path().join("other.py"), "count = 1").unwrap();
+    fs::write(repo.path().join("note.txt"), "before").unwrap();
+    commit(repo.path(), "base");
+    run(repo.path(), &["switch", "-qc", "topic"]);
+    fs::write(repo.path().join("note.txt"), "after").unwrap();
+    commit(repo.path(), "change");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, WORKSPACE_MS);
+    let server = cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.cycle_recent_tabs = true;
+            for name in ["other.py", "note.txt"] {
+                v.open_snapshot_file(Path::new(name), OpenMode::Permanent, cx);
+            }
+            v.language_servers[&Python].clone()
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-tab");
+    advance_animation(cx, 500);
+    cx.update(|_, cx| {
+        assert_eq!(view.read(cx).files.active, Some(0));
+        assert!(matches!(server.read(cx).status, Status::Available));
+    });
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.simulate_modifiers_change(Modifiers::default());
+    advance_animation(cx, 500);
+    assert!(cx.update(|_, cx| matches!(server.read(cx).status, Status::Available)));
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.simulate_modifiers_change(Modifiers::default());
+    advance_animation(cx, 500);
+    // The offline installer reports a failure only for the committed tab.
+    assert!(cx.update(|_, cx| matches!(server.read(cx).status, Status::Failed(_))));
+}
+
 fn check_file_tab_keys(cx: &mut VisualTestContext, view: &gpui::Entity<Viewer>) {
     for (key, active) in [
         ("ctrl-tab", 1),
@@ -1761,9 +1856,9 @@ fn deprecations_follow_visible_revisions_tabs_and_server_availability(
             std::thread::sleep(Duration::from_millis(10));
         }
     };
-    // Missing tools still allow local JSDoc declaration styling.
+    // A failed initial install still allows local JSDoc declaration styling.
     advance_animation(cx, 350);
-    assert!(cx.update(|_, cx| matches!(server.read(cx).status, Status::Missing)));
+    assert!(cx.update(|_, cx| matches!(server.read(cx).status, Status::Failed(_))));
     assert_eq!(
         counts(cx, Side::Source),
         (vec!["legacy".to_string()], vec![])

@@ -1,4 +1,4 @@
-use crate::viewer::*;
+use crate::{snapshot::TabDirection, viewer::*};
 use gpui::{prelude::*, *};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 pub enum FileTabCommand {
     Close,
     Reopen,
-    Next,
-    Previous,
+    Cycle(TabDirection),
+    Adjacent(TabDirection),
     Position(usize),
     Last,
 }
@@ -18,13 +18,13 @@ impl FileTabCommand {
     pub const KEYS: &[(&str, Self)] = &[
         ("cmd-w", Self::Close),
         ("cmd-shift-t", Self::Reopen),
-        ("ctrl-tab", Self::Next),
-        ("ctrl-shift-tab", Self::Previous),
-        ("cmd-shift-]", Self::Next),
-        ("cmd-shift-[", Self::Previous),
+        ("ctrl-tab", Self::Cycle(TabDirection::Forward)),
+        ("ctrl-shift-tab", Self::Cycle(TabDirection::Backward)),
+        ("cmd-shift-]", Self::Adjacent(TabDirection::Forward)),
+        ("cmd-shift-[", Self::Adjacent(TabDirection::Backward)),
         // AppKit delivers shifted punctuation as its resulting character.
-        ("cmd-}", Self::Next),
-        ("cmd-{", Self::Previous),
+        ("cmd-}", Self::Adjacent(TabDirection::Forward)),
+        ("cmd-{", Self::Adjacent(TabDirection::Backward)),
         ("cmd-1", Self::Position(0)),
         ("cmd-2", Self::Position(1)),
         ("cmd-3", Self::Position(2)),

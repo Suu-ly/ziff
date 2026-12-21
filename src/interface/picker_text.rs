@@ -196,6 +196,10 @@ impl LabelKey {
 }
 
 impl Label {
+    pub fn truncated(&self, original: &str) -> bool {
+        self.line.text.as_ref() != original
+    }
+
     pub fn width(&self) -> Pixels {
         self.line.width.ceil()
     }

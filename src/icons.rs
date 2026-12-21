@@ -63,6 +63,7 @@ tabler_icons! {
     Settings => ("settings", 16),
     Split => ("layout-columns", 16),
     Find => ("search", 16),
+    LetterSpacing => ("letter-spacing", 16),
     Inline => ("layout-rows", 16),
     Svg => ("svg", 16),
     Play => ("player-play", 16),

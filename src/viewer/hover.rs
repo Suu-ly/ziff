@@ -201,7 +201,7 @@ impl Viewer {
         let document = self
             .files
             .tab()
-            .filter(|_| self.files.text().is_some())
+            .filter(|tab| !self.files.cycling_tabs() && tab.text().is_some())
             .map(|tab| self.source_document(tab.path.clone()));
         self.schedule_warm(document, WARM_DELAY, cx);
     }

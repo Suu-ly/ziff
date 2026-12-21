@@ -478,7 +478,7 @@ pub struct FilePicker {
     pub edge: crate::motion::ScrollEdge,
     pub kind: PickerKind,
     pub branches: Arc<[Branch]>,
-    pub requests: Vec<crate::integration::Target>,
+    pub requests: Vec<crate::integration::ReviewChoice>,
     pub review_error: Option<String>,
     // Keep mounted row indices paired with their original branches until ranking finishes.
     pub incoming_branches: Option<Arc<[Branch]>>,

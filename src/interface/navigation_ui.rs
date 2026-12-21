@@ -313,7 +313,6 @@ impl Viewer {
     ) -> AnyElement {
         let source = self.tree_source(mode);
         let tree_row = &self.tree_for(mode).rows()[ix];
-        let p = self.colors;
         let active = match &tree_row.entry {
             Entry::Directory { .. } => false,
             Entry::File(i) if mode == WorkspaceMode::File => self
@@ -327,6 +326,7 @@ impl Viewer {
                     == Some(*i)
             }
         };
+        let p = self.colors.for_row(active);
         let base = row()
             .group("tree-row")
             .w_full()
@@ -336,7 +336,7 @@ impl Viewer {
             .px(dp(10.))
             .gap_2()
             .when(active, |s| s.bg(rgb(p.tint)))
-            .hover(move |s| s.bg(rgb(if active { p.tint } else { p.layer })))
+            .hover(move |s| s.bg(rgb(p.row_hover(active))))
             .cursor_pointer();
         // Only the name column clips. Counters are independent of depth and sidebar width.
         let name_column = div().flex_1().min_w_0().h_full().overflow_hidden();
@@ -415,6 +415,13 @@ impl Viewer {
             }
             Entry::File(fi) => {
                 let fi = *fi;
+                let filename = |name: &str| {
+                    let style = TextStyle {
+                        color: rgb(p.text).into(),
+                        ..w.text_style()
+                    };
+                    self.styled_fitted_label(name, px(13.), style, w)
+                };
                 if mode == WorkspaceMode::File {
                     let entry = &self.sidebar_snapshot().entries()[fi];
                     let target = TreeFile {
@@ -435,7 +442,7 @@ impl Viewer {
                                         12.,
                                     ))
                                     .child(
-                                        self.fitted_label(&entry.name(), px(13.), w)
+                                        filename(&entry.name())
                                             .debug_selector(move || format!("tracked-name-{fi}")),
                                     ),
                             ),
@@ -476,7 +483,7 @@ impl Viewer {
                             branch
                                 .child(crate::file_icons::icon(f, p.dark, 12.))
                                 .child(
-                                    self.fitted_label(f.name(), px(13.), w)
+                                    filename(f.name())
                                         .id(("sidebar-name", fi))
                                         .debug_selector(|| format!("sidebar-name-{fi}")),
                                 )
@@ -527,32 +534,59 @@ impl Viewer {
     ) -> Div {
         let zoom = self.state.zoom;
         let width = panel_width - zoom.px(40.); // Two 8 px margins and 12 px insets.
+        let picker = self.picker.as_ref().unwrap();
+        let highlighted = ix == picker.selected;
+        let p = self.colors.for_row(highlighted);
         let regular = |value: String, color, max| {
             text.prepare(text.label(value, color).fit(max), w).element()
         };
         let title = |value: String, max| {
-            text.prepare(text.label(value, self.colors.text).medium().fit(max), w)
+            text.prepare(text.label(value, p.text).medium().fit(max), w)
                 .element()
         };
-        let picker = self.picker.as_ref().unwrap();
         let version = picker.version;
         let source = (picker.kind == PickerKind::Files).then(|| self.tree_source(self.mode()));
         let id = picker.results[ix];
-        let p = self.colors;
+        let mut tooltip = None;
         let (prefix, contents) = match picker.kind {
             PickerKind::External => {
-                let request = &picker.requests[id];
+                const GAP: f32 = 8.;
+                let choice = &picker.requests[id];
+                let repo = choice.target.repo.clone();
+                let available = width - zoom.px(GAP);
+                let repo_width = text.prepare(text.label(repo.clone(), p.dim), w).width();
+                // Leave room for both parts even when either one is very long.
+                let limit = available - repo_width.min(available * 0.4);
+                let primary = text.label(choice.label.clone(), p.text);
+                let label = text.prepare(primary.fit(limit), w);
+                let remaining = available - label.width();
+                if label.truncated(&choice.label) || repo_width > remaining {
+                    tooltip = Some((
+                        format!("{}  {repo}", choice.label),
+                        "Full review label".into(),
+                    ));
+                }
                 (
                     "review-choice",
-                    regular(
-                        self.integration.as_ref().unwrap().ui.choice(request),
-                        p.text,
-                        width,
-                    ),
+                    row()
+                        .gap(dp(GAP))
+                        .child(
+                            label
+                                .element()
+                                .debug_selector(|| format!("Review {}", choice.label)),
+                        )
+                        .child(
+                            regular(repo, p.dim, remaining)
+                                .debug_selector(|| format!("Repository {}", choice.target.repo)),
+                        ),
                 )
             }
             PickerKind::Branch(side) => {
                 let branch = &picker.branches[id];
+                tooltip = Some((
+                    branch.name.clone(),
+                    format!("Full branch name {}", branch.name),
+                ));
                 let current = if picker.incoming_branches.is_some() {
                     side.is_current_branch(&self.review, branch)
                 } else {
@@ -653,12 +687,13 @@ impl Viewer {
                         )
                     }
                     Some(None) => {
-                        let message = fixed("Counts unavailable".into(), p.warning());
+                        let warning = p.warning_on(p.row_hover(highlighted));
+                        let message = fixed("Counts unavailable".into(), warning);
                         let extent = zoom.px(20.) + message.width();
                         (
                             row()
                                 .gap_2()
-                                .child(Symbol::AlertTriangle.icon(p.warning()))
+                                .child(Symbol::AlertTriangle.icon(warning))
                                 .child(message.element()),
                             extent,
                         )
@@ -719,17 +754,17 @@ impl Viewer {
                 .justify_center()
                 .rounded(dp(10.))
                 .cursor_pointer()
-                .when(ix == picker.selected, |s| s.bg(rgb(p.tint)))
-                .hover(move |s| s.bg(rgb(p.layer)))
+                .when(highlighted, |s| s.bg(rgb(p.tint)))
+                .hover(move |s| s.bg(rgb(p.row_hover(highlighted))))
                 .child(contents)
-                .when(matches!(picker.kind, PickerKind::Branch(_)), |row| {
-                    let name = picker.branches[id].name.clone();
+                .when_some(tooltip, |row, (name, selector)| {
                     row.tooltip(move |w, cx| {
                         let name = name.clone();
+                        let selector = selector.clone();
                         gpui_component::tooltip::Tooltip::element(move |w, _| {
                             div()
                                 .max_w(w.viewport_size().width - w.rem_size() * 3.)
-                                .debug_selector(|| format!("Full branch name {name}"))
+                                .debug_selector(|| selector.clone())
                                 .child(name.clone())
                         })
                         .build(w, cx)

@@ -1,6 +1,8 @@
 use super::*;
-use crate::integration::{self, Operation, Request, ReviewProvider, SessionChange, Target};
-use anyhow::{Result, ensure};
+use crate::integration::{
+    self, Operation, Request, ReviewChoice, ReviewProvider, SessionChange, Target,
+};
+use anyhow::{Context as _, Result, ensure};
 
 pub(super) const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const TIMED_OUT: &str =
@@ -40,7 +42,7 @@ struct Ready {
 }
 
 enum Step {
-    Choose(Vec<Target>),
+    Choose(Vec<ReviewChoice>),
     Checkout(Target),
     Ready(Box<Ready>),
 }
@@ -54,18 +56,19 @@ impl Load {
     ) -> Result<Step> {
         let current = || op.current();
         ensure!(current(), "Cancelled");
-        let mut choices = match self.link {
-            Link::Input(input) => provider.resolve(Request {
-                operation: op,
-                value: &input,
-            })?,
-            Link::Request(target) => vec![target],
+        let target = match self.link {
+            Link::Request(target) => target,
+            Link::Input(input) => {
+                let mut choices = provider.resolve(Request {
+                    operation: op,
+                    value: &input,
+                })?;
+                if choices.len() > 1 {
+                    return Ok(Step::Choose(choices));
+                }
+                choices.pop().context("No reviews found.")?.target
+            }
         };
-        ensure!(!choices.is_empty(), "No reviews found.");
-        if choices.len() > 1 {
-            return Ok(Step::Choose(choices));
-        }
-        let target = choices.remove(0);
         let Some(remote) = integration::matching_remote(op, &self.checkout, |url| {
             provider.matches_remote(&target, url)
         }) else {
@@ -173,8 +176,7 @@ impl Viewer {
             picker
                 .requests
                 .get(choice.unwrap_or(picker.selected))
-                .cloned()
-                .map(Link::Request)
+                .map(|choice| Link::Request(choice.target.clone()))
         }
     }
 

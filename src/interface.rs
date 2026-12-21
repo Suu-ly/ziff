@@ -298,11 +298,36 @@ fn button_shape(id: impl Into<ElementId>) -> Stateful<Div> {
     button_frame(id).focusable().tab_stop(true).cursor_pointer()
 }
 
+fn control_hover(selected: bool, p: Palette) -> impl FnOnce(StyleRefinement) -> StyleRefinement {
+    move |style| {
+        if selected {
+            style
+                .bg(rgb(p.tint_hover))
+                .text_color(rgb(p.tint_hover_ink))
+        } else {
+            style.bg(Hsla::from(rgb(p.text)).opacity(if p.dark { 0.14 } else { 0.09 }))
+        }
+    }
+}
+
+fn control_press(selected: bool, p: Palette) -> impl FnOnce(StyleRefinement) -> StyleRefinement {
+    move |style| {
+        if selected {
+            style
+                .bg(rgb(p.tint_pressed))
+                .text_color(rgb(p.tint_pressed_ink))
+        } else {
+            style.bg(Hsla::from(rgb(p.accent)).opacity(0.24))
+        }
+    }
+}
+
 pub fn control(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
     button_shape(id)
+        .text_color(rgb(if selected { p.accent } else { p.text }))
         .when(selected, |s| s.bg(rgb(p.tint)))
-        .hover(move |s| s.bg(Hsla::from(rgb(p.text)).opacity(if p.dark { 0.14 } else { 0.09 })))
-        .active(move |s| s.bg(Hsla::from(rgb(p.accent)).opacity(0.24)))
+        .hover(control_hover(selected, p))
+        .active(control_press(selected, p))
         .focus(move |s| s.border_color(rgb(p.accent)))
 }
 
@@ -388,7 +413,10 @@ fn choice_row(
         .gap_2()
         .bg(rgb(if selected { p.tint } else { p.panel }))
         .child(
-            label(name, if selected { p.accent } else { p.text }).font_weight(FontWeight::MEDIUM),
+            div()
+                .text_size(dp(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(name),
         )
         .child(div().flex_1())
         .child(preview)
@@ -635,12 +663,8 @@ impl Viewer {
             .rounded_full()
             .debug_selector(|| "Notes icon surface".into())
             .when(selected, |s| s.bg(rgb(p.tint)))
-            .group_hover("notes-button", move |s| {
-                s.bg(Hsla::from(rgb(p.text)).opacity(if p.dark { 0.14 } else { 0.09 }))
-            })
-            .group_active("notes-button", move |s| {
-                s.bg(Hsla::from(rgb(p.accent)).opacity(0.24))
-            })
+            .group_hover("notes-button", control_hover(selected, p))
+            .group_active("notes-button", control_press(selected, p))
             .border_1()
             .border_color(if self.notes_button_focus.is_focused(w) {
                 rgb(p.accent).into()
@@ -2630,7 +2654,15 @@ impl Viewer {
                 face.label(),
                 face.label(),
                 self.state.interface_font == face,
-                label("Aa", p.dim).font_family(face.family()),
+                label(
+                    "Aa",
+                    if self.state.interface_font == face {
+                        p.tint_pressed_ink
+                    } else {
+                        p.dim
+                    },
+                )
+                .font_family(face.family()),
                 (i, faces.len()),
                 &self.choices,
                 p,
@@ -2694,6 +2726,20 @@ impl Viewer {
             v.save();
             cx.notify();
         }));
+        let recent_tabs = display_switch(
+            "cycle-recent-tabs",
+            "Cycle tabs in recently viewed order",
+            &self.recent_tabs_slide,
+            (0, 1),
+        )
+        .debug_selector(|| "Cycle tabs in recently viewed order".into())
+        .on_click(cx.listener(|v, _, _, cx| {
+            v.finish_tab_cycle(cx);
+            v.state.cycle_recent_tabs = !v.state.cycle_recent_tabs;
+            v.recent_tabs_slide.set(v.state.cycle_recent_tabs);
+            v.save();
+            cx.notify();
+        }));
         let kinds = store::Animation::ALL;
         let animations = kinds.into_iter().enumerate().map(|(i, kind)| {
             let title = kind.label();
@@ -2749,6 +2795,7 @@ impl Viewer {
                     .child(diff_signs)
                     .child(folder_counts),
             ))
+            .child(group("File tabs", settings_options().child(recent_tabs)))
             .child(group("Animations", settings_options().children(animations)))
             .child(group(
                 "Language servers",
@@ -3071,7 +3118,7 @@ impl Viewer {
 
     fn review_feedback(
         &self,
-        missing: Option<ServerToast>,
+        server_toast: Option<ServerToast>,
         warnings: Vec<WarningToast>,
         cx: &Context<Self>,
     ) -> Option<Div> {
@@ -3082,7 +3129,7 @@ impl Viewer {
             || !self.error.is_empty()
             || filter_warning
             || !self.status.is_empty();
-        if !other && missing.is_none() && warnings.is_empty() {
+        if !other && server_toast.is_none() && warnings.is_empty() {
             return None;
         }
         Some(
@@ -3093,8 +3140,8 @@ impl Viewer {
                 .items_end()
                 .gap_2()
                 .max_w(relative(0.9))
-                .when(missing.is_some() || !warnings.is_empty(), |s| {
-                    s.child(self.toast_stack(missing, warnings, other, cx))
+                .when(server_toast.is_some() || !warnings.is_empty(), |s| {
+                    s.child(self.toast_stack(server_toast, warnings, other, cx))
                 })
                 .when(other, |s| {
                     s.child(
@@ -3132,7 +3179,7 @@ impl Render for Viewer {
         self.note_exits.retain(|exit| exit.slide.moving_at(now));
         let frame = self.workspace.frame(now);
         // Keep the actionable toast clear of side-panel controls and popups.
-        let missing = self.server_notices.visible(
+        let server_toast = self.server_notices.visible(
             self.page != Page::Review
                 || self.definition_notice.is_some()
                 || self.picker.is_some()
@@ -3147,7 +3194,7 @@ impl Render for Viewer {
             now.saturating_duration_since(*started) < crate::motion::CHECK_DURATION
         });
         if frame.progress.is_some()
-            || missing.is_some_and(|toast| toast.exiting || toast.progress < 1.)
+            || server_toast.is_some_and(|toast| toast.exiting || toast.progress < 1.)
             || warnings
                 .iter()
                 .any(|toast| toast.exiting || toast.progress < 1.)
@@ -3168,6 +3215,7 @@ impl Render for Viewer {
                 && (self.whitespace_slide.moving()
                     || self.signs_slide.moving()
                     || self.folder_counts_slide.moving()
+                    || self.recent_tabs_slide.moving()
                     || self.animation_switches.iter().any(|s| s.moving())))
             || (self.page == Page::Settings
                 && (self.choices.moving()
@@ -3192,6 +3240,9 @@ impl Render for Viewer {
             .line_height(relative(1.35))
             .size_full()
             .on_modifiers_changed(cx.listener(|v, e: &ModifiersChangedEvent, w, cx| {
+                if !e.modifiers.control {
+                    v.finish_tab_cycle(cx);
+                }
                 v.definition_modifier(e.modifiers.platform, w, cx)
             }))
             .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
@@ -3371,7 +3422,7 @@ impl Render for Viewer {
             .when(self.picker.is_some(), |root| {
                 root.child(self.quick_picker(w, cx))
             })
-            .children(self.review_feedback(missing, warnings, cx))
+            .children(self.review_feedback(server_toast, warnings, cx))
             .when_some(self.diff_menu.as_ref(), |root, menu| {
                 root.child(self.context_overlay(menu, w, cx))
             });
@@ -3398,8 +3449,31 @@ impl Render for Viewer {
 }
 
 #[cfg(test)]
-mod corner_tests {
-    use super::{dp, group_corner, option_corners};
+mod control_tests {
+    use super::{Palette, control_hover, control_press, dp, group_corner, option_corners};
+    use gpui::rgb;
+
+    #[test]
+    fn selected_buttons_have_distinct_hover_and_pressed_styles() {
+        for name in ["GitHub Light", "GitHub Dark"] {
+            let p = Palette::new(name, false);
+            let plain = control_hover(false, p)(Default::default());
+            let hover = control_hover(true, p)(Default::default());
+            let press = control_press(true, p)(Default::default());
+            assert_ne!(plain.background, hover.background);
+            assert_eq!(hover.background, Some(rgb(p.tint_hover).into()));
+            assert_eq!(press.background, Some(rgb(p.tint_pressed).into()));
+            assert_eq!(
+                hover.text.unwrap().color,
+                Some(rgb(p.tint_hover_ink).into())
+            );
+            assert_eq!(
+                press.text.unwrap().color,
+                Some(rgb(p.tint_pressed_ink).into())
+            );
+        }
+    }
+
     #[test]
     fn grouped_corners_keep_outer_and_selected_radii() {
         assert_eq!(option_corners((0, 3), 0.), (dp(20.), dp(8.)));

@@ -1,6 +1,12 @@
 # Ziff changelog
 
-## Unreleased
+## 1.4.2 — 2026-12-21
+
+- In **Settings → File tabs**, turn on **Cycle tabs in recently viewed order** to switch between recent files with **Ctrl+Tab**. The default still follows the tab bar.
+- Ziff now installs missing language servers in the background the first time you view supported code. An eight-second notice lets you open Settings and shows when a quick install finishes. Reinstalls and updates remain manual in **Settings → Language servers**.
+- Selected rows and accent buttons keep their highlight and use a slightly stronger tint on hover across pickers, Settings and the review workspace.
+- The Whole Word button in Find now uses a letter spacing icon.
+- Review integrations can show a descriptive label alongside the repository in the picker. Hover over a shortened choice to see the full text.
 
 ## 1.4.1 — 2026-12-18
 

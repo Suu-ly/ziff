@@ -202,18 +202,18 @@ impl Viewer {
 
     pub(super) fn toast_stack(
         &self,
-        missing: Option<ServerToast>,
+        server: Option<ServerToast>,
         warnings: Vec<WarningToast>,
         feedback_below: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let zoom = self.state.zoom;
         let mut cards = Vec::new();
-        if let Some(frame) = missing {
+        if let Some(frame) = server {
             let card = self
                 .feedback_card()
                 .debug_selector(|| "Server toast".into())
-                .child(self.missing_server_notice(frame, cx));
+                .child(self.server_notice(frame, cx));
             cards.push((
                 card,
                 frame.progress,
@@ -301,19 +301,37 @@ impl Viewer {
         .size(px(0.))
     }
 
-    fn missing_server_notice(&self, frame: ServerToast, cx: &Context<Self>) -> Stateful<Div> {
+    fn server_notice(&self, frame: ServerToast, cx: &Context<Self>) -> Stateful<Div> {
         let adapter = frame.adapter;
-        let message = if adapter == crate::lsp::LanguageAdapter::Swift {
-            "SourceKit-LSP is unavailable. Install Xcode or a Swift toolchain to enable hover and definitions.".into()
-        } else {
-            format!(
-                "The {} language server is unavailable. Install it to enable hover and definitions.",
-                adapter.name()
-            )
+        let name = adapter.name();
+        let p = self.colors;
+        let (selector, body) = match frame.message {
+            ServerMessage::Installing => (
+                "Installing language server",
+                label(format!("Installing {name} language server…"), p.text)
+                    .line_height(dp(18.))
+                    .whitespace_normal(),
+            ),
+            ServerMessage::Installed => (
+                "Installed language server",
+                label(format!("{name} language server installed"), p.text)
+                    .line_height(dp(18.))
+                    .whitespace_normal(),
+            ),
+            ServerMessage::Missing => {
+                let message = if adapter == crate::lsp::LanguageAdapter::Swift {
+                    "SourceKit-LSP is unavailable. Install Xcode or a Swift toolchain to enable hover and definitions.".into()
+                } else {
+                    format!(
+                        "The {name} language server is unavailable. Open Settings to install it or retry."
+                    )
+                };
+                ("Missing language server", warning(message, p))
+            }
         };
         column()
-            .id(("missing-server", adapter as usize))
-            .debug_selector(|| "Missing language server".into())
+            .id(("server-notice", adapter as usize))
+            .debug_selector(move || selector.into())
             .w_full()
             .min_w_0()
             .gap_2()
@@ -323,7 +341,7 @@ impl Viewer {
                     cx.notify();
                 }))
             })
-            .child(warning(message, self.colors))
+            .child(body)
             .child(
                 row()
                     .justify_end()
@@ -393,12 +411,22 @@ impl Viewer {
                 ("Uses the Swift toolchain".into(), "Detect")
             }
             Status::Missing if swift => ("Swift toolchain unavailable".into(), "Detect"),
+            Status::Missing if install.installed_before => {
+                ("Server unavailable".into(), "Reinstall")
+            }
             Status::Missing => ("No installed server found".into(), "Install"),
-            Status::Available => ("Checks on first use".to_owned(), "Install"),
+            Status::Available if install.installed_before => {
+                ("Checks on first use".into(), "Reinstall")
+            }
+            Status::Available if adapter == crate::lsp::LanguageAdapter::Go => {
+                ("Installs on first use with Go".into(), "Install")
+            }
+            Status::Available => ("Installs on first use".into(), "Install"),
             Status::Ready(tools) if !tools.managed => {
                 (format!("System · {}", tools.version), "Disable")
             }
             Status::Ready(tools) => (format!("Version {}", tools.version), "Remove"),
+            Status::Checking => ("Checking…".into(), "Remove"),
             Status::Installing(stage) => (format!("{stage}…"), "Remove"),
             Status::Removed => ("Disabled".into(), "Reinstall"),
             Status::Failed(_) => ("Installation failed".into(), "Retry"),
@@ -438,7 +466,10 @@ impl Viewer {
                 gpui_component::tooltip::Tooltip::new(format!("{} · {detail}", adapter.id()))
                     .build(w, cx)
             });
-        let removing = matches!(install.status, Status::Ready(_) | Status::Installing(_));
+        let removing = matches!(
+            install.status,
+            Status::Ready(_) | Status::Checking | Status::Installing(_)
+        );
         let header = row().w_full().gap_2().child(details).child(
             button(
                 ("manage-server", adapter as usize),
@@ -476,6 +507,10 @@ impl Viewer {
                 s.child(warning(
                     if swift {
                         "Install a Swift toolchain to enable symbol navigation."
+                    } else if adapter == crate::lsp::LanguageAdapter::Go {
+                        "Install Go before installing gopls."
+                    } else if install.installed_before {
+                        "Reinstall this server to enable hover and definitions."
                     } else {
                         "Install this server to enable hover and definitions."
                     },
@@ -531,6 +566,7 @@ mod tests {
                     v.set_theme(w, cx);
                     let frame = super::ServerToast {
                         adapter: crate::lsp::LanguageAdapter::Python,
+                        message: super::ServerMessage::Missing,
                         progress: 1.,
                         exiting: false,
                     };

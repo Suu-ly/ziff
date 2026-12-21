@@ -6,10 +6,10 @@ const FIELD_PADDING: f32 = 8.;
 const QUERY_BORDER: f32 = 1.;
 const QUERY_PADDING: f32 = 2.;
 const CASE_LABEL: &str = "Aa";
-const OPTIONS: [(&str, &str, Flag); 3] = [
-    ("Match Case", CASE_LABEL, Flag::Case),
-    ("Whole Word", "ab", Flag::Word),
-    ("Regex", ".*", Flag::Regex),
+const OPTIONS: [(&str, Flag); 3] = [
+    ("Match Case", Flag::Case),
+    ("Whole Word", Flag::Word),
+    ("Regex", Flag::Regex),
 ];
 const OPTION_SIZE: f32 = 28.;
 const OPTION_GAP: f32 = 2.;
@@ -77,9 +77,24 @@ impl Viewer {
                 OPTIONS
                     .into_iter()
                     .enumerate()
-                    .map(|(index, (title, glyph, flag))| {
+                    .map(|(index, (title, flag))| {
                         let selected = self.search_options.enabled(flag);
                         let inner = group_corner(14., self.choices.progress(title, selected));
+                        let letters = |text: &'static str| {
+                            div()
+                                .text_size(dp(12.))
+                                .child(text)
+                                .debug_selector(move || format!("{title} label"))
+                                .into_any_element()
+                        };
+                        let glyph = match flag {
+                            Flag::Case => letters(CASE_LABEL),
+                            Flag::Word => Symbol::LetterSpacing
+                                .icon(if selected { p.accent } else { p.text })
+                                .debug_selector(|| "Whole Word icon".into())
+                                .into_any_element(),
+                            Flag::Regex => letters(".*"),
+                        };
                         control(title, selected, p)
                             .size(dp(OPTION_SIZE))
                             .rounded_l(if index == 0 { dp(14.) } else { inner })
@@ -90,10 +105,7 @@ impl Viewer {
                             })
                             .bg(rgb(if selected { p.tint } else { p.panel }))
                             .debug_selector(move || title.into())
-                            .child(
-                                label(glyph, if selected { p.accent } else { p.text })
-                                    .debug_selector(move || format!("{title} label")),
-                            )
+                            .child(glyph)
                             .tooltip(move |w, cx| {
                                 gpui_component::tooltip::Tooltip::new(title).build(w, cx)
                             })

@@ -192,7 +192,7 @@ impl Viewer {
 }
 
 // Query the pasteboard's advertised types without reading the user's clipboard.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 fn clipboard_has_text(_: &App) -> bool {
     use objc2::rc::Retained;
     use objc2_app_kit::{NSPasteboard, NSPasteboardType};
@@ -204,7 +204,7 @@ fn clipboard_has_text(_: &App) -> bool {
         .types()
         .is_some_and(|types| TEXT.with(|text| types.containsObject(text)))
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn clipboard_has_text(cx: &App) -> bool {
     cx.read_from_clipboard()
         .and_then(|item| item.text())

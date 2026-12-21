@@ -24,6 +24,14 @@ pub struct Target {
     pub number: u64,
 }
 
+/// Picker text travels with the target but is never part of its saved identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewChoice {
+    pub target: Target,
+    /// Shown before the repository. Put any required disambiguation first.
+    pub label: String,
+}
+
 pub struct Revision {
     pub source: String,
     pub base: String,
@@ -92,7 +100,7 @@ pub trait ReviewProvider: Send + Sync {
     }
     fn validate(&self, input: &str) -> Result<(), &'static str>;
     fn authenticate(&self, op: &Operation) -> anyhow::Result<SessionChange>;
-    fn resolve(&self, request: Request<'_, str>) -> anyhow::Result<Vec<Target>>;
+    fn resolve(&self, request: Request<'_, str>) -> anyhow::Result<Vec<ReviewChoice>>;
     fn matches_remote(&self, target: &Target, url: &str) -> bool;
     fn load(&self, request: Request<'_, Target>) -> anyhow::Result<Snapshot>;
     fn label(&self, target: &Target) -> String;
@@ -138,7 +146,6 @@ pub trait IntegrationUi {
     }
     fn modal_style(&self) -> ModalStyle;
     fn modal(&self, modal: ReviewModal) -> Stateful<Div>;
-    fn choice(&self, target: &Target) -> String;
 }
 
 #[derive(Clone)]

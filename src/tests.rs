@@ -626,9 +626,11 @@ fn layout_default_and_saved_choices() {
     let path = directory.path();
     let fresh = State::load(path).unwrap();
     assert!(fresh.split && fresh.show_folder_line_counts);
+    assert!(!fresh.cycle_recent_tabs);
     fs::write(path.join("review.json"), r#"{"theme":"Monokai"}"#).unwrap();
     let mut state = State::load(path).unwrap();
     assert!(state.split && state.show_folder_line_counts);
+    assert!(!state.cycle_recent_tabs);
     for split in [false, true] {
         state.split = split;
         state.save(path).unwrap();
@@ -2124,6 +2126,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         "Background color Follow code theme",
         "Show line signs",
         "Show folder line counts",
+        "Cycle tabs in recently viewed order",
         "Accent color Choose a swatch",
     ] {
         let target = cx.debug_bounds(name).unwrap();
@@ -2239,6 +2242,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     let saved = State::load(data.path()).unwrap();
     assert!(saved.show_line_signs);
     assert!(!saved.show_folder_line_counts);
+    assert!(saved.cycle_recent_tabs);
     assert_eq!(
         saved.interface_colors.accent,
         ColorChoice::from_color(gpui_component::ColorName::Blue.scale(500))
@@ -2297,6 +2301,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     cx.update(|w, cx| {
         let reopened = cx.new(|cx| Viewer::new(data.path().into(), w, cx));
         assert!(!reopened.read(cx).state.show_folder_line_counts);
+        assert!(reopened.read(cx).state.cycle_recent_tabs);
         assert_eq!(
             reopened.read(cx).state.interface_colors,
             saved.interface_colors
@@ -3972,6 +3977,7 @@ fn icon_strokes_and_note_button_contrast() {
     for (name, size, stroke) in [
         ("file-plus", 12, "3"),
         ("file-plus", 16, "2.25"),
+        ("letter-spacing", 16, "2.25"),
         ("alert-triangle", 12, "3"),
     ] {
         let path = format!("tabler/{size}/{name}.svg");
@@ -5685,6 +5691,7 @@ fn symbol_hover_follows_the_pointer_and_revision(cx: &mut gpui::TestAppContext) 
         commit(root, message);
     }
     let data = tempfile::tempdir().unwrap();
+    cx.update(|cx| crate::lsp::install::use_test_archive(data.path(), cx));
     State {
         repo: root.into(),
         ..Default::default()
@@ -5705,15 +5712,10 @@ fn symbol_hover_follows_the_pointer_and_revision(cx: &mut gpui::TestAppContext) 
     let view = view.unwrap();
     cx.simulate_resize(size(px(1200.), px(680.)));
     cx.run_until_parked();
-    // The fixture supplies a verified archive in place of a network download.
-    cx.update(|_, cx| {
-        view.read(cx).language_servers[&crate::lsp::LanguageAdapter::TypeScript]
-            .clone()
-            .update(cx, |s, cx| s.install(cx));
-    });
-    cx.run_until_parked();
+    // Viewing the diff alone should install the server from the pinned test archive.
     cx.executor().advance_clock(Duration::from_millis(301));
     cx.run_until_parked();
+    assert!(cx.debug_bounds("Installed language server").is_some());
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
             assert!(matches!(

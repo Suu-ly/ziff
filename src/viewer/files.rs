@@ -2,7 +2,7 @@ use super::*;
 use crate::image_preview::Blob;
 use crate::interface::file_tabs::{TabAction, TabEvent};
 use crate::shortcuts::FileTabCommand;
-use crate::snapshot::{Document, OpenMode, Selection};
+use crate::snapshot::{Document, OpenMode, Selection, TabDirection};
 use std::path::Path;
 
 pub(crate) struct FileDestination {
@@ -179,6 +179,7 @@ impl Viewer {
         }
         self.hover.reset();
         self.cancel_definition();
+        self.files.finish_cycle();
         self.files.enabled = files;
         self.workspace_activation += 1;
         self.file_tabs.update(cx, |strip, cx| {
@@ -576,9 +577,25 @@ impl Viewer {
             self.files.activate(index);
             self.active_tab_changed(origin, cx);
         } else {
+            self.finish_tab_cycle(cx);
             self.update_tab_selection(origin);
             cx.notify();
         }
+        self.reveal_active_tab(cx);
+    }
+    pub(crate) fn finish_tab_cycle(&mut self, cx: &mut Context<Self>) {
+        if self.files.finish_cycle() {
+            self.warm_file_tab(cx);
+            cx.notify();
+        }
+    }
+    fn cycle_recent_tab(&mut self, direction: TabDirection, cx: &mut Context<Self>) {
+        if self.files.tabs.len() < 2 {
+            return;
+        }
+        self.stash_selection();
+        self.files.cycle_recent(direction);
+        self.active_tab_changed(SelectionOrigin::Navigation, cx);
         self.reveal_active_tab(cx);
     }
     pub(crate) fn file_tab_command(
@@ -587,22 +604,28 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use FileTabCommand::*;
         let count = self.files.tabs.len();
-        let next = match (*command, self.files.active) {
-            (FileTabCommand::Reopen, _) => return self.reopen_file_tab(w, cx),
-            (FileTabCommand::Close, Some(active)) => return self.close_file_tab(active, w, cx),
-            (FileTabCommand::Close, None) if count == 0 => return self.switch_view(false, w, cx),
-            (_, None) => return,
-            (FileTabCommand::Next, Some(active)) => (active + 1) % count,
-            (FileTabCommand::Previous, Some(active)) => (active + count - 1) % count,
-            (FileTabCommand::Last, _) => count - 1,
-            (FileTabCommand::Position(i), _) if i < count => i,
-            (FileTabCommand::Position(_), _) => return,
-        };
         let focus_tab = self.file_tabs.read(cx).focus.contains_focused(w, cx);
-        self.activate_tab(next, SelectionOrigin::Navigation, cx);
-        if focus_tab {
-            w.focus(&self.files.tabs[next].focus);
+        match (*command, self.files.active) {
+            (Reopen, _) => return self.reopen_file_tab(w, cx),
+            (Close, Some(active)) => return self.close_file_tab(active, w, cx),
+            (Close, None) if count == 0 => return self.switch_view(false, w, cx),
+            (_, None) => return,
+            (Cycle(direction), _) if self.state.cycle_recent_tabs => {
+                self.cycle_recent_tab(direction, cx)
+            }
+            (Adjacent(direction) | Cycle(direction), Some(active)) => self.activate_tab(
+                direction.step(active, count),
+                SelectionOrigin::Navigation,
+                cx,
+            ),
+            (Last, _) => self.activate_tab(count - 1, SelectionOrigin::Navigation, cx),
+            (Position(i), _) if i < count => self.activate_tab(i, SelectionOrigin::Navigation, cx),
+            (Position(_), _) => return,
+        }
+        if focus_tab && let Some(tab) = self.files.tab() {
+            w.focus(&tab.focus);
         }
     }
 
