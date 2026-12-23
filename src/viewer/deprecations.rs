@@ -48,7 +48,7 @@ impl Deprecations {
         self.pause();
         self.active.clear();
         self.cache.retain(|(key, _)| {
-            key.revision.repo == review.root
+            key.revision.repo == review.revision_root(&key.revision.commit)
                 && (key.revision.commit == review.head || key.revision.commit == review.base)
         });
     }
@@ -151,10 +151,7 @@ impl Viewer {
         Some(Request {
             target,
             key: DocumentKey {
-                revision: Revision {
-                    repo: self.review.root.clone(),
-                    commit: commit.clone(),
-                },
+                revision: Revision::for_review(&self.review, commit),
                 path: path.clone(),
             },
             language: table.script?.language.clone(),

@@ -1,4 +1,5 @@
 mod review_remote;
+mod working;
 use crate::operation::Operation;
 use anyhow::{Context, Result, bail, ensure};
 pub(crate) use review_remote::{ReviewHead, ReviewRemote};
@@ -9,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+pub(crate) use working::{Snapshot, WORKTREE, WORKTREE_LABEL};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -133,7 +135,7 @@ pub struct RevisionPins {
 }
 impl RevisionPins {
     pub fn exact(&self) -> bool {
-        self.source.is_some() || self.target.is_some()
+        self.target.is_some() || self.source.as_deref().is_some_and(|pin| pin != WORKTREE)
     }
 }
 
@@ -389,6 +391,11 @@ pub struct Review {
     pub refs: std::sync::Arc<[Branch]>,
     pub default_branch: Option<DefaultBranch>,
     pub source_worktree: Option<PathBuf>,
+    pub source_checkout: Option<PathBuf>,
+    pub target_checkout: Option<PathBuf>,
+    pub(crate) snapshot: Option<std::sync::Arc<working::Snapshot>>,
+    pub source_commit: String,
+    pub target_tip: String,
     pub files: Vec<File>,
 }
 impl Review {
@@ -411,6 +418,9 @@ impl Review {
             remote: self.remote.clone(),
             head: self.head.clone(),
             base: self.base.clone(),
+            snapshot: self.snapshot.clone(),
+            source_commit: self.source_commit.clone(),
+            target_tip: self.target_tip.clone(),
             files: files
                 .iter()
                 .map(|file| File {
@@ -496,6 +506,7 @@ pub fn compare_revisions(
 ) -> Result<Review> {
     let mut review = compare_with_progress(
         Comparison {
+            direct: false,
             root,
             source,
             target,
@@ -513,6 +524,7 @@ pub fn compare_revisions(
 }
 
 pub struct Comparison<'a> {
+    pub direct: bool,
     pub root: &'a Path,
     pub source: &'a str,
     pub target: &'a str,
@@ -528,9 +540,18 @@ pub fn compare_with_progress(
     compare_in(&Operation::default(), comparison, current, publish)
 }
 
+fn resolved_pin(pin: Option<String>, commit: &str, force: bool) -> Option<String> {
+    match pin.as_deref() {
+        Some(WORKTREE) => pin,
+        None if !force => None,
+        _ => Some(commit.to_owned()),
+    }
+}
+
 pub fn compare_in(
     op: &Operation,
     Comparison {
+        direct,
         root,
         source,
         target,
@@ -553,11 +574,14 @@ pub fn compare_in(
     let root = PathBuf::from(OsString::from_vec(path));
     check()?;
     let (refs, default_branch) = branches(op, &root)?;
-    let source = if let Some(branch) = remote.source.as_ref().and_then(|h| h.branch.as_ref()) {
-        branch.name()
-    } else if source.is_empty() {
+    let current_branch = || {
         op.value(&root, &["symbolic-ref", "--short", "HEAD"])
             .unwrap_or_else(|_| "HEAD".into())
+    };
+    let source = if let Some(branch) = remote.source.as_ref().and_then(|h| h.branch.as_ref()) {
+        branch.name()
+    } else if matches!(source, "" | "HEAD" | "@") && remote.source.is_none() {
+        current_branch()
     } else {
         source.into()
     };
@@ -568,14 +592,17 @@ pub fn compare_in(
             .as_ref()
             .map(|d| d.name.clone())
             .unwrap_or_else(|| source.clone())
+    } else if matches!(target, "HEAD" | "@") && remote.target.is_none() {
+        current_branch()
     } else {
         target.into()
     };
     let resolve = |name: &str| {
+        ensure!(!name.starts_with('^'), "Invalid revision {name}");
         if let Some(branch) = refs.iter().find(|r| r.name == name) {
             return Ok(branch.tip.clone());
         }
-        op.value(
+        let sha = op.value(
             &root,
             &[
                 "rev-parse",
@@ -583,10 +610,18 @@ pub fn compare_in(
                 "--end-of-options",
                 &format!("{name}^{{commit}}"),
             ],
-        )
+        )?;
+        ensure!(
+            !sha.is_empty() && sha.bytes().all(|c| c.is_ascii_hexdigit()),
+            "Invalid revision {name}"
+        );
+        Ok(sha)
     };
     let revision = |name: &str, pin: Option<&str>, remote: Option<&ReviewHead>| {
-        if let Some(sha) = pin {
+        if let Some(sha) = pin.filter(|s| *s != WORKTREE) {
+            if remote.is_none() && name != sha {
+                resolve(name).with_context(|| format!("Unknown branch or revision {name}"))?;
+            }
             return resolve(sha);
         }
         match remote {
@@ -599,16 +634,43 @@ pub fn compare_in(
     };
     let head = revision(&source, pins.source.as_deref(), remote.source.as_ref())?;
     let tip = revision(&target, pins.target.as_deref(), remote.target.as_ref())?;
+    let source_is_branch = refs.iter().any(|r| r.name == source || r.full == source);
+    let pins = RevisionPins {
+        source: resolved_pin(pins.source, &head, direct && !source_is_branch),
+        target: resolved_pin(pins.target, &tip, direct),
+    };
     let base = if pins.exact() {
-        tip
+        tip.clone()
     } else {
         op.value(&root, &["merge-base", &tip, &head])
             .context("The selected branches need a common ancestor")?
     };
     check()?;
-    let unchanged = loaded == Some((root.as_path(), head.as_str(), base.as_str()));
+
+    let local_ref = |name: &str, remote: &Option<ReviewHead>| {
+        if remote.is_some() {
+            return None;
+        }
+        refs.iter()
+            .find(|r| (r.name == name || r.full == name) && !r.remote)
+            .map(|r| r.full.as_str())
+            .or_else(|| (name == "HEAD").then_some("HEAD"))
+    };
+    let [source_checkout, target_checkout] = crate::worktrees::checkout_paths(
+        op,
+        &root,
+        [
+            local_ref(&source, &remote.source),
+            local_ref(&target, &remote.target),
+        ],
+    )
+    .unwrap_or_default();
     let mut review = Review {
         default_branch,
+        source_commit: head.clone(),
+        target_tip: tip,
+        source_checkout,
+        target_checkout,
         root,
         source,
         target,
@@ -619,6 +681,13 @@ pub fn compare_in(
         refs: refs.into(),
         ..Review::default()
     };
+    review.capture_checkouts(op)?;
+    let unchanged = loaded
+        == Some((
+            review.root.as_path(),
+            review.head.as_str(),
+            review.base.as_str(),
+        ));
     let (files, source_worktree) = std::thread::scope(|scope| -> Result<_> {
         let worktrees = scope.spawn(|| {
             crate::worktrees::matching_in(
@@ -657,7 +726,7 @@ fn comparison_files(
     check: impl Fn() -> Result<()>,
     publish: impl FnOnce(&Review, &[File]),
 ) -> Result<Vec<File>> {
-    let root = &review.root;
+    let root = review.object_root();
     let diff = |format: &[&str]| {
         check()?;
         let mut args = vec![

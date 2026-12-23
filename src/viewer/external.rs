@@ -32,7 +32,7 @@ struct Load {
     budget: Duration,
 }
 
-struct Ready {
+pub(super) struct Ready {
     session: ReviewSession,
     review: Review,
     index: Arc<Index>,
@@ -41,10 +41,44 @@ struct Ready {
     mapped: Option<refresh::MappedRefresh>,
 }
 
-enum Step {
+pub(super) enum Step {
     Choose(Vec<ReviewChoice>),
     Checkout(Target),
     Ready(Box<Ready>),
+}
+
+pub(super) fn prepare_agent_review(
+    provider: &dyn ReviewProvider,
+    op: &Operation,
+    checkout: PathBuf,
+    link: &str,
+    selection: Option<&str>,
+) -> Result<Step> {
+    let link = if let Some(selected) = selection {
+        let choices = provider.resolve(Request {
+            operation: op,
+            value: link,
+        })?;
+        let choice = choices
+            .into_iter()
+            .find(|c| choice_id(&c.target) == selected)
+            .context("The selected merge request is unavailable for this link")?;
+        Link::Request(choice.target)
+    } else {
+        Link::Input(link.to_owned())
+    };
+    Load {
+        link,
+        checkout,
+        chosen: false,
+        refresh: false,
+        budget: LOAD_TIMEOUT,
+    }
+    .prepare(provider, op, None)
+}
+
+pub(super) fn choice_id(target: &Target) -> String {
+    format!("{}!{}", target.repo, target.number)
 }
 
 impl Load {
@@ -389,7 +423,7 @@ impl Viewer {
         .detach();
     }
 
-    fn install_external(
+    pub(super) fn install_external(
         &mut self,
         ready: Ready,
         refresh: bool,
@@ -434,6 +468,7 @@ impl Viewer {
             self.review.remote = review.remote;
             self.review.default_branch = review.default_branch;
             self.review.source_worktree = review.source_worktree;
+            self.review.target_tip = review.target_tip;
             self.schedule_histories(cx);
             self.reset_note_layout();
             self.anchors();

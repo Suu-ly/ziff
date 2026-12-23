@@ -3,6 +3,9 @@
 mod notes;
 mod snapshot;
 
+pub use crate::agent::{
+    Action as AgentAction, Arguments as AgentArguments, Input as AgentInput, Intent as AgentIntent,
+};
 pub use crate::interface::{button_body, button_frame, column, control, label, row, spinner};
 use crate::{git::RevisionPins, viewer::Viewer};
 pub use crate::{icons::Symbol, operation::Operation, store::Side, theme::Palette, zoom::dp};
@@ -93,6 +96,11 @@ pub trait ReviewProvider: Send + Sync {
     /// Stable, profile-safe identifier using ASCII letters, digits, dash or
     /// underscore. The standard profile name is reserved.
     fn id(&self) -> &'static str;
+    /// Commands contributed to the installed CLI under this provider's ID.
+    fn agent_actions(&self) -> &'static [AgentAction] {
+        &[]
+    }
+
     /// Only the original source of pre-profile records can interpret them.
     /// Other integrations start with ordinary settings and local notes.
     fn owns_legacy_reviews(&self) -> bool {

@@ -1,3 +1,4 @@
+mod automation;
 mod context;
 mod files;
 mod integration;
@@ -7,6 +8,7 @@ mod panels;
 mod performance;
 mod stale;
 mod svg;
+mod worktree;
 use super::{
     git::{self, Kind},
     snapshot::OpenMode,
@@ -1426,14 +1428,17 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         cx.simulate_resize(gpui::size(px(width), px(height)));
         cx.run_until_parked();
         let badge = cx.debug_bounds("Source worktree").unwrap();
-        let search = cx.debug_bounds("Open Find").unwrap();
-        assert!(badge.size.width >= px(80.) && badge.right() <= search.left());
-        assert_eq!(badge.center().y, search.center().y);
+        let pane = cx.debug_bounds("Diff pane").unwrap();
+        let pill = cx.debug_bounds("Diff attribution").unwrap();
+        assert!(badge.size.width >= px(80.) && badge.right() <= pill.right());
+        assert!((pane.right() - pill.right()).abs() < px(24.));
+        assert!((pane.bottom() - pill.bottom()).abs() < px(24.));
     }
     click(cx, "Source commit");
     cx.update(|_, cx| {
         let picker = view.read(cx).picker.as_ref().unwrap();
-        assert_eq!(&*picker.results, &[0]);
+        assert_eq!(&*picker.results, &[1, 0]);
+        assert_eq!(picker.worktree_row(), Some(1));
         assert!(picker.history_message.is_some());
         assert!(picker.commit_choice(0).pinned_sha.is_none());
     });

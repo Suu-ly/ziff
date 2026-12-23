@@ -44,7 +44,7 @@ impl Viewer {
                     && (notice.is_some()
                         || blame.is_some()
                         || self.review.source_worktree.is_some()),
-                |pane| pane.child(self.file_attribution(w, cx)),
+                |pane| pane.child(self.document_attribution(WorkspaceMode::File, w, cx)),
             )
             .child(
                 canvas(
@@ -87,17 +87,35 @@ impl Viewer {
             .debug_selector(|| "Definition notice".into())
     }
 
-    fn file_attribution(&self, w: &Window, cx: &Context<Self>) -> Div {
-        let document = self.document_target(WorkspaceMode::File);
-        let attribution = if let Some(message) = self.attribution(WorkspaceMode::File).1 {
+    pub(super) fn document_attribution(
+        &self,
+        mode: WorkspaceMode,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let document = self.document_target(mode);
+        let files = mode == WorkspaceMode::File;
+        let attribution = if let Some(message) = self.attribution(mode).1 {
             self.definition_pill(message)
         } else {
-            self.attribution_pill(self.review_metadata(WorkspaceMode::File, w))
-                .debug_selector(|| "File attribution".into())
+            self.attribution_pill(self.review_metadata(mode, w))
+                .debug_selector(move || {
+                    if files {
+                        "File attribution".into()
+                    } else {
+                        "Diff attribution".into()
+                    }
+                })
         }
-        .id("file-attribution")
-        .on_scroll_wheel(cx.listener(move |v, e: &ScrollWheelEvent, _, cx| {
-            if document.current(v)
+        .id(if files {
+            "file-attribution"
+        } else {
+            "diff-attribution"
+        })
+        .on_scroll_wheel(cx.listener(move |v, e: &ScrollWheelEvent, w, cx| {
+            if !files && document.current(v) {
+                v.scroll_diff_overlay(e, w, cx);
+            } else if document.current(v)
                 && let Some(tab) = v.files.tab()
             {
                 tab.scroll.scroll_by(-e.delta.pixel_delta(px(20.)).y);

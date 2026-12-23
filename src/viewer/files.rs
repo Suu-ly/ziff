@@ -201,7 +201,10 @@ impl Viewer {
         if self.review.head.is_empty() {
             return;
         }
-        let revision = (self.review.root.clone(), self.review.head.clone());
+        let revision = (
+            self.review.source_root().to_owned(),
+            self.review.head.clone(),
+        );
         if self.files.revision.as_ref() == Some(&revision)
             && (self.files.error.is_none() || !self.files.enabled)
         {
@@ -210,7 +213,9 @@ impl Viewer {
         self.cancel_definition();
         self.file_destination = None;
         let tab_count = self.files.tabs.len();
-        let previous = self.files.begin_listing(revision.clone());
+        let previous = self
+            .files
+            .begin_listing_in(&self.review.root, revision.clone());
         let preview = self.incoming.as_mut().and_then(|next| next.snapshot.take());
         let replacing = preview.is_some();
         if let Some(mut files) = preview {
@@ -326,6 +331,7 @@ impl Viewer {
             PickerKind::Commit(_) if !picker.commits.is_empty() => Candidates::Commits {
                 items: picker.commits.clone(),
                 first_is_latest: picker.first_is_latest,
+                worktree: picker.worktree_row(),
             },
             PickerKind::Commit(_) => return,
         };

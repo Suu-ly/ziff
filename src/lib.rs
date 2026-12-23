@@ -1,3 +1,4 @@
+mod agent;
 mod annotations;
 mod blame;
 mod cards;
@@ -45,6 +46,10 @@ pub struct AppConfig {
 }
 
 pub fn run(config: AppConfig) {
+    let registry = agent::Registry::new(config.integration.as_ref().map(|i| i.provider.as_ref()));
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--cli")) {
+        std::process::exit(agent::run_cli(&registry));
+    }
     let app = Application::new().with_assets(icons::TablerAssets);
     let (send, requests) = async_channel::unbounded();
     app.on_open_urls(move |urls| {
@@ -100,6 +105,20 @@ pub fn run(config: AppConfig) {
             )
             .expect("open Ziff window");
         let owner = owner.unwrap();
+        match agent::listen(registry) {
+            Ok(commands) => {
+                let viewer = owner.clone();
+                cx.spawn(async move |cx| {
+                    while let Ok(request) = commands.recv().await {
+                        let _ = handle.update(cx, |_, w, cx| {
+                            viewer.update(cx, |view, cx| view.agent_request(request, w, cx));
+                        });
+                    }
+                })
+                .detach();
+            }
+            Err(e) => eprintln!("Ziff CLI unavailable: {e:#}"),
+        }
         cx.spawn(async move |cx| {
             while let Ok(path) = requests.recv().await {
                 let _ = handle.update(cx, |_, w, cx| {

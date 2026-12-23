@@ -316,7 +316,10 @@ impl Viewer {
     }
 
     fn prefetch_definition(&mut self, target: Definition, cx: &Context<Self>) {
-        let revision = (self.review.root.clone(), self.review.head.clone());
+        let revision = (
+            self.review.source_root().to_owned(),
+            self.review.head.clone(),
+        );
         if self.preparing_file.upgrade().is_some()
             || self.definition_pending()
             || self.hover.link.prefetch.is_some()
@@ -333,7 +336,10 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let revision = (self.review.root.clone(), self.review.head.clone());
+        let revision = (
+            self.review.source_root().to_owned(),
+            self.review.head.clone(),
+        );
         let prefetched = self.hover.link.prefetch.take().filter(|job| {
             job.target == target
                 && job.revision == revision
@@ -364,7 +370,7 @@ impl Viewer {
                     v.definition_jump = None;
                     let scroll = v.document_scroll().logical_scroll_top();
                     if v.files.generation != job.generation
-                        || v.review.root != job.revision.0
+                        || v.review.source_root() != job.revision.0
                         || v.review.head != job.revision.1
                         || scroll.item_ix != origin.item_ix
                         || (scroll.offset_in_item - origin.offset_in_item).abs() > px(1.)
@@ -385,7 +391,7 @@ impl Viewer {
                         && !v.indexed(&job.revision)
                     {
                         if v.files.revision.as_ref() != Some(&job.revision) {
-                            let previous = v.files.begin_listing(job.revision);
+                            let previous = v.files.begin_listing_in(&v.review.root, job.revision);
                             cx.background_spawn(async move { drop(previous) }).detach();
                         }
                         v.files.tree.set_zoom(v.state.zoom);

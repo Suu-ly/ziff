@@ -225,7 +225,7 @@ impl Viewer {
             Side::Source => (&self.review.head, &f.path),
         };
         Some(FileKey {
-            root: self.review.root.clone(),
+            root: self.review.revision_root(rev).to_path_buf(),
             revision: rev.clone(),
             path: path.clone(),
         })

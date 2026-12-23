@@ -1,3 +1,4 @@
+mod agent;
 mod definition;
 mod deprecations;
 mod external;
@@ -259,6 +260,7 @@ pub struct Viewer {
     pub(crate) document_layout: u64,
     pub(crate) workspace_activation: u64,
     pub(crate) mounted_revision: u64,
+    agent_instance: u128,
     pub(crate) header_press: Option<(DocumentTarget, crate::image_preview::Location)>,
     pub(crate) search_index: Arc<Index>,
     pub(crate) syntax: highlighting::Highlighting,
@@ -674,6 +676,10 @@ impl Viewer {
             document_layout: 0,
             workspace_activation: 0,
             mounted_revision: 0,
+            agent_instance: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
             header_press: None,
             search_index: Default::default(),
             syntax: Default::default(),
@@ -817,12 +823,17 @@ impl Viewer {
         self.filter_save.take();
         true
     }
+    fn persist(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.saved_ok, "Saved review data is unavailable");
+        self.state.save(&self.data_dir)?;
+        self.saved_repo.clone_from(&self.state.repo);
+        Ok(())
+    }
     pub fn save(&mut self) {
-        if self.saved_ok {
-            match self.state.save(&self.data_dir) {
-                Ok(()) => self.saved_repo.clone_from(&self.state.repo),
-                Err(e) => self.error = format!("Could not save review data: {e}"),
-            }
+        if self.saved_ok
+            && let Err(e) = self.persist()
+        {
+            self.error = format!("Could not save review data: {e}");
         }
     }
     pub fn reload(&mut self, source: String, target: String, cx: &mut Context<Self>) {
@@ -990,6 +1001,7 @@ impl Viewer {
             }
             let mut review = git::compare_with_progress(
                 git::Comparison {
+                    direct: false,
                     root: &root,
                     source: &request.source,
                     target: &request.target,
@@ -1054,6 +1066,10 @@ impl Viewer {
                             this.review.pins = review.pins;
                             this.review.default_branch = review.default_branch;
                             this.review.source_worktree = review.source_worktree;
+                            this.review.source_checkout = review.source_checkout;
+                            this.review.target_checkout = review.target_checkout;
+                            this.review.source_commit = review.source_commit;
+                            this.review.target_tip = review.target_tip;
                             this.schedule_histories(cx);
                             cx.background_spawn(async move { drop((review.files, index)) })
                                 .detach();
@@ -2035,6 +2051,13 @@ impl Viewer {
         {
             return;
         }
+        if self.draft.is_some() {
+            self.warn(
+                "Save or cancel the current note before changing checkouts.",
+                cx,
+            );
+            return;
+        }
         self.state.repo = path;
         self.panel_slide
             .set_animated(false, self.state.animations.side);
@@ -2187,9 +2210,12 @@ impl Viewer {
         self.notes_changed(cx);
     }
     fn notes_changed(&mut self, cx: &mut Context<Self>) {
+        self.save();
+        self.update_notes(cx);
+    }
+    fn update_notes(&mut self, cx: &mut Context<Self>) {
         self.anchors();
         self.rebuild_notes(cx);
-        self.save();
         cx.notify();
     }
     pub fn save_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -2236,7 +2262,7 @@ impl Viewer {
         let text = format!(
             "Code review for branch {} @ {}\n\n{}",
             r.source,
-            r.head,
+            r.revision_label(&r.head),
             notes.join("\n\n")
         );
         cx.write_to_clipboard(ClipboardItem::new_string(text));

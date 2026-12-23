@@ -89,6 +89,7 @@ impl Snapshot {
         let mut review = git::compare_in(
             op,
             git::Comparison {
+                direct: false,
                 root,
                 source: &self.source,
                 target: &self.destination,
@@ -104,6 +105,7 @@ impl Snapshot {
         )
         .context("Could not compare the review commits. Verify the checkout and retry.")?;
         review.pins = Default::default();
+        review.target_tip.clone_from(&self.version.target);
         Ok((review, pins))
     }
 }

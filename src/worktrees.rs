@@ -42,6 +42,28 @@ fn worktrees(listing: &[u8]) -> Vec<Worktree> {
     result
 }
 
+pub(crate) fn checkout_paths(
+    op: &Operation,
+    repository: &Path,
+    branches: [Option<&str>; 2],
+) -> Result<[Option<PathBuf>; 2]> {
+    let listing = op.git(repository, &["worktree", "list", "--porcelain", "-z"])?;
+    let trees = worktrees(&listing);
+    Ok(branches.map(|branch| {
+        let name = branch?;
+        trees
+            .iter()
+            .find(|tree| {
+                let matches = match &tree.branch {
+                    Some(reference) => reference == name,
+                    None => name == "HEAD" && tree.root == repository,
+                };
+                matches && tree.root.is_dir()
+            })
+            .map(|tree| tree.root.clone())
+    }))
+}
+
 pub struct WorktreeQuery<'a> {
     pub repository: &'a Path,
     pub branch: &'a str,

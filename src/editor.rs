@@ -25,6 +25,7 @@ pub struct OpenFile {
 
 pub struct EditorTarget {
     repository: PathBuf,
+    snapshot: Option<std::sync::Arc<git::Snapshot>>,
     branch: String,
     historical: bool,
     revision: String,
@@ -35,6 +36,7 @@ impl EditorTarget {
     pub fn source_file(review: &Review, path: &Path, line: usize) -> Self {
         Self {
             repository: review.root.clone(),
+            snapshot: review.snapshot.clone(),
             branch: review.source.clone(),
             historical: review.historical_source(),
             revision: review.head.clone(),
@@ -48,6 +50,7 @@ impl EditorTarget {
         }
         Self {
             repository: review.root.clone(),
+            snapshot: review.snapshot.clone(),
             branch: review.target.clone(),
             historical: !review.pins.exact() || review.pins.target.is_some(),
             revision: review.base.clone(),
@@ -71,6 +74,7 @@ impl EditorTarget {
         }
         Self {
             repository: note.repo.clone(),
+            snapshot: review.snapshot.clone(),
             branch: if base { &note.target } else { &note.source }.clone(),
             historical: true,
             revision: note.rev.clone(),
@@ -85,6 +89,13 @@ impl EditorTarget {
             Destination::Choose(choice) => choice.snapshot,
         })
     }
+    fn read_snapshot(&self) -> Result<Vec<u8>> {
+        let root = self
+            .snapshot
+            .as_ref()
+            .map_or(self.repository.as_path(), |s| s.root());
+        git::snapshot(root, &self.revision, &self.path)
+    }
     pub fn destination(&self, data_dir: &Path) -> Result<Destination> {
         let matches = crate::worktrees::matching(&crate::worktrees::WorktreeQuery {
             repository: &self.repository,
@@ -95,7 +106,7 @@ impl EditorTarget {
         if matches.is_empty() {
             let local = self.repository.join(&self.path);
             if local.is_file() {
-                let bytes = git::snapshot(&self.repository, &self.revision, &self.path)?;
+                let bytes = self.read_snapshot()?;
                 if std::fs::read(&local).ok().as_deref() == Some(&bytes) {
                     return Ok(Destination::Open(local));
                 }
@@ -113,7 +124,7 @@ impl EditorTarget {
                 return Ok(Destination::Open(path));
             }
             if reviewed.is_none() {
-                reviewed = Some(git::snapshot(&self.repository, &self.revision, &self.path)?);
+                reviewed = Some(self.read_snapshot()?);
             }
             if std::fs::read(&path).ok().as_deref() == reviewed.as_deref() {
                 return Ok(Destination::Open(path));
@@ -136,7 +147,7 @@ impl EditorTarget {
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         let bytes = match reviewed {
             Some(bytes) => bytes,
-            None => git::snapshot(&self.repository, &self.revision, &self.path)?,
+            None => self.read_snapshot()?,
         };
         tmp.write_all(&bytes)?;
         let mut permissions = tmp.as_file().metadata()?.permissions();

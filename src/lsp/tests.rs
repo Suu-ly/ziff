@@ -360,7 +360,10 @@ fn definition_cache_is_bounded_and_retired_with_the_session() {
     sessions.remove(Adapter::TypeScript);
     resolve(&mut sessions, 0);
     assert_eq!(count(), 131);
-    sessions.retain(&rev.repo, ["other", "base"]);
+    sessions.retain(["other", "base"].map(|commit| Revision {
+        repo: rev.repo.clone(),
+        commit: commit.into(),
+    }));
     resolve(&mut sessions, 0);
     assert_eq!(count(), 132);
     for _ in 0..2 {

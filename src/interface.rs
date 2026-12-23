@@ -575,7 +575,11 @@ impl Viewer {
                 let title = if leading {
                     selected_branch
                 } else {
-                    pin.map_or("Latest", |s| &s[..7])
+                    match pin {
+                        Some(crate::git::WORKTREE) => "Uncommitted",
+                        Some(sha) => sha.get(..7).unwrap_or(sha),
+                        None => "Latest",
+                    }
                 };
                 let name = if leading {
                     caption.to_owned()
@@ -585,7 +589,14 @@ impl Viewer {
                 let tip = if leading {
                     format!("{caption} branch · {selected_branch}")
                 } else {
-                    format!("{caption} commit · {}", pin.unwrap_or("Latest"))
+                    format!(
+                        "{caption} commit · {}",
+                        if pin == Some(crate::git::WORKTREE) {
+                            crate::git::WORKTREE_LABEL
+                        } else {
+                            pin.unwrap_or("Latest")
+                        }
+                    )
                 };
                 row()
                     .id(("revision-segment", index))
@@ -1107,15 +1118,24 @@ impl Viewer {
             .when_some(
                 self.attribution(mode).0.map(|b| &b.details),
                 |bar, blame| {
-                    let tip = format!("{}\n{}\n{}", blame.date, blame.subject, blame.sha);
+                    let local = self.review.local_revision(&blame.sha);
+                    let tip = if local {
+                        crate::git::WORKTREE_LABEL.to_string()
+                    } else {
+                        format!("{}\n{}\n{}", blame.date, blame.subject, blame.sha)
+                    };
                     bar.child(
                         label(
-                            format!("{} ({})", blame.author, blame.relative_date()),
+                            if local {
+                                crate::git::WORKTREE_LABEL.to_string()
+                            } else {
+                                format!("{} ({})", blame.author, blame.relative_date())
+                            },
                             p.dim,
                         )
                         .id("line-blame")
                         .debug_selector(|| "Line blame".into())
-                        .when(mode == WorkspaceMode::File, |s| s.text_right())
+                        .text_right()
                         .min_w_0()
                         .truncate()
                         .tooltip(move |w, cx| {
@@ -1134,9 +1154,8 @@ impl Viewer {
                     row()
                         .id("worktree-name")
                         .debug_selector(|| "Source worktree".into())
-                        .when(mode == WorkspaceMode::File, |s| {
-                            s.flex_shrink_0().max_w_full()
-                        })
+                        .flex_shrink_0()
+                        .max_w_full()
                         .min_w_0()
                         .gap_2()
                         .child(Symbol::Worktree.icon(p.dim))
@@ -1210,7 +1229,7 @@ impl Viewer {
         )
     }
 
-    fn toolbar(&self, w: &Window, cx: &Context<Self>) -> Div {
+    fn toolbar(&self, _w: &Window, cx: &Context<Self>) -> Div {
         let p = self.colors;
         let switching = self.is_loading(LoadTrigger::Repository);
         let document = self.document_target(WorkspaceMode::Diff);
@@ -1236,7 +1255,6 @@ impl Viewer {
             })
             .when(!self.files.enabled && !switching, |bar| {
                 bar.child(div().flex_1())
-                    .child(self.review_metadata(WorkspaceMode::Diff, w))
             })
             .child(
                 icon_button(
@@ -1301,6 +1319,7 @@ impl Viewer {
             skeleton.is_none() && (!self.rows.is_empty() || self.inline_draft.is_some());
         column()
             .id("document-pane")
+            .relative()
             .debug_selector(|| "Diff pane".into())
             .flex_1()
             .min_w_0()
@@ -1407,6 +1426,15 @@ impl Viewer {
                         .child(self.diff_overlays(cx)),
                 )
             })
+            .when(
+                skeleton.is_none()
+                    && self.incoming.is_none()
+                    && self.inline_draft.is_none()
+                    && self.attribution(WorkspaceMode::Diff).1.is_none()
+                    && (self.attribution(WorkspaceMode::Diff).0.is_some()
+                        || self.review.source_worktree.is_some()),
+                |pane| pane.child(self.document_attribution(WorkspaceMode::Diff, w, cx)),
+            )
     }
     // Keep drag events above the moving workspace's input shield and any
     // occluding controls the pointer crosses before the button is released.

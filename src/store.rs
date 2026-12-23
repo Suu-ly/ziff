@@ -597,7 +597,11 @@ impl Note {
             } else {
                 "merge base"
             };
-            text.push_str(&format!("Base: {branch} ({kind} {rev})\n"));
+            if r.local_revision(rev) {
+                text.push_str(&format!("Base: {branch} ({})\n", r.revision_label(rev)));
+            } else {
+                text.push_str(&format!("Base: {branch} ({kind} {rev})\n"));
+            }
         }
         text.push_str("Reviewer note: ");
         text.push_str(&self.attributed_comment());

@@ -621,7 +621,7 @@ fn commit_pickers_search_one_unpinned_tip_on_both_sides(cx: &mut gpui::TestAppCo
             let picker = view.read(cx).picker.as_ref().unwrap();
             assert_eq!(
                 picker.results.len(),
-                if side == RefSide::Source { 2 } else { 1 }
+                if side == RefSide::Source { 3 } else { 1 }
             );
             picker.commits[0].clone()
         });
@@ -633,6 +633,7 @@ fn commit_pickers_search_one_unpinned_tip_on_both_sides(cx: &mut gpui::TestAppCo
                 let mut tips = picker
                     .results
                     .iter()
+                    .filter(|&&id| picker.worktree_row() != Some(id))
                     .map(|&id| picker.commit_choice(id))
                     .filter(|choice| choice.commit.sha == tip.sha);
                 assert!(tips.next().unwrap().pinned_sha.is_none());
@@ -1316,8 +1317,8 @@ fn picker_end_gaps_scroll_with_the_rows(cx: &mut gpui::TestAppContext) {
         ),
         (
             PickerKind::Commit(RefSide::Source),
-            "latest-0",
-            "commit-8",
+            "worktree-11",
+            "commit-7",
             "commit-10",
         ),
     ] {

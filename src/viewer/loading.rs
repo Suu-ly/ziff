@@ -132,9 +132,12 @@ impl Viewer {
     // File view needs the entire source tree, not the filtered set of changes.
     // Keep it detached so failure can restore the old tabs and scroll position.
     fn prepare_snapshot(&self, next: &mut IncomingTree, cx: &mut Context<Self>) {
-        let revision = (next.review.root.clone(), next.review.head.clone());
+        let revision = (
+            next.review.source_root().to_owned(),
+            next.review.head.clone(),
+        );
         let mut snapshot = Box::new(self.files.next_repository());
-        snapshot.begin_listing(revision.clone());
+        snapshot.begin_listing_in(&next.review.root, revision.clone());
         let request = snapshot.request_listing(&revision);
         next.snapshot = Some(snapshot);
         let generation = self.generation;

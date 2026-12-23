@@ -19,6 +19,10 @@ fn target(number: u64) -> Target {
 }
 
 impl ReviewProvider for Fixture {
+    fn agent_actions(&self) -> &'static [AgentAction] {
+        const ACTIONS: &[AgentAction] = &[AgentAction::open_review("mr open", "Open a fixture")];
+        ACTIONS
+    }
     fn id(&self) -> &'static str {
         if self.legacy_owner {
             "fixture"
@@ -404,6 +408,60 @@ fn timeout_unlocks_the_panel_for_retry(cx: &mut gpui::TestAppContext) {
     });
     cx.simulate_keystrokes("escape");
     assert!(cx.update(|_, cx| view.read(cx).picker.is_none()));
+}
+
+#[gpui::test]
+fn agent_disambiguates_external_reviews_and_keeps_notes_local(cx: &mut gpui::TestAppContext) {
+    use crate::agent::Intent;
+    let (upstream, checkout) = remote_review_checkout();
+    let extension = fixture(upstream.path());
+    let (data, view, cx) = open_with(&checkout, extension, cx);
+    let open = |selection: Option<&str>| Intent::OpenReview {
+        link: "review:list".into(),
+        selection: selection.map(String::from),
+    };
+    let send = |cx: &mut gpui::VisualTestContext, intent| {
+        automation::request(cx, &view, checkout.path(), intent)
+    };
+    let initial = send(cx, Intent::Status);
+    let options = send(cx, open(None));
+    assert_eq!(options["status"], "choose", "{options}");
+    let id = options["choices"][1]["id"].as_str().unwrap();
+    assert_eq!(id, "group/repo!20");
+    let other = panels::comparison(1);
+    let missing = automation::request(cx, &view, other.path(), open(Some(id)));
+    assert_eq!(missing["status"], "checkout_required");
+    assert_eq!(
+        send(cx, open(Some("other!20")))["error"]["code"],
+        "load_failed"
+    );
+    assert_eq!(initial, send(cx, Intent::Status));
+    let ready = send(cx, open(Some(id)));
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["merge_request"]["number"], 20);
+    let result = send(
+        cx,
+        Intent::AddNote {
+            review: ready["review"].as_str().unwrap().into(),
+            position: Position {
+                path: Some("file00.txt".into()),
+                side: Some(Side::Source),
+                start_line: Some(1),
+                end_line: Some(2),
+                ..Default::default()
+            },
+            message: "Local feedback".into(),
+        },
+    );
+    assert_eq!(result["status"], "saved", "{result}");
+    let saved = State::load(data.path()).unwrap();
+    assert!(saved.notes.iter().any(|n| n.origin.is_some()));
+    assert!(
+        saved
+            .notes
+            .iter()
+            .any(|n| n.origin.is_none() && n.comment == "Local feedback")
+    );
 }
 
 fn remote_review_checkout() -> (tempfile::TempDir, tempfile::TempDir) {

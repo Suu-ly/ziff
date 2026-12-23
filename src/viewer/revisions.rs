@@ -39,7 +39,10 @@ impl HistoryKey {
             repo: review.root.clone(),
             branch: branch.into(),
             tip: tip.into(),
-            include: None,
+            include: side
+                .pin(view.display_pins())
+                .filter(|sha| *sha != git::WORKTREE && *sha != tip)
+                .map(str::to_owned),
             default: review.default_branch.clone(),
         }
     }
@@ -93,12 +96,32 @@ impl CachedHistory {
             .is_none_or(|head| head.tip.is_some());
         picker.loading_history = false;
         picker.commits = self.history.commits.clone();
-        picker.default_results = self.history.order.clone();
+        picker.has_worktree = match side {
+            RefSide::Source => review.source_checkout.is_some(),
+            RefSide::Target => review.target_checkout.is_some(),
+        } && side.remote_head(review).is_none();
+        picker.default_results = if let Some(row) = picker.worktree_row() {
+            std::iter::once(row)
+                .chain(self.history.order.iter().copied())
+                .collect()
+        } else {
+            self.history.order.clone()
+        };
         picker.history_message = self.history.notice.clone();
         picker.counts.clone_from(&self.counts);
         picker.loading_counts = self.loading_counts;
-        picker.current_revision =
-            (0..picker.commits.len()).find(|&id| picker.commit_choice(id).pinned_sha == pin);
+        picker.current_revision = if pin == Some(git::WORKTREE) {
+            picker.worktree_row()
+        } else {
+            picker
+                .commits
+                .iter()
+                .enumerate()
+                .position(|(id, commit)| match pin {
+                    None => id == 0 && picker.first_is_latest,
+                    Some(sha) => sha == commit.sha,
+                })
+        };
         if query.trim().is_empty() {
             picker.show_all();
         }
@@ -114,7 +137,20 @@ pub(super) struct Histories {
 
 impl Histories {
     fn get(&mut self, key: &HistoryKey) -> Option<&mut CachedHistory> {
-        let index = self.ready.iter().position(|(k, _)| k == key)?;
+        // A pinned commit may already be in the ordinary branch history.
+        // Keep its existing counts and scroll indices in that case.
+        let index = self.ready.iter().position(|(k, cached)| {
+            k == key
+                || (k.include.is_none()
+                    && k.repo == key.repo
+                    && k.branch == key.branch
+                    && k.tip == key.tip
+                    && k.default == key.default
+                    && key
+                        .include
+                        .as_ref()
+                        .is_some_and(|sha| cached.history.commits.iter().any(|c| c.sha == *sha)))
+        })?;
         if index != 0 {
             let entry = self.ready.remove(index)?;
             self.ready.push_front(entry);
@@ -547,6 +583,9 @@ impl Viewer {
                     }
                 }
                 side.set_pin(&mut pins, None);
+            }
+            PickerKind::Commit(side) if picker.worktree_row() == Some(id) => {
+                side.set_pin(&mut pins, Some(git::WORKTREE.to_owned()));
             }
             PickerKind::Commit(side) => {
                 if id >= picker.commits.len() {

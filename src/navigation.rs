@@ -375,6 +375,7 @@ pub enum Candidates {
     Commits {
         items: Arc<[Commit]>,
         first_is_latest: bool,
+        worktree: Option<usize>,
     },
 }
 impl Candidates {
@@ -396,7 +397,18 @@ impl Candidates {
             Self::Commits {
                 items,
                 first_is_latest,
-            } => matching_commits(&items, first_is_latest, query, current),
+                worktree,
+            } => {
+                let mut ids = matching_commits(&items, first_is_latest, query, current);
+                if let Some(id) = worktree
+                    && crate::git::WORKTREE_LABEL
+                        .to_ascii_lowercase()
+                        .contains(&query.to_ascii_lowercase())
+                {
+                    ids.insert(0, id);
+                }
+                ids
+            }
         }
     }
 }
@@ -486,6 +498,7 @@ pub struct FilePicker {
     pub branch_warning: Option<String>,
     pub commits: Arc<[Commit]>,
     pub first_is_latest: bool,
+    pub has_worktree: bool,
     pub default_results: Arc<[usize]>,
     // The unfiltered revision lists are in candidate order. Search results are not.
     pub current_revision: Option<usize>,
@@ -516,6 +529,7 @@ impl FilePicker {
             branch_warning: None,
             commits: Default::default(),
             first_is_latest: true,
+            has_worktree: false,
             default_results: Default::default(),
             current_revision: None,
             navigated: false,
@@ -560,7 +574,13 @@ impl FilePicker {
             || true,
         ));
     }
-    // Row zero follows the branch even when found by SHA or subject.
+    // Keep Git history and count cache IDs stable. The extra row is ordered
+    // before commit 0 but has no entry in either collection.
+    pub fn worktree_row(&self) -> Option<usize> {
+        self.has_worktree.then_some(self.commits.len())
+    }
+
+    // Commit zero follows the branch even when found by SHA or subject.
     pub fn commit_choice(&self, id: usize) -> CommitChoice<'_> {
         let commit = &self.commits[id];
         CommitChoice {
@@ -576,7 +596,13 @@ impl FilePicker {
         self.reset_results(self.default_results.clone());
         self.navigated = false;
         if let Some(index) = self.current_revision {
-            self.selected = index;
+            self.selected = if self.has_worktree && self.worktree_row() != Some(index) {
+                index + 1
+            } else if self.has_worktree {
+                0
+            } else {
+                index
+            };
             self.pending_reveal.set(Some(Reveal::Center));
         }
     }

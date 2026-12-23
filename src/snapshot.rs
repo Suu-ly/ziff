@@ -460,6 +460,8 @@ impl Tab {
 
 pub struct Workspace {
     pub enabled: bool,
+    // Keep tabs across changes of the private object directory for this checkout.
+    repository: PathBuf,
     pub revision: Option<(PathBuf, String)>,
     pub listing: bool,
     listing_new_root: bool,
@@ -488,6 +490,7 @@ impl Default for Workspace {
     fn default() -> Self {
         Self {
             enabled: false,
+            repository: Default::default(),
             revision: None,
             listing: false,
             listing_new_root: false,
@@ -787,16 +790,23 @@ impl Workspace {
         self.request.clone()
     }
 
+    #[cfg(test)]
+    fn begin_listing(&mut self, revision: (PathBuf, String)) -> impl Send + use<> {
+        self.begin_listing_in(&revision.0.clone(), revision)
+    }
+
     // GPU handles stay here. The old file buffers and tree can be reclaimed off-thread.
-    pub fn begin_listing(&mut self, revision: (PathBuf, String)) -> impl Send + use<> {
+    pub fn begin_listing_in(
+        &mut self,
+        repository: &Path,
+        revision: (PathBuf, String),
+    ) -> impl Send + use<> {
         self.finish_cycle();
         if self.revision.as_ref() != Some(&revision) {
             self.closed.clear();
         }
-        self.listing_new_root = self
-            .revision
-            .as_ref()
-            .is_none_or(|(root, _)| root != &revision.0);
+        self.listing_new_root = self.revision.is_none() || self.repository != repository;
+        self.repository = repository.to_owned();
         let old_tree = self.tree.take_contents();
         let old_listing = std::mem::take(&mut self.listing_data);
         let old_request =
@@ -806,11 +816,7 @@ impl Workspace {
             .iter_mut()
             .filter_map(|tab| tab.document.take())
             .collect();
-        if self
-            .revision
-            .as_ref()
-            .is_some_and(|(root, _)| root != &revision.0)
-        {
+        if self.revision.is_some() && self.listing_new_root {
             self.tabs.clear();
             self.recent.clear();
             self.preview_tab = None;

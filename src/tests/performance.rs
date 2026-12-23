@@ -25,6 +25,7 @@ fn sample_review() -> tempfile::TempDir {
 fn git_preserves_blank_lines_and_cancels_at_publication() {
     let repo = sample_review();
     let request = || git::Comparison {
+        direct: false,
         root: repo.path(),
         source: "feature",
         target: "main",

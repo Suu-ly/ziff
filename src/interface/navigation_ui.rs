@@ -666,10 +666,24 @@ impl Viewer {
                         .child(regular(path, p.dim, width)),
                 )
             }
-            PickerKind::Commit(side) => {
+            PickerKind::Commit(side) if picker.worktree_row() == Some(id) => {
+                let selected = side.pin(self.display_pins()) == Some(crate::git::WORKTREE);
+                (
+                    "worktree",
+                    row()
+                        .gap_2()
+                        .when(selected, |r| r.child(Symbol::Check.icon(p.accent)))
+                        .child(Symbol::Worktree.icon(p.dim))
+                        .child(title(
+                            crate::git::WORKTREE_LABEL.to_owned(),
+                            width - zoom.px(48.),
+                        )),
+                )
+            }
+            PickerKind::Commit(_) => {
                 let choice = picker.commit_choice(id);
                 let commit = choice.commit;
-                let selected = side.pin(self.display_pins()) == choice.pinned_sha;
+                let selected = picker.current_revision == Some(id);
                 let fixed = |value: String, color| text.prepare(text.label(value, color), w);
                 let sha = fixed(commit.sha[..7].to_string(), p.dim);
                 let date = fixed(commit.date.clone(), p.dim);

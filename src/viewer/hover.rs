@@ -70,12 +70,22 @@ impl HoverState {
         self.first_diff_frame = true;
         self.warm_task = None;
         self.warmed = None;
-        self.sessions
-            .retain(&review.root, [&review.head, &review.base]);
+        self.sessions.retain(
+            [&review.head, &review.base].map(|commit| Revision::for_review(review, commit)),
+        );
     }
     pub fn track_pointer(&mut self, point: Point<Pixels>) {
         self.pointer = Some(point);
         self.leave = None;
+    }
+}
+
+impl Revision {
+    pub(super) fn for_review(review: &Review, commit: &str) -> Self {
+        Self {
+            repo: review.revision_root(commit).to_owned(),
+            commit: commit.into(),
+        }
     }
 }
 
@@ -189,10 +199,7 @@ impl Viewer {
 
     fn source_document(&self, path: PathBuf) -> DocumentKey {
         DocumentKey {
-            revision: Revision {
-                repo: self.review.root.clone(),
-                commit: self.review.head.clone(),
-            },
+            revision: Revision::for_review(&self.review, &self.review.head),
             path,
         }
     }
@@ -403,10 +410,7 @@ impl Viewer {
         };
         let symbol = Symbol {
             document: DocumentKey {
-                revision: Revision {
-                    repo: self.review.root.clone(),
-                    commit: commit.clone(),
-                },
+                revision: Revision::for_review(&self.review, commit),
                 path: path.clone(),
             },
             position: at(start_utf16 + line.text.get(start..word.byte)?.encode_utf16().count()),

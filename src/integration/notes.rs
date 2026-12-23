@@ -42,6 +42,52 @@ fn column(text: &str, offset: usize) -> usize {
 }
 
 impl Position {
+    // An explicit local write must not inherit the importer's best-effort
+    // fallback to another path, a nearby column, or an outdated note.
+    pub(crate) fn exact_note(&self, review: &Review) -> Option<Note> {
+        let side = self.side?;
+        let path = self.path.as_ref()?;
+        let mut matching = review.files.iter().enumerate().filter(|(_, f)| match side {
+            Side::Source => f.path == *path && f.status != 'D',
+            Side::Base => f.before == *path && f.status != 'A',
+        });
+        let (file, f) = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        let position = |number: usize, col: Option<usize>, end: bool| {
+            let line = f
+                .lines
+                .iter()
+                .position(|l| side.number(l) == Some(number))?;
+            let row = &f.lines[line];
+            let byte = if let Some(col) = col {
+                let offset = col.checked_sub(1)?;
+                let byte = column(&row.text, offset);
+                if row.text[..byte].encode_utf16().count() != offset {
+                    return None;
+                }
+                byte
+            } else if end {
+                row.selection_end()
+            } else {
+                0
+            };
+            Some(Pos {
+                file,
+                side,
+                line,
+                byte,
+            })
+        };
+        let from = position(self.start_line?, self.start_column, false)?;
+        let to = position(self.end_line?, self.end_column, true)?;
+        if (from.line, from.byte) >= (to.line, to.byte) {
+            return None;
+        }
+        Note::from_range(review, from, to)
+    }
+
     fn current(&self, review: &Review) -> bool {
         // Providers can remap a thread between successive review versions. The
         // opposite commit in that pair need not be the current merge base.

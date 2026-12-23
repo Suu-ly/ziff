@@ -116,7 +116,9 @@ impl Viewer {
                         active: w.is_window_active(),
                         viewport_height: w.viewport_size().height.into(),
                     };
-                    view.update(cx, |v, cx| v.previews.frame(&v.review.root, request, cx))
+                    view.update(cx, |v, cx| {
+                        v.previews.frame(v.review.object_root(), request, cx)
+                    })
                 },
                 move |bounds, frame, w, _| {
                     if let Some(frame) = frame {

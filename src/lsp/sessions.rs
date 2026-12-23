@@ -82,7 +82,7 @@ enum Command {
     Lookup(Tools, Work),
     Source(Revision, crate::snapshot::ListingRequest),
     CancelPreparation,
-    Retain(PathBuf, [String; 2]),
+    Retain([Revision; 2]),
     Remove(LanguageAdapter),
     Shutdown,
 }
@@ -152,11 +152,9 @@ impl ServerRegistry {
             let _ = dispatcher.tx.send(Command::CancelPreparation);
         }
     }
-    pub fn retain(&self, repo: &Path, commits: [&str; 2]) {
+    pub fn retain(&self, revisions: [Revision; 2]) {
         if let Some(dispatcher) = &self.dispatcher {
-            let _ = dispatcher
-                .tx
-                .send(Command::Retain(repo.to_owned(), commits.map(str::to_owned)));
+            let _ = dispatcher.tx.send(Command::Retain(revisions));
         }
     }
     pub fn remove(&self, adapter: LanguageAdapter) {
@@ -256,8 +254,8 @@ impl Pool {
                     self.workers.retain(|key, _| key.adapter != adapter)
                 }
                 Ok(Command::CancelPreparation) => self.workers.retain(|_, w| !w.preparing()),
-                Ok(Command::Retain(path, commits)) => {
-                    let keep = |rev: &Revision| rev.repo == path && commits.contains(&rev.commit);
+                Ok(Command::Retain(revisions)) => {
+                    let keep = |rev: &Revision| revisions.contains(rev);
                     self.workers.retain(|k, _| keep(&k.revision));
                     self.catalogs.retain(|rev, _| keep(rev));
                     self.roots.retain(|(rev, _, _), _| keep(rev));
