@@ -5993,7 +5993,6 @@ fn symbol_hover_follows_the_pointer_and_revision(cx: &mut gpui::TestAppContext) 
 #[gpui::test]
 fn launcher_offer_is_once_with_retry_from_settings(cx: &mut gpui::TestAppContext) {
     use crate::launcher::State;
-    use std::time::Duration;
 
     let data = tempfile::tempdir().unwrap();
     let (view, w) = open_profile(data.path(), None, cx);
@@ -6021,9 +6020,7 @@ fn launcher_offer_is_once_with_retry_from_settings(cx: &mut gpui::TestAppContext
     check(w, true);
     assert!(!w.has_pending_prompt());
     w.simulate_keystrokes("cmd-,");
-    w.executor().advance_clock(Duration::from_millis(300));
-    w.update(|window, _| window.refresh());
-    w.run_until_parked();
+    finish_transition(w, crate::motion::PANEL_DURATION);
     for success in [false, true] {
         let button = w.debug_bounds("Update CLI").unwrap();
         assert!(button.bottom() < w.debug_bounds("Repository row").unwrap().top());
@@ -6034,6 +6031,10 @@ fn launcher_offer_is_once_with_retry_from_settings(cx: &mut gpui::TestAppContext
         });
         w.simulate_click(button.center(), Default::default());
         w.run_until_parked();
+        assert!(
+            w.has_pending_prompt(),
+            "Update CLI click before success={success}"
+        );
         w.simulate_prompt_answer("Update CLI");
         w.run_until_parked();
         w.update(|_, cx| {
