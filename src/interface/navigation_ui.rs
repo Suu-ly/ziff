@@ -259,9 +259,9 @@ impl Viewer {
         ellipsis
     }
 
-    pub(super) fn definition_label(&self, title: &str, scale: f32, w: &Window) -> Div {
+    pub(super) fn definition_label(&self, title: &str, scale: f32, color: u32, w: &Window) -> Div {
         let style = TextStyle {
-            color: rgb(self.colors.text).into(),
+            color: rgb(color).into(),
             ..w.text_style()
         };
         self.measured_label(title, px(12.) * scale, style, Self::fit_definition, w)
@@ -693,16 +693,21 @@ impl Viewer {
             }
             PickerKind::Commit(side) if picker.worktree_row() == Some(id) => {
                 let selected = side.pin(self.display_pins()) == Some(crate::git::WORKTREE);
+                let (counts, count_width) =
+                    text.line_counts(picker.line_counts(id), p, highlighted, w);
+                let reserved = count_width + zoom.px(if selected { 56. } else { 32. });
                 (
                     "worktree",
                     row()
+                        .w_full()
                         .gap_2()
                         .when(selected, |r| r.child(Symbol::Check.icon(p.accent)))
                         .child(Symbol::UncommittedChanges.icon(p.dim))
-                        .child(title(
+                        .child(div().flex_1().min_w_0().child(title(
                             crate::git::WORKTREE_LABEL.to_owned(),
-                            width - zoom.px(48.),
-                        )),
+                            width - reserved,
+                        )))
+                        .child(counts.debug_selector(|| "Uncommitted counts".into())),
                 )
             }
             PickerKind::Commit(_) => {
@@ -712,37 +717,8 @@ impl Viewer {
                 let fixed = |value: String, color| text.prepare(text.label(value, color), w);
                 let sha = fixed(commit.sha[..7].to_string(), p.dim);
                 let date = fixed(commit.date.clone(), p.dim);
-                let (counts, count_width) = match picker.counts.get(&id) {
-                    Some(Some((added, removed))) => {
-                        let added = fixed(format!("+{added}"), p.plus);
-                        let removed = fixed(format!("−{removed}"), p.minus);
-                        let extent = added.width() + zoom.px(8.) + removed.width();
-                        (
-                            row()
-                                .gap_2()
-                                .child(added.element())
-                                .child(removed.element()),
-                            extent,
-                        )
-                    }
-                    Some(None) => {
-                        let warning = p.warning_on(p.row_hover(highlighted));
-                        let message = fixed("Counts unavailable".into(), warning);
-                        let extent = zoom.px(20.) + message.width();
-                        (
-                            row()
-                                .gap_2()
-                                .child(Symbol::AlertTriangle.icon(warning))
-                                .child(message.element()),
-                            extent,
-                        )
-                    }
-                    None => {
-                        let pending = fixed("…".into(), p.dim);
-                        let extent = pending.width();
-                        (pending.element(), extent)
-                    }
-                };
+                let (counts, count_width) =
+                    text.line_counts(picker.line_counts(id), p, highlighted, w);
                 let author_width = width - sha.width() - date.width() - count_width - zoom.px(24.);
                 let meta = row()
                     .gap_2()
@@ -878,9 +854,7 @@ impl Viewer {
             .line_height(zoom.px(18.))
             .w_full()
             .border_0()
-            .bg(rgb(self.colors.for_dialog().panel))
-            .rounded_t(dp(20.))
-            .rounded_b(dp(0.))
+            .bg(transparent_black())
     }
 
     pub(super) fn quick_picker(&self, w: &mut Window, cx: &Context<Self>) -> impl IntoElement {
@@ -1020,7 +994,7 @@ impl Viewer {
         } else {
             ElementId::from(("quick-picker", session))
         };
-        let popup = popup_surface(popup_id, p, zoom)
+        let popup = popup_frame(popup_id, p)
             .debug_selector(move || {
                 match kind {
                     PickerKind::Branch(_) => "Branch picker",
@@ -1139,8 +1113,11 @@ impl Viewer {
             Some(_) if p.dark => 0.25,
             Some(_) => 0.12,
         };
+        let picker = div()
+            .relative()
+            .child(entrance.picker_backdrop(dim, zoom))
+            .child(popup);
         popup_backdrop("quick-backdrop")
-            .bg(black().opacity(dim * entrance.opacity))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, event: &MouseDownEvent, w, cx| {
@@ -1174,6 +1151,6 @@ impl Viewer {
                     cx.stop_propagation()
                 }),
             )
-            .child(entrance.panel(popup, placement))
+            .child(entrance.panel(picker, placement))
     }
 }

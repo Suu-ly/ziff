@@ -789,14 +789,17 @@ impl Viewer {
         t.input = rgb(p.border).into();
         t.muted_foreground = rgb(p.dim).into();
         t.ring = rgb(p.accent).into();
-        t.primary = rgb(p.accent).into();
+        t.primary = rgb(p.accent_fill).into();
+        t.primary_hover = rgb(p.action_colors(false).0).into();
+        t.primary_active = rgb(p.action_colors(true).0).into();
         t.primary_foreground = rgb(p.on_accent).into();
         t.accent = rgb(p.tint).into();
         t.accent_foreground = rgb(p.accent).into();
         t.caret = rgb(p.accent).into();
         t.selection = rgb(p.tint).into();
-        t.popover = rgb(p.panel).into();
-        t.popover_foreground = rgb(p.text).into();
+        let dialog = p.for_dialog();
+        t.popover = rgb(dialog.panel).into();
+        t.popover_foreground = rgb(dialog.text).into();
         self.file_tabs.update(cx, |tabs, cx| tabs.set_colors(p, cx));
         self.group_tabs
             .update(cx, |tabs, cx| tabs.set_colors(p, cx));

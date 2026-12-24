@@ -484,6 +484,14 @@ pub(crate) struct PickerVersion {
     pub results: u64,
 }
 
+// Working files can change without a new commit. Their counts live only
+// for the open picker, independently of the shared branch history.
+pub(crate) enum WorktreeRow {
+    Pending(PathBuf),
+    Loading(Arc<()>),
+    Ready(Option<(usize, usize)>),
+}
+
 pub struct FilePicker {
     pub(crate) version: PickerVersion,
     pub pending: Option<PendingMatch>,
@@ -498,7 +506,7 @@ pub struct FilePicker {
     pub branch_warning: Option<String>,
     pub commits: Arc<[Commit]>,
     pub first_is_latest: bool,
-    pub has_worktree: bool,
+    pub worktree: Option<WorktreeRow>,
     pub default_results: Arc<[usize]>,
     // The unfiltered revision lists are in candidate order. Search results are not.
     pub current_revision: Option<usize>,
@@ -529,7 +537,7 @@ impl FilePicker {
             branch_warning: None,
             commits: Default::default(),
             first_is_latest: true,
-            has_worktree: false,
+            worktree: None,
             default_results: Default::default(),
             current_revision: None,
             navigated: false,
@@ -577,7 +585,18 @@ impl FilePicker {
     // Keep Git history and count cache IDs stable. The extra row is ordered
     // before commit 0 but has no entry in either collection.
     pub fn worktree_row(&self) -> Option<usize> {
-        self.has_worktree.then_some(self.commits.len())
+        self.worktree.as_ref().map(|_| self.commits.len())
+    }
+
+    pub fn line_counts(&self, id: usize) -> Option<Option<(usize, usize)>> {
+        if self.worktree_row() == Some(id) {
+            match self.worktree.as_ref()? {
+                WorktreeRow::Ready(counts) => Some(*counts),
+                _ => None,
+            }
+        } else {
+            self.counts.get(&id).copied()
+        }
     }
 
     // Commit zero follows the branch even when found by SHA or subject.
@@ -596,12 +615,10 @@ impl FilePicker {
         self.reset_results(self.default_results.clone());
         self.navigated = false;
         if let Some(index) = self.current_revision {
-            self.selected = if self.has_worktree && self.worktree_row() != Some(index) {
-                index + 1
-            } else if self.has_worktree {
-                0
-            } else {
-                index
+            self.selected = match self.worktree_row() {
+                Some(row) if index == row => 0,
+                Some(_) => index + 1,
+                None => index,
             };
             self.pending_reveal.set(Some(Reveal::Center));
         }

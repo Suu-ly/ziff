@@ -88,6 +88,14 @@ fn file_and_diff_menus_move_the_current_file_and_confirm_closure(cx: &mut gpui::
     assert!(cx.update(|_, cx| !view.read(cx).groups.visible()));
     menu(cx, "card-title-0");
     create(cx, "Payments");
+    let unassigned = cx.debug_bounds("tab-Unassigned").unwrap();
+    let label = cx.debug_bounds("tab-label-Unassigned").unwrap();
+    assert_eq!(label.left() - unassigned.left(), px(8. + 12. + 8.));
+    assert_eq!(unassigned.right() - label.right(), px(12.));
+    let payments = cx.debug_bounds("tab-label-Payments").unwrap();
+    cx.simulate_mouse_move(payments.center(), None, Default::default());
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("tab-label-Payments").unwrap(), payments);
     cx.update(|_, cx| {
         let v = view.read(cx);
         assert_eq!(v.groups.active(), 0);
@@ -99,6 +107,9 @@ fn file_and_diff_menus_move_the_current_file_and_confirm_closure(cx: &mut gpui::
     menu(cx, "sidebar-2");
     add_to(cx, "Group choice Payments");
     click(cx, "tab-Payments");
+    let payments = cx.debug_bounds("tab-Payments").unwrap();
+    let close = cx.debug_bounds("close-Payments").unwrap();
+    assert_eq!(payments.right() - close.right(), px(8.));
     assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [0, 2]);
     menu(cx, "sidebar-2");
     click(cx, "Context Remove from group");
@@ -508,6 +519,53 @@ fn hidden_inline_draft_survives_an_agent_move_and_refresh(cx: &mut gpui::TestApp
 }
 
 #[gpui::test]
+fn working_file_groups_survive_latest_until_removed(app: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let root = repo.path();
+    fs::write(root.join("new.txt"), "local\n").unwrap();
+    fs::write(root.join("other.txt"), "other\n").unwrap();
+    let open = || Intent::Compare {
+        direct: false,
+        source: "topic".into(),
+        target: "main".into(),
+        source_rev: Some(git::WORKTREE.into()),
+        target_rev: None,
+    };
+    let (data, view, cx) = open_view(&repo, app);
+    let send = |cx: &mut VisualTestContext, intent| automation::request(cx, &view, root, intent);
+    let review = send(cx, open());
+    let page = send(cx, list(&review));
+    let plan = json!([{"name":"Local","files":["new.txt","other.txt"]}]);
+    assert_eq!(send(cx, apply(&page, plan))["status"], "saved");
+    assert_eq!(owners(cx, &view), [0, 1, 1]);
+
+    let (view, cx) = open_profile(data.path(), None, app);
+    assert_eq!(owners(cx, &view), [0]);
+    fs::write(root.join("new.txt"), "different contents\n").unwrap();
+    automation::request(cx, &view, root, open());
+    assert_eq!(owners(cx, &view), [0, 1, 1]);
+    click(cx, "tab-Local");
+    menu(cx, "sidebar-1");
+    click(cx, "Context Remove from group");
+
+    let (view, cx) = open_profile(data.path(), None, app);
+    automation::request(cx, &view, root, open());
+    assert_eq!(owners(cx, &view), [0, 0, 1]);
+    fs::remove_file(root.join("other.txt")).unwrap();
+    click(cx, "Refresh");
+    click(cx, "tab-Local");
+    click(cx, "close-Local");
+    advance_animation(cx, 200);
+    click(cx, "Close");
+    fs::write(root.join("other.txt"), "back\n").unwrap();
+    let (view, cx) = open_profile(data.path(), None, app);
+    automation::request(cx, &view, root, open());
+    menu(cx, "sidebar-0");
+    create(cx, "Replacement");
+    assert_eq!(owners(cx, &view), [1, 0, 0]);
+}
+
+#[gpui::test]
 fn group_persistence_follows_changed_files_and_git_renames(app: &mut gpui::TestAppContext) {
     let repo = repository();
     let root = repo.path();
@@ -544,6 +602,11 @@ fn group_persistence_follows_changed_files_and_git_renames(app: &mut gpui::TestA
     let (view, cx) = open_profile(data.path(), None, app);
     assert_eq!(owners(cx, &view), [1, 0, 1]);
     assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [1]);
+    click(cx, "tab-Saved");
+    menu(cx, "sidebar-2");
+    click(cx, "Context Remove from group");
+    let (view, cx) = open_profile(data.path(), None, app);
+    assert_eq!(owners(cx, &view), [1, 0, 0]);
 }
 
 #[gpui::test]

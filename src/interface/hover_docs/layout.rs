@@ -296,7 +296,7 @@ impl Line {
             TextRun {
                 len: to - from,
                 color: rgb(p.on_accent).into(),
-                background_color: Some(rgb(p.accent).into()),
+                background_color: Some(rgb(p.accent_fill).into()),
                 ..run.clone()
             },
             TextRun {

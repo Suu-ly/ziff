@@ -195,14 +195,91 @@ impl Viewer {
     }
 }
 
+// GPUI clips to rectangles. Split the backdrop into non-overlapping strips
+// around the rounded panel so the scrim and both shadows are painted only once.
+fn backdrop_regions(
+    viewport: Bounds<Pixels>,
+    panel: Bounds<Pixels>,
+    radius: Pixels,
+) -> Vec<Bounds<Pixels>> {
+    const STEPS: usize = 8;
+    let mut regions = Vec::with_capacity(4 + 4 * STEPS);
+    regions.push(Bounds::from_corners(
+        viewport.origin,
+        point(viewport.right(), panel.top()),
+    ));
+    regions.push(Bounds::from_corners(
+        point(viewport.left(), panel.bottom()),
+        viewport.bottom_right(),
+    ));
+    let mut sides = |top, bottom, inset| {
+        regions.push(Bounds::from_corners(
+            point(viewport.left(), top),
+            point(panel.left() + inset, bottom),
+        ));
+        regions.push(Bounds::from_corners(
+            point(panel.right() - inset, top),
+            point(viewport.right(), bottom),
+        ));
+    };
+    sides(panel.top() + radius, panel.bottom() - radius, px(0.));
+    // Sample the arc more closely near the top and bottom edges.
+    let step = std::f32::consts::FRAC_PI_2 / STEPS as f32;
+    let mut start = px(0.);
+    for i in 1..=STEPS {
+        let angle = i as f32 * step;
+        let end = radius * (1. - angle.cos().max(0.));
+        let inset = radius * (1. - (angle - step / 2.).sin());
+        sides(panel.top() + start, panel.top() + end, inset);
+        sides(panel.bottom() - end, panel.bottom() - start, inset);
+        start = end;
+    }
+    regions
+}
+
 impl Entrance {
-    pub fn panel(self, panel: Stateful<Div>, placement: Placement) -> impl IntoElement {
+    // GPUI applies opacity to each paint operation. An unmasked shadow or
+    // scrim would darken the workspace through the translucent panel.
+    pub fn picker_backdrop(self, dim: f32, zoom: crate::zoom::Zoom) -> impl IntoElement {
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, w, _| {
+                let viewport = w.content_mask().bounds;
+                let radius = dp(POPUP_RADIUS).to_pixels(w.rem_size());
+                let corners = Corners::all(radius).clamp_radii_for_quad_size(bounds.size);
+                let shadows = Elevation::Dialog.shadows(zoom);
+                let paint = |w: &mut Window| {
+                    w.paint_quad(fill(viewport, black().opacity(dim)));
+                    w.paint_shadows(bounds, corners, &shadows);
+                };
+                if self.opacity >= 1. {
+                    paint(w);
+                } else if self.opacity > 0. {
+                    // GPUI culls shadows by their unblurred bounds. Include
+                    // the key shadow's vertical offset at the outer edge.
+                    let edge = shadows[0].offset.y + px(0.01);
+                    let panel = bounds.inset(edge);
+                    for region in backdrop_regions(viewport, panel, corners.top_left - edge) {
+                        w.with_content_mask(Some(ContentMask { bounds: region }), paint);
+                    }
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    pub fn panel(
+        self,
+        panel: impl Styled + IntoElement + 'static,
+        placement: Placement,
+    ) -> impl IntoElement {
         self.place(panel, move |_, _| Some(placement))
     }
 
     pub fn place(
         self,
-        panel: Stateful<Div>,
+        panel: impl Styled + IntoElement + 'static,
         placement: impl FnOnce(&mut Window, &mut App) -> Option<Placement> + 'static,
     ) -> impl IntoElement {
         let mut panel = panel.opacity(self.opacity).into_any_element();
@@ -236,10 +313,43 @@ impl Entrance {
 
 #[cfg(test)]
 mod tests {
-    use super::{Elevation, Placement, entrance_progress};
+    use super::{Elevation, Placement, backdrop_regions, entrance_progress};
     use crate::zoom::Zoom;
     use gpui::{Bounds, point, px, size};
     use std::time::Duration;
+
+    #[test]
+    fn picker_backdrop_skips_the_interior_and_covers_the_exterior_once() {
+        let viewport = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+        for height in [36., 320.] {
+            let panel = Bounds::new(point(px(80.), px(64.)), size(px(540.), px(height)));
+            let radius = px(20.).min(panel.size.height / 2.);
+            let regions = backdrop_regions(viewport, panel, radius);
+            let coverage = |x, y| {
+                regions
+                    .iter()
+                    .filter(|r| r.contains(&point(px(x), px(y))))
+                    .count()
+            };
+            for (x, y) in [(200., 82.), (350., 64. + height - 8.), (90., 74.)] {
+                assert_eq!(coverage(x, y), 0, "inside at {x}, {y}");
+            }
+            for (x, y) in [
+                (200., 48.),
+                (44., 81.),
+                (680., 81.),
+                (350., 530.),
+                (82., 66.),
+            ] {
+                assert_eq!(coverage(x, y), 1, "outside at {x}, {y}");
+            }
+            for (i, region) in regions.iter().enumerate() {
+                for other in &regions[..i] {
+                    assert!(region.intersect(other).is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn floating_shadows_scale_with_the_panel() {

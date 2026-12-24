@@ -1,4 +1,7 @@
-use crate::git::{DefaultBranch, git};
+use crate::{
+    git::{DefaultBranch, Snapshot, git},
+    operation::Operation,
+};
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
@@ -102,6 +105,30 @@ fn read_log(root: &Path, options: &[&str], revisions: &[&str]) -> Result<Vec<Com
 }
 
 pub fn line_counts(root: &Path, commit: &Commit) -> Result<(usize, usize)> {
+    diff_counts(
+        &Operation::default(),
+        root,
+        commit.first_parent.as_deref(),
+        &commit.sha,
+    )
+}
+
+pub fn worktree_line_counts(
+    op: &Operation,
+    checkout: &Path,
+    branch: &str,
+) -> Result<(usize, usize)> {
+    let snapshot = Snapshot::new(op, checkout)?;
+    let (head, tree) = snapshot.changes(op, checkout, branch)?;
+    diff_counts(op, snapshot.root(), Some(&head), &tree)
+}
+
+fn diff_counts(
+    op: &Operation,
+    root: &Path,
+    parent: Option<&str>,
+    revision: &str,
+) -> Result<(usize, usize)> {
     let mut args = vec![
         "diff-tree",
         "--root",
@@ -113,11 +140,11 @@ pub fn line_counts(root: &Path, commit: &Commit) -> Result<(usize, usize)> {
         "-r",
         "-z",
     ];
-    if let Some(parent) = &commit.first_parent {
+    if let Some(parent) = parent {
         args.push(parent);
     }
-    args.extend([&commit.sha, "--"]);
-    let data = git(root, &args)?;
+    args.extend([revision, "--"]);
+    let data = op.git(root, &args)?;
     let mut records = data.split(|&b| b == 0);
     let (mut added, mut removed) = (0usize, 0usize);
     while let Some(record) = records.next().filter(|r| !r.is_empty()) {

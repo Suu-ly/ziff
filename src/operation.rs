@@ -93,6 +93,15 @@ impl Operation {
     }
 
     pub fn output(&self, command: &mut Command) -> io::Result<Output> {
+        self.output_with_stdin(command, Stdio::null())
+    }
+
+    pub(crate) fn output_with_stdin(
+        &self,
+        command: &mut Command,
+        stdin: Stdio,
+    ) -> io::Result<Output> {
+        command.stdin(stdin);
         if self.request.is_none() && self.limit.is_none() {
             return command.output();
         }
@@ -101,7 +110,6 @@ impl Operation {
         }
         let mut child = command
             .process_group(0)
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;

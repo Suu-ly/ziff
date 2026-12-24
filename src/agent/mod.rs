@@ -1,6 +1,8 @@
 //! One catalog for the installed CLI, machine-readable discovery and viewer dispatch.
 mod cli;
+mod discovery;
 mod ipc;
+mod schema;
 
 use crate::integration::{Position, ReviewProvider};
 use anyhow::{Context, Result, ensure};
@@ -77,6 +79,8 @@ pub enum Intent {
     },
 }
 
+const OPEN_REVIEW_RESULT: &str = "review or choices";
+
 impl Action {
     pub const fn open_review(name: &'static str, description: &'static str) -> Self {
         const INPUTS: &[Input] = &[
@@ -87,7 +91,7 @@ impl Action {
             name,
             description,
             inputs: INPUTS,
-            result: "review or choices",
+            result: OPEN_REVIEW_RESULT,
             parse: |args| {
                 Ok(Intent::OpenReview {
                     link: args["url"].clone(),
@@ -118,7 +122,28 @@ impl Action {
 }
 
 const VERSION: u8 = 1;
-const CORE: &[Action] = &[
+#[derive(Clone, Copy)]
+struct Command {
+    spec: Action,
+    guide: Option<discovery::Guide>,
+}
+
+impl Command {
+    fn starts_viewer(&self) -> bool {
+        self.guide.is_none_or(|guide| guide.starts_viewer)
+    }
+}
+
+impl Action {
+    const fn documented(self, guide: discovery::Guide) -> Command {
+        Command {
+            spec: self,
+            guide: Some(guide),
+        }
+    }
+}
+
+const CORE: &[Command] = &[
     Action {
         name: "compare",
         description: "Open a branch or revision comparison",
@@ -137,19 +162,21 @@ const CORE: &[Action] = &[
         ],
         result: "review",
         parse: cli::comparison,
-    },
+    }
+    .documented(discovery::COMPARE),
     Action {
         name: "status",
         description: "Inspect the current review and its ID",
         inputs: &[],
         result: "review",
         parse: |_| Ok(Intent::Status),
-    },
+    }
+    .documented(discovery::STATUS),
     Action {
         name: "group list",
         description: "List all changed files and their review groups, including filtered files",
         inputs: &[
-            Input::required("review", "review ID from status"),
+            Input::required("review", "review ID from compare or status"),
             Input::optional("cursor", "next_cursor from the previous page"),
         ],
         result: "groups, files with group_id (null for Unassigned), version, next_cursor",
@@ -159,17 +186,15 @@ const CORE: &[Action] = &[
                 cursor: args.get("cursor").cloned(),
             })
         },
-    },
+    }
+    .documented(discovery::LIST),
     Action {
         name: "group apply",
         description: "Create groups and move only listed files in one saved update",
         inputs: &[
-            Input::required("review", "review ID from status"),
+            Input::required("review", "review ID from compare or status"),
             Input::required("if-version", "version from group list"),
-            Input::required(
-                "plan",
-                r#"JSON or - for stdin. Example {"groups":[{"name":"API","files":["src/api.ts"]},{"id":1,"files":[2]}]}. Use name for new groups, id for existing groups, and paths or file IDs from group list."#,
-            ),
+            Input::required("plan", "JSON group plan or - for stdin"),
         ],
         result: "saved with review, version, group_count and assigned_count",
         parse: |args| {
@@ -181,7 +206,8 @@ const CORE: &[Action] = &[
                 plan: serde_json::from_str(&args["plan"]).context("Expected a JSON group plan")?,
             })
         },
-    },
+    }
+    .documented(discovery::APPLY),
     Action {
         name: "note add",
         description: "Save a local note in the specified review",
@@ -195,22 +221,28 @@ const CORE: &[Action] = &[
         ],
         result: "saved",
         parse: cli::note,
-    },
+    }
+    .documented(discovery::NOTE),
 ];
 
 pub(super) struct Registry {
-    actions: BTreeMap<String, Action>,
+    actions: BTreeMap<String, Command>,
     profile: &'static str,
 }
 
 impl Registry {
     pub(super) fn new(provider: Option<&dyn ReviewProvider>) -> Self {
-        let mut actions: BTreeMap<_, _> = CORE.iter().map(|a| (a.name.to_owned(), *a)).collect();
+        let mut actions: BTreeMap<_, _> =
+            CORE.iter().map(|a| (a.spec.name.to_owned(), *a)).collect();
         if let Some(provider) = provider {
             for a in provider.agent_actions() {
                 let name = format!("{} {}", provider.id(), a.name);
+                let command = Command {
+                    spec: *a,
+                    guide: (a.result == OPEN_REVIEW_RESULT).then_some(discovery::OPEN_REVIEW),
+                };
                 assert!(
-                    actions.insert(name.clone(), *a).is_none(),
+                    actions.insert(name.clone(), command).is_none(),
                     "Duplicate action {name}"
                 );
             }
@@ -220,23 +252,6 @@ impl Registry {
             profile: provider.map_or("standard", ReviewProvider::id),
         }
     }
-    fn describe(&self) -> Value {
-        let actions: Vec<_> = self
-            .actions
-            .iter()
-            .map(|(name, a)| {
-                let mut spec = json!(a);
-                spec["name"] = json!(name);
-                spec
-            })
-            .collect();
-        json!({
-            "version": VERSION,
-            "edition": self.profile,
-            "actions": actions,
-            "options": {"-C":"checkout path", "--json":"JSON result"}
-        })
-    }
     fn resolve(&self, request: &Invocation) -> Result<Intent> {
         ensure!(
             request.version == VERSION && request.profile == self.profile,
@@ -245,6 +260,7 @@ impl Registry {
         self.actions
             .get(&request.action)
             .ok_or_else(|| anyhow::anyhow!("Unknown action {}", request.action))?
+            .spec
             .validate(&request.args)
     }
 }

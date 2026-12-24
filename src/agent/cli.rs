@@ -3,13 +3,6 @@ use crate::{git, store::Side};
 use anyhow::{Context, bail};
 use std::path::{Component, Path};
 
-const USAGE: &str = "Usage: ziff [-C DIR] [PATH | TARGET[..[.]SOURCE] | TARGET SOURCE]
-       ziff [-C DIR] ACTION [--option VALUE ...] [--json]
-       ziff actions --json
-
-TARGET..SOURCE compares snapshots. TARGET...SOURCE uses the merge base.
-An omitted side means HEAD. Use ./PATH to disambiguate a directory.";
-
 pub(super) fn comparison(args: &Arguments) -> Result<Intent> {
     let pin = |name: &str| -> Result<Option<String>> {
         match args.get(name).map(String::as_str) {
@@ -192,10 +185,10 @@ fn invocation(
                 && parts.zip(tokens).all(|(a, b)| a == b)
         })
         .max_by_key(|(name, _)| name.len());
-    let (action, args) = if let Some((name, spec)) = named {
+    let (action, args) = if let Some((name, command)) = named {
         (
             name.clone(),
-            action_arguments(spec, &tokens[name.split_whitespace().count()..])?,
+            action_arguments(&command.spec, &tokens[name.split_whitespace().count()..])?,
         )
     } else {
         ensure!(
@@ -238,22 +231,21 @@ fn read_group_plan(reader: impl std::io::Read) -> Result<String> {
     Ok(plan)
 }
 
-fn execute(registry: &Registry, tokens: &[String]) -> Result<Value> {
+fn execute(registry: &Registry, tokens: &[String], json: bool) -> Result<Value> {
     let (directory, tokens) = checkout_arguments(std::env::current_dir()?, tokens)?;
-    if tokens == ["actions"] {
-        return Ok(registry.describe());
+    if let Some(local) = registry.discovery(tokens, json)? {
+        return Ok(local);
     }
     let request = invocation(registry, directory, tokens)?;
     if request.action == "compare" {
         git::git(&request.directory, &["rev-parse", "--show-toplevel"])
             .context("Not a Git checkout")?;
     }
-    ipc::send(&request)
+    ipc::send(&request, registry.actions[&request.action].starts_viewer())
 }
 
-pub(crate) fn run_cli(registry: &Registry) -> i32 {
-    let Ok(mut tokens) = std::env::args_os()
-        .skip(2)
+pub(crate) fn run_cli(registry: &Registry, args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+    let Ok(mut tokens) = args
         .map(|arg| arg.into_string())
         .collect::<Result<Vec<_>, _>>()
     else {
@@ -272,29 +264,13 @@ pub(crate) fn run_cli(registry: &Registry) -> i32 {
             tokens.pop();
         }
     }
-    if matches!(
-        tokens.first().map(String::as_str),
-        Some("-h" | "--help" | "help")
-    ) {
-        println!("{USAGE}");
-        for (name, action) in &registry.actions {
-            println!("\n  {name}    {}", action.description);
-            for i in action.inputs {
-                println!(
-                    "    --{}  {}{}",
-                    i.name,
-                    i.format,
-                    if i.required { " (required)" } else { "" }
-                );
-            }
-        }
-        return 0;
-    }
-    let reply =
-        execute(registry, &tokens).unwrap_or_else(|e| error("command_failed", format!("{e:#}")));
+    let reply = execute(registry, &tokens, json)
+        .unwrap_or_else(|e| error("command_failed", format!("{e:#}")));
     let failed = reply.get("error").is_some();
     if json {
         println!("{reply}");
+    } else if let Some(text) = reply.as_str() {
+        println!("{text}");
     } else if failed {
         eprintln!(
             "ziff: {}",
@@ -342,7 +318,12 @@ mod tests {
     #[test]
     fn discovery_is_local_with_or_without_checkout_flags() {
         let registry = Registry::new(None);
-        let catalog = execute(&registry, &["-C".into(), ".".into(), "actions".into()]).unwrap();
+        let catalog = execute(
+            &registry,
+            &["-C".into(), ".".into(), "actions".into()],
+            true,
+        )
+        .unwrap();
         assert_eq!(catalog["edition"], "standard");
         assert_eq!(catalog["version"], VERSION);
         let names: Vec<_> = catalog["actions"]

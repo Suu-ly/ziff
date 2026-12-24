@@ -1234,6 +1234,14 @@ fn check_cached_file_tabs(cx: &mut VisualTestContext, view: &gpui::Entity<Viewer
         let scroll = &view.read(cx).file_tabs.read(cx).scroll;
         scroll.bounds_for_item(1).unwrap().center() + scroll.offset()
     });
+    cx.simulate_mouse_move(second, None, Default::default());
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files.active, Some(0));
+        assert!(!v.files.tabs[1].focus.is_focused(w));
+        assert!(v.selection == selection);
+    });
     cx.simulate_click(second, Default::default());
     cx.run_until_parked();
     assert!(renders(cx) > before);

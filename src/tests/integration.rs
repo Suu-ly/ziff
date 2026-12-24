@@ -410,6 +410,31 @@ fn timeout_unlocks_the_panel_for_retry(cx: &mut gpui::TestAppContext) {
     assert!(cx.update(|_, cx| view.read(cx).picker.is_none()));
 }
 
+#[test]
+fn provider_help_uses_qualified_names_and_describes_intermediate_replies() {
+    let fixture = Fixture {
+        legacy_owner: true,
+        repo: PathBuf::new(),
+    };
+    let registry = crate::agent::Registry::new(Some(&fixture));
+    let tokens = ["fixture", "mr", "open", "--help"].map(str::to_owned);
+    let catalog = registry.discovery(&tokens, true).unwrap().unwrap();
+    let action = &catalog["actions"][0];
+    assert_eq!(action["name"], "fixture mr open");
+    assert!(
+        action["example"]
+            .as_str()
+            .unwrap()
+            .contains("ziff fixture mr open")
+    );
+    let variants = action["result_schema"]["oneOf"].as_array().unwrap();
+    let statuses: Vec<_> = variants
+        .iter()
+        .map(|v| v["properties"]["status"]["const"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["ready", "choose", "checkout_required"]);
+}
+
 #[gpui::test]
 fn agent_disambiguates_external_reviews_and_keeps_notes_local(cx: &mut gpui::TestAppContext) {
     use crate::agent::Intent;

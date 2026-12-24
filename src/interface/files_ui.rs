@@ -161,7 +161,7 @@ impl Viewer {
                 .pr(dp(DIFF_BAND_PADDING))
                 .py(dp(DIFF_BAND_PADDING))
                 .gap_2()
-                .bg(rgb(p.layer))
+                .bg(rgb(p.header))
                 .child(
                     label(tab.path.display().to_string(), p.text)
                         .flex_1()

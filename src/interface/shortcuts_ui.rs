@@ -144,7 +144,7 @@ impl Viewer {
                     .track_focus(&panel.rows[i])
                     .cursor_pointer()
                     .when(selected, |s| s.bg(rgb(p.tint)))
-                    .hover(move |s| s.bg(rgb(if selected { p.tint_hover } else { p.tint })))
+                    .hover(move |s| s.bg(rgb(p.row_hover(selected))))
                     .gap_2()
                     .px_2()
                     .py_1()

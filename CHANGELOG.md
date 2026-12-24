@@ -1,10 +1,17 @@
 # Ziff changelog
 
-## Unreleased
+## 1.5.0 — 2026-12-24
 
+- Both commit pickers now show added and removed lines next to **Uncommitted changes**. The counts compare each checkout with its own HEAD and refresh when you reopen the picker.
 - Split a merge request or branch comparison into review groups from the Diff context menu. Switch groups with the same shortcuts as File tabs. Ziff saves groups locally and keeps the sidebar, Find and Quick Open focused on the active group.
 - Agents can inspect assignments with `ziff group list` and create groups or move files in a single update with `ziff group apply`.
-- Floating menus and dialogs use layered shadows in both themes. In dark mode, lighter surfaces help them stand out from the workspace.
+- `ziff --help` walks through a complete review. Use `ziff help note add` or `ziff note add --help` for individual commands, `ziff actions --json` for examples and response schemas, and `ziff --version` to check the installed edition.
+- Floating windows share the dialog background. Context menus and submenus keep their menu shade. Both use layered shadows in light and dark modes.
+- **Background color → Follow code theme** now uses the theme’s sidebar color for the window and file tree. Ayu Dark, Mirage and Light also use the editor backgrounds from the standard Ayu themes for VS Code.
+- Background swatches now tint the editor and sidebar equally. File headers and hidden lines keep their previous contrast against the editor.
+- Diff and File tabs now share the same hover strength as buttons. A thin outline marks the active tab. Unselected rows lighten on hover in dark mode and darken in light mode.
+- Settings and Review Notes use a subtler background shade. Branch and commit pickers and Quick Open fade in without a dark flash.
+- Light themes keep your chosen accent on solid buttons, switches and badges. Labels and icons use separate colors for readability.
 
 ## 1.4.2 — 2026-12-21
 

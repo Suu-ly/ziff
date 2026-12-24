@@ -61,8 +61,8 @@ impl Viewer {
         (zoom.px(OPTION_SIZE) - line.width) / 2. + bearing
     }
 
-    pub(super) fn floating_find(&self, w: &Window, cx: &Context<Self>) -> impl IntoElement {
-        let p = self.colors.for_menu();
+    pub(super) fn floating_find(&self, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.colors.for_dialog();
         let value = self.ui.find.read(cx).value();
         let message = |severity, text| {
             let shift = point(-self.state.zoom.px(TRIANGLE_INSET), px(0.));
@@ -95,7 +95,14 @@ impl Viewer {
                                 .into_any_element(),
                             Flag::Regex => letters(".*"),
                         };
-                        control(title, selected, p)
+                        let option = if selected {
+                            control(title, true, p)
+                        } else {
+                            control_base(title, false, p)
+                                .bg(rgb(p.layer))
+                                .hover(move |s| s.bg(rgb(p.neutral_hover(p.layer))))
+                        };
+                        option
                             .size(dp(OPTION_SIZE))
                             .rounded_l(if index == 0 { dp(14.) } else { inner })
                             .rounded_r(if index + 1 == OPTIONS.len() {
@@ -103,7 +110,6 @@ impl Viewer {
                             } else {
                                 inner
                             })
-                            .bg(rgb(if selected { p.tint } else { p.panel }))
                             .debug_selector(move || title.into())
                             .child(glyph)
                             .tooltip(move |w, cx| {
@@ -128,7 +134,7 @@ impl Viewer {
             .flex_1()
             .min_h(dp(28.))
             .rounded(dp(14.))
-            .bg(rgb(p.panel))
+            .bg(rgb(p.layer))
             .border(dp(QUERY_BORDER))
             .border_color(rgb(
                 if self.ui.find.read(cx).focus_handle(cx).is_focused(w) {
@@ -200,7 +206,7 @@ impl Viewer {
             .gap(dp(GAP))
             .occlude()
             .rounded(dp(20.))
-            .bg(rgb(p.layer))
+            .bg(rgb(p.panel))
             .shadow(Elevation::Menu.shadows(self.state.zoom))
             .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" && v.dismiss_find(w, cx) {

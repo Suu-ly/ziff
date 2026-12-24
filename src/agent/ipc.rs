@@ -104,14 +104,8 @@ fn connect(path: &Path, launch: bool) -> Result<UnixStream> {
     }
 }
 
-pub(super) fn send(request: &Invocation) -> Result<Value> {
-    let stream = connect(
-        &socket_path(&request.profile)?,
-        !matches!(
-            request.action.as_str(),
-            "note add" | "status" | "group list" | "group apply"
-        ),
-    )?;
+pub(super) fn send(request: &Invocation, launch: bool) -> Result<Value> {
+    let stream = connect(&socket_path(&request.profile)?, launch)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     write(&stream, request)?;
     read(&stream).context("Could not confirm command result")

@@ -46,7 +46,7 @@ impl HoverFrame {
 
 impl Viewer {
     pub(super) fn hover_card(&self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.colors.for_menu();
+        let p = self.colors.for_dialog();
         let entrance = self.entrance(("hover-entry", self.hover.generation as usize), w, cx);
         let inset = hover_docs::content_inset(w) * 2.;
         let max_width = (self
@@ -85,10 +85,10 @@ impl Viewer {
             .h(extent.height * entrance.scale)
             .overflow_hidden()
             .rounded(dp(12.))
-            .bg(rgb(if p.dark { p.layer } else { p.bg }))
+            .bg(rgb(p.panel))
             .border(px(entrance.scale))
             .border_color(rgb(p.border))
-            .text_color(rgb(p.code_text))
+            .text_color(rgb(p.text))
             .shadow(Elevation::Menu.shadows(self.state.zoom))
             .occlude()
             .on_mouse_move(cx.listener(move |v, event: &MouseMoveEvent, _, _| {
@@ -122,6 +122,7 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.colors.for_dialog();
+        let choice = p.for_row(false);
         let generation = self.hover.generation;
         let scroll = w
             .use_keyed_state(
@@ -156,12 +157,17 @@ impl Viewer {
                                     target.path.display(),
                                     target.range.start.line + 1
                                 );
-                                control(("definition", i), false, p)
+                                row_control(("definition", i), false, choice)
                                     .debug_selector(move || format!("definition-choice-{i}"))
                                     .w_full()
                                     .px_2()
                                     .py_1()
-                                    .child(self.definition_label(&title, entrance.scale, w))
+                                    .child(self.definition_label(
+                                        &title,
+                                        entrance.scale,
+                                        choice.text,
+                                        w,
+                                    ))
                                     .tooltip(move |w, cx| {
                                         gpui_component::tooltip::Tooltip::new(title.clone())
                                             .build(w, cx)
@@ -208,12 +214,13 @@ impl Viewer {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let zoom = self.state.zoom;
+        let p = self.colors.for_dialog();
         let mut cards = Vec::new();
         if let Some(frame) = server {
             let card = self
-                .feedback_card()
+                .feedback_card(p)
                 .debug_selector(|| "Server toast".into())
-                .child(self.server_notice(frame, cx));
+                .child(self.server_notice(frame, p, cx));
             cards.push((
                 card,
                 frame.progress,
@@ -233,9 +240,9 @@ impl Viewer {
                         cx.notify();
                     }))
                 })
-                .child(warning(frame.message, self.colors));
+                .child(warning(frame.message, p));
             let card = self
-                .feedback_card()
+                .feedback_card(p)
                 .debug_selector(|| format!("Warning toast {id}"))
                 .child(body);
             cards.push((card, frame.progress, key));
@@ -301,10 +308,9 @@ impl Viewer {
         .size(px(0.))
     }
 
-    fn server_notice(&self, frame: ServerToast, cx: &Context<Self>) -> Stateful<Div> {
+    fn server_notice(&self, frame: ServerToast, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
         let adapter = frame.adapter;
         let name = adapter.name();
-        let p = self.colors;
         let (selector, body) = match frame.message {
             ServerMessage::Installing => (
                 "Installing language server",
@@ -345,18 +351,23 @@ impl Viewer {
             .child(
                 row()
                     .justify_end()
-                    .child(self.server_settings_button(frame, cx)),
+                    .child(self.server_settings_button(frame, p, cx)),
             )
     }
 
-    fn server_settings_button(&self, frame: ServerToast, cx: &Context<Self>) -> Stateful<Div> {
+    fn server_settings_button(
+        &self,
+        frame: ServerToast,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         const TITLE: &str = "Open Settings";
         if frame.exiting {
             // Preserve the button's geometry without registering focus or pointer handlers.
             return button_body(
                 button_frame("exiting-server-settings"),
                 TITLE.into(),
-                self.colors.text,
+                p.text,
                 cx,
             );
         }
@@ -364,7 +375,7 @@ impl Viewer {
             "open-server-settings",
             TITLE,
             false,
-            self.colors,
+            p,
             cx,
             move |v, w, cx| v.reveal_server(frame.adapter, w, cx),
         )
@@ -553,7 +564,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn server_settings_button_has_neutral_colors_in_both_themes(cx: &mut TestAppContext) {
+    fn floating_controls_share_the_dialog_palette_in_both_appearances(cx: &mut TestAppContext) {
         let data = tempfile::tempdir().unwrap();
         cx.update(gpui_component::init);
         let (preview, cx) = cx.add_window_view(|w, cx| {
@@ -561,20 +572,34 @@ mod tests {
         });
         cx.update(|w, cx| {
             preview.read(cx).0.clone().update(cx, |v, cx| {
-                for theme in ["GitHub Light", "GitHub Dark"] {
+                for theme in ["GitHub Light", "GitHub Dark", "Solarized Dark"] {
                     v.state.theme = theme.into();
                     v.set_theme(w, cx);
+                    let dialog = v.colors.for_dialog();
+                    let background = Some(gpui::rgb(dialog.panel).into());
+                    assert_eq!(v.floating_find(w, cx).style().background, background);
+                    assert_eq!(
+                        v.swatches(crate::theme::ColorSetting::Background, cx)
+                            .style()
+                            .background,
+                        background
+                    );
+                    assert_eq!(v.feedback_card(dialog).style().background, background);
+                    assert_eq!(
+                        gpui_component::Theme::global(cx).popover,
+                        gpui::rgb(dialog.panel).into()
+                    );
                     let frame = super::ServerToast {
                         adapter: crate::lsp::LanguageAdapter::Python,
                         message: super::ServerMessage::Missing,
                         progress: 1.,
                         exiting: false,
                     };
-                    let mut button = v.server_settings_button(frame, cx);
+                    let mut button = v.server_settings_button(frame, dialog, cx);
                     assert!(button.style().background.is_none());
                     assert_eq!(
                         button.text_style().as_ref().unwrap().color,
-                        Some(gpui::rgb(v.colors.text).into())
+                        Some(gpui::rgb(dialog.text).into())
                     );
                 }
             });

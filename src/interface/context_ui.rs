@@ -596,6 +596,8 @@ impl Viewer {
                     _ => String::new(),
                 };
                 let enabled = menu.enabled(item, self.can_edit_notes());
+                let selected = menu.selected == i;
+                let p = p.for_row(selected);
                 let hover = menu.focus.clone();
                 let click = menu.focus.clone();
                 row()
@@ -606,7 +608,7 @@ impl Viewer {
                     .px_3()
                     .gap_2()
                     .rounded(dp(MENU_ITEM_RADIUS))
-                    .when(menu.selected == i, |r| r.bg(rgb(p.tint)))
+                    .when(selected, |r| r.bg(rgb(p.tint)))
                     .child(symbol.icon(p.dim))
                     .child(label(title, if enabled { p.text } else { p.dim }))
                     .child(div().flex_1())

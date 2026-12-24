@@ -27,7 +27,7 @@ use crate::{
     fonts::InterfaceFont,
     git::Kind,
     icons::Symbol,
-    review_state::{self, ReviewState},
+    review_state::ReviewState,
     store::{self, Note, PRESETS, Pos, Side},
     theme::{ColorChoice, ColorSetting, Palette, THEMES},
     viewer::*,
@@ -119,13 +119,18 @@ fn search_row() -> Div {
 pub fn column() -> Div {
     div().flex().flex_col()
 }
+const POPUP_RADIUS: f32 = 20.;
+
 fn popup_surface(id: impl Into<ElementId>, p: Palette, zoom: crate::zoom::Zoom) -> Stateful<Div> {
+    popup_frame(id, p).shadow(Elevation::Dialog.shadows(zoom))
+}
+
+fn popup_frame(id: impl Into<ElementId>, p: Palette) -> Stateful<Div> {
     column()
         .id(id)
         .overflow_hidden()
         .bg(rgb(p.panel))
-        .rounded(dp(20.))
-        .shadow(Elevation::Dialog.shadows(zoom))
+        .rounded(dp(POPUP_RADIUS))
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
@@ -224,9 +229,11 @@ fn heading(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 fn review_state_message(state: ReviewState, palette: Palette) -> Div {
-    let dark = palette.dark;
+    let path = SharedString::from(state.asset_path(palette));
     let title = state.title();
     column()
+        // Release the previous palette's raster when the image changes.
+        .image_cache(retain_all(path.clone()))
         .flex_1()
         .min_w_0()
         .items_center()
@@ -235,7 +242,7 @@ fn review_state_message(state: ReviewState, palette: Palette) -> Div {
         // The SVG inset and the label's line box also contribute to the visible gap.
         .gap(dp(4.))
         .child(
-            img(state.asset_path(dark))
+            img(path)
                 .debug_selector(move || {
                     match state {
                         ReviewState::NoRepository => "Repository state illustration",
@@ -254,7 +261,7 @@ fn review_state_message(state: ReviewState, palette: Palette) -> Div {
             (if matches!(state, ReviewState::LoadError) {
                 error_message(title, palette)
             } else {
-                label(title, review_state::outline(dark))
+                label(title, palette.dim)
             })
             .debug_selector(|| title.into())
             .text_size(dp(14.))
@@ -306,7 +313,7 @@ fn control_hover(selected: bool, p: Palette) -> impl FnOnce(StyleRefinement) -> 
                 .bg(rgb(p.tint_hover))
                 .text_color(rgb(p.tint_hover_ink))
         } else {
-            style.bg(Hsla::from(rgb(p.text)).opacity(if p.dark { 0.14 } else { 0.09 }))
+            style.bg(Hsla::from(rgb(p.text)).opacity(crate::theme::HOVER_OPACITY))
         }
     }
 }
@@ -323,13 +330,24 @@ fn control_press(selected: bool, p: Palette) -> impl FnOnce(StyleRefinement) -> 
     }
 }
 
-pub fn control(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
+fn control_base(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
     button_shape(id)
         .text_color(rgb(if selected { p.accent } else { p.text }))
         .when(selected, |s| s.bg(rgb(p.tint)))
-        .hover(control_hover(selected, p))
         .active(control_press(selected, p))
         .focus(move |s| s.border_color(rgb(p.accent)))
+}
+
+pub fn control(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
+    control_base(id, selected, p).hover(control_hover(selected, p))
+}
+
+fn row_control(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
+    if selected {
+        control(id, true, p)
+    } else {
+        control_base(id, false, p).hover(move |s| s.bg(rgb(p.row_hover(false))))
+    }
 }
 
 pub fn button_body(
@@ -404,7 +422,7 @@ fn choice_row(
 ) -> Stateful<Div> {
     let progress = motion.progress(name, selected);
     let (top, bottom) = option_corners(position, progress);
-    control(id, selected, p)
+    row_control(id, selected, p.for_row(selected))
         .debug_selector(|| name.to_owned())
         .w_full()
         .h(dp(44.))
@@ -456,6 +474,16 @@ fn scroll_separator(
     .w_full()
     .h(dp(1.))
 }
+// Paint inside the existing bounds without changing the control's size.
+fn pill_outline(ink: u32) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(ink))
+}
+
 fn animated_switch(slide: &crate::motion::Slide, p: Palette) -> Div {
     let progress = slide.value();
     let blend = |off, on| rgb(crate::theme::mix(off, on, (progress * 100.).round() as u32));
@@ -464,7 +492,12 @@ fn animated_switch(slide: &crate::motion::Slide, p: Palette) -> Div {
         .h(dp(15.))
         .px(dp(3.))
         .rounded_full()
-        .bg(blend(p.border, p.accent))
+        .relative()
+        .bg(blend(p.border, p.accent_fill))
+        .children(
+            p.accent_outline(p.panel)
+                .map(|ink| pill_outline(ink).opacity(progress)),
+        )
         .child(
             div()
                 .ml(dp(11. * progress))
@@ -617,7 +650,7 @@ impl Viewer {
                     .rounded_r(if leading { radius } else { dp(17.) })
                     .bg(rgb(p.layer))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(p.tint)))
+                    .hover(move |s| s.bg(rgb(p.neutral_hover(p.layer))))
                     .child(
                         self.fitted_label(title, px(12.), w)
                             .when(leading && loading, |label| {
@@ -716,7 +749,9 @@ impl Viewer {
                         .rounded_full()
                         .border(dp(2.))
                         .border_color(rgb(p.panel))
-                        .bg(rgb(p.accent)),
+                        .relative()
+                        .bg(rgb(p.accent_fill))
+                        .children(p.accent_outline(p.panel).map(pill_outline)),
                 )
             })
             .on_click(cx.listener(|v, _, w, cx| {
@@ -858,7 +893,8 @@ impl Viewer {
                                         .right(dp(1.))
                                         .size(dp(10.))
                                         .rounded_full()
-                                        .bg(rgb(p.accent))
+                                        .bg(rgb(p.accent_fill))
+                                        .children(p.accent_outline(p.panel).map(pill_outline))
                                         .border(dp(2.))
                                         .border_color(rgb(p.panel)),
                                 )
@@ -1647,7 +1683,7 @@ impl Viewer {
             .occlude()
             .overflow_hidden()
             .rounded(dp(CARD_RADIUS))
-            .bg(rgb(p.layer))
+            .bg(rgb(p.side_panel()))
             .when(!dock, |s| {
                 s.shadow(Elevation::Menu.shadows(self.state.zoom))
             })
@@ -1764,12 +1800,7 @@ impl Viewer {
             }))
     }
 
-    pub(crate) fn file_header(
-        &self,
-        fi: usize,
-        w: &Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
+    pub(crate) fn file_header(&self, fi: usize, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let f = &self.review.files[fi];
         let p = self.colors;
         let base = div().flex().w_full().min_w_0();
@@ -1803,7 +1834,7 @@ impl Viewer {
             .id(("card-title", fi))
             .capture_any_mouse_down(DiffLocation::header(self, fi, f.status).secondary_click(cx))
             .debug_selector(|| format!("card-title-{fi}"))
-            .bg(rgb(p.layer))
+            .bg(rgb(p.header))
             .rounded_t(dp(CARD_RADIUS))
             .when(closed, |s| s.rounded_b(dp(CARD_RADIUS)))
             .child(
@@ -1897,9 +1928,13 @@ impl Viewer {
                     .justify_center()
                     .rounded(dp(4.))
                     .border_1()
-                    .border_color(rgb(if checked { p.accent } else { p.dim }))
+                    .border_color(rgb(if checked {
+                        p.accent_outline(p.header).unwrap_or(p.accent_fill)
+                    } else {
+                        p.dim
+                    }))
                     .when(checked, |s| {
-                        s.bg(rgb(p.accent)).child(review_tick(
+                        s.bg(rgb(p.accent_fill)).child(review_tick(
                             p.on_accent,
                             self.check_started.get(&file).copied(),
                         ))
@@ -1999,7 +2034,7 @@ impl Viewer {
                 if let Some(i) = a.or(b)
                     && f.lines[i].kind == Kind::Hunk
                 {
-                    return base.bg(rgb(p.layer)).px_3().py_1().child(
+                    return base.bg(rgb(p.header)).px_3().py_1().child(
                         label(f.lines[i].text.clone(), p.dim)
                             .font_family(self.state.code_font.clone()),
                     );
@@ -2059,7 +2094,7 @@ impl Viewer {
             .py(dp(2.))
             .pr(dp(if files { 8. } else { 6. }))
             .when(split && side == Side::Source, |s| {
-                s.border_l_1().border_color(rgb(p.layer))
+                s.border_l_1().border_color(rgb(p.header))
             });
         let li = match side {
             Side::Base => cells.0,
@@ -2448,7 +2483,7 @@ impl Viewer {
     }
     fn swatches(&self, setting: ColorSetting, cx: &Context<Self>) -> Stateful<Div> {
         use gpui_component::ColorName::*;
-        let p = self.colors.for_menu();
+        let p = self.colors.for_dialog();
         let scales = [950, 900, 800, 700, 600, 500, 400, 300, 200, 100, 50];
         column()
             .id("shade-grid")
@@ -2469,7 +2504,7 @@ impl Viewer {
             .gap_1()
             .p_2()
             .rounded(dp(16.))
-            .bg(rgb(if p.dark { p.layer } else { p.panel }))
+            .bg(rgb(p.panel))
             .children(
                 [Gray, Red, Orange, Yellow, Green, Cyan, Blue, Purple, Pink].map(|family| {
                     row().w_full().gap_1().children(scales.map(|scale| {
@@ -2512,7 +2547,7 @@ impl Viewer {
         let picker = &self.color_pickers[setting as usize];
         let current = self.state.interface_colors[setting];
         let preview = |choice: ColorChoice| match (setting, choice) {
-            (ColorSetting::Background, ColorChoice::Theme) => p.bg,
+            (ColorSetting::Background, ColorChoice::Theme) => p.theme_sidebar,
             _ => choice.seed(&self.state.theme, p.dark),
         };
         let choices = [ColorChoice::Theme, ColorChoice::Custom(preview(current))];
@@ -3101,7 +3136,7 @@ impl Viewer {
     }
 
     fn editor_choice(&self, choice: &crate::editor::Mismatch, cx: &Context<Self>) -> Div {
-        let p = self.colors;
+        let p = self.colors.for_dialog();
         let request = self.editor_request;
         let name = choice
             .local
@@ -3147,13 +3182,13 @@ impl Viewer {
         )
     }
 
-    fn feedback_card(&self) -> Div {
+    fn feedback_card(&self, p: Palette) -> Div {
         column()
             .rounded(dp(12.))
             .px_4()
             .py_2()
             .gap_2()
-            .bg(rgb(self.colors.for_menu().layer))
+            .bg(rgb(p.panel))
             .shadow(Elevation::Menu.shadows(self.state.zoom))
     }
 
@@ -3163,7 +3198,6 @@ impl Viewer {
         warnings: Vec<WarningToast>,
         cx: &Context<Self>,
     ) -> Option<Div> {
-        let p = self.colors;
         let filter_warning =
             !self.filter_error.is_empty() && (!self.filters_open || self.files.enabled);
         let other = self.editor_warning.is_some()
@@ -3173,6 +3207,7 @@ impl Viewer {
         if !other && server_toast.is_none() && warnings.is_empty() {
             return None;
         }
+        let p = self.colors.for_dialog();
         Some(
             column()
                 .absolute()
@@ -3186,7 +3221,7 @@ impl Viewer {
                 })
                 .when(other, |s| {
                     s.child(
-                        self.feedback_card()
+                        self.feedback_card(p)
                             .debug_selector(|| "Review feedback".into())
                             .max_w_full()
                             .when_some(self.editor_warning.as_ref(), |s, (choice, _)| {
@@ -3527,7 +3562,7 @@ impl Render for Viewer {
 #[cfg(test)]
 mod control_tests {
     use super::{Palette, control_hover, control_press, dp, group_corner, option_corners};
-    use gpui::rgb;
+    use gpui::{Hsla, rgb};
 
     #[test]
     fn selected_buttons_have_distinct_hover_and_pressed_styles() {
@@ -3536,6 +3571,10 @@ mod control_tests {
             let plain = control_hover(false, p)(Default::default());
             let hover = control_hover(true, p)(Default::default());
             let press = control_press(true, p)(Default::default());
+            assert_eq!(
+                plain.background,
+                Some(Hsla::from(rgb(p.text)).opacity(0.08).into())
+            );
             assert_ne!(plain.background, hover.background);
             assert_eq!(hover.background, Some(rgb(p.tint_hover).into()));
             assert_eq!(press.background, Some(rgb(p.tint_pressed).into()));

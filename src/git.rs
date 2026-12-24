@@ -1,6 +1,6 @@
 mod review_remote;
 mod working;
-use crate::operation::Operation;
+use crate::{operation::Operation, worktrees::Checkout};
 use anyhow::{Context, Result, bail, ensure};
 pub(crate) use review_remote::{ReviewHead, ReviewRemote};
 use std::{
@@ -391,8 +391,8 @@ pub struct Review {
     pub refs: std::sync::Arc<[Branch]>,
     pub default_branch: Option<DefaultBranch>,
     pub source_worktree: Option<PathBuf>,
-    pub source_checkout: Option<PathBuf>,
-    pub target_checkout: Option<PathBuf>,
+    pub source_checkout: Checkout,
+    pub target_checkout: Checkout,
     pub(crate) snapshot: Option<std::sync::Arc<working::Snapshot>>,
     pub source_commit: String,
     pub target_tip: String,
@@ -656,7 +656,7 @@ pub fn compare_in(
             .map(|r| r.full.as_str())
             .or_else(|| (name == "HEAD").then_some("HEAD"))
     };
-    let [source_checkout, target_checkout] = crate::worktrees::checkout_paths(
+    let [source_checkout, target_checkout] = crate::worktrees::checkouts(
         op,
         &root,
         [
@@ -690,6 +690,13 @@ pub fn compare_in(
         ));
     let (files, source_worktree) = std::thread::scope(|scope| -> Result<_> {
         let worktrees = scope.spawn(|| {
+            match &review.source_checkout {
+                Checkout::Ambiguous => return None,
+                Checkout::Available(tree) if review.pins.source.as_deref() == Some(WORKTREE) => {
+                    return tree.linked.then(|| tree.path.clone());
+                }
+                _ => {}
+            }
             crate::worktrees::matching_in(
                 op,
                 &crate::worktrees::WorktreeQuery {

@@ -1,5 +1,10 @@
 use super::*;
-use crate::{history, navigation::BranchDiscovery};
+use crate::{
+    history,
+    navigation::{BranchDiscovery, WorktreeRow},
+    operation::Operation,
+    worktrees::Checkout,
+};
 use std::ops::Range;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -96,10 +101,23 @@ impl CachedHistory {
             .is_none_or(|head| head.tip.is_some());
         picker.loading_history = false;
         picker.commits = self.history.commits.clone();
-        picker.has_worktree = match side {
-            RefSide::Source => review.source_checkout.is_some(),
-            RefSide::Target => review.target_checkout.is_some(),
-        } && side.remote_head(review).is_none();
+        let checkout = match side {
+            RefSide::Source => &review.source_checkout,
+            RefSide::Target => &review.target_checkout,
+        };
+        picker.history_message = self.history.notice.clone();
+        picker.worktree = match checkout {
+            Checkout::Available(tree) if side.remote_head(review).is_none() => {
+                Some(WorktreeRow::Pending(tree.path.clone()))
+            }
+            Checkout::Ambiguous => {
+                picker.history_message = Some(
+                    "This branch has multiple worktrees. Open the intended checkout to review local edits.".into(),
+                );
+                None
+            }
+            _ => None,
+        };
         picker.default_results = if let Some(row) = picker.worktree_row() {
             std::iter::once(row)
                 .chain(self.history.order.iter().copied())
@@ -107,7 +125,6 @@ impl CachedHistory {
         } else {
             self.history.order.clone()
         };
-        picker.history_message = self.history.notice.clone();
         picker.counts.clone_from(&self.counts);
         picker.loading_counts = self.loading_counts;
         picker.current_revision = if pin == Some(git::WORKTREE) {
@@ -481,6 +498,34 @@ impl Viewer {
         .detach();
     }
 
+    fn load_worktree_counts(row: &mut WorktreeRow, branch: &str, cx: &mut Context<Self>) {
+        let WorktreeRow::Pending(path) = row else {
+            return;
+        };
+        let checkout = path.clone();
+        let branch = branch.to_owned();
+        let owner = Arc::new(());
+        let token = Arc::downgrade(&owner);
+        let op = Operation::new(token.clone(), Duration::from_secs(30));
+        *row = WorktreeRow::Loading(owner);
+        let task = cx.background_spawn(async move {
+            history::worktree_line_counts(&op, &checkout, &branch).ok()
+        });
+        cx.spawn(async move |this, cx| {
+            let counts = task.await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some(picker) = &mut v.picker
+                    && let Some(WorktreeRow::Loading(owner)) = &picker.worktree
+                    && token.ptr_eq(&Arc::downgrade(owner))
+                {
+                    picker.worktree = Some(WorktreeRow::Ready(counts));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn load_visible_counts(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         let Some(picker) = &mut self.picker else {
             return;
@@ -488,12 +533,18 @@ impl Viewer {
         let PickerKind::Commit(side) = picker.kind else {
             return;
         };
-        if picker.loading_counts {
-            return;
-        }
         let Some(visible) = picker.results.get(range) else {
             return;
         };
+        if let Some(id) = picker.worktree_row()
+            && visible.contains(&id)
+            && let Some(row) = &mut picker.worktree
+        {
+            Self::load_worktree_counts(row, side.name(&self.review), cx);
+        }
+        if picker.loading_counts {
+            return;
+        }
         let workset: Vec<_> = visible
             .iter()
             .filter(|id| !picker.counts.contains_key(id))

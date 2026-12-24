@@ -48,8 +48,19 @@ pub struct AppConfig {
 
 pub fn run(config: AppConfig) {
     let registry = agent::Registry::new(config.integration.as_ref().map(|i| i.provider.as_ref()));
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--cli")) {
-        std::process::exit(agent::run_cli(&registry));
+    let mut args = std::env::args_os().skip(1).peekable();
+    if let Some(first) = args.peek() {
+        // LaunchServices may supply Finder or Cocoa arguments when starting the GUI.
+        let flag = first.to_string_lossy();
+        if !["-psn_", "-NS", "-Apple"]
+            .iter()
+            .any(|prefix| flag.starts_with(prefix))
+        {
+            if flag == "--cli" {
+                args.next();
+            }
+            std::process::exit(agent::run_cli(&registry, args));
+        }
     }
     let app = Application::new().with_assets(icons::TablerAssets);
     let (send, requests) = async_channel::unbounded();

@@ -171,7 +171,7 @@ impl Groups {
     // Only use an old Git name when it has exactly one destination and
     // isn't also a current path. A copy must not inherit the original's group.
     pub fn reconcile(&mut self, review: &Review) -> bool {
-        if self.assignments.is_empty() {
+        if self.assignments.is_empty() || !review.files.iter().any(|file| file.status == 'R') {
             return false;
         }
         let mut origins = HashMap::new();
@@ -182,30 +182,20 @@ impl Groups {
                 *origins.entry(&file.before).or_insert(0) += 1;
             }
         }
-        // A pinned snapshot can temporarily omit paths from the branch diff.
-        let mut next = if review.pins.exact() {
-            self.assignments.clone()
-        } else {
-            BTreeMap::new()
-        };
+        // Any revision can omit assigned paths. Only migrate confirmed renames,
+        // consuming the old key so it cannot restore a later removal.
+        let mut changed = false;
         for f in &review.files {
-            let path = path_key(&f.path);
-            let mut owner = self.assignments.get(&path);
-            if f.status == 'R' && !paths.contains(&f.before) && origins.get(&f.before) == Some(&1) {
-                let old = path_key(&f.before);
-                owner = owner.or_else(|| self.assignments.get(&old));
-                // A retained alias could restore a removed assignment on the next refresh.
-                next.remove(&old);
-            }
-            if let Some(&id) = owner {
-                next.insert(path, id);
+            if f.status == 'R'
+                && !paths.contains(&f.before)
+                && origins.get(&f.before) == Some(&1)
+                && let Some(owner) = self.assignments.remove(&path_key(&f.before))
+            {
+                self.assignments.entry(path_key(&f.path)).or_insert(owner);
+                changed = true;
             }
         }
-        if self.assignments == next {
-            return false;
-        }
-        self.assignments = next;
-        true
+        changed
     }
 
     pub fn membership(&self, review: &Review) -> Vec<usize> {

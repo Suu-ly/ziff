@@ -7975,7 +7975,7 @@ dependencies = [
 
 [[package]]
 name = "ziff"
-version = "1.4.2"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",

@@ -1,5 +1,5 @@
 use crate::operation::Operation;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::{
     collections::HashSet,
     ffi::OsString,
@@ -42,25 +42,61 @@ fn worktrees(listing: &[u8]) -> Vec<Worktree> {
     result
 }
 
-pub(crate) fn checkout_paths(
+#[derive(Default)]
+pub(crate) enum Checkout {
+    #[default]
+    Missing,
+    Available(MatchedWorktree),
+    Ambiguous,
+}
+
+impl Checkout {
+    fn select(repository: &Path, matches: &[&Worktree]) -> Self {
+        let tree = match matches {
+            [] => return Self::Missing,
+            [only] => only,
+            many => match many.iter().find(|tree| tree.root == repository) {
+                Some(current) => current,
+                None => return Self::Ambiguous,
+            },
+        };
+        Self::Available(MatchedWorktree {
+            path: tree.root.clone(),
+            linked: tree.linked,
+        })
+    }
+
+    pub fn require(&self, side: &str) -> Result<&Path> {
+        match self {
+            Self::Available(tree) => Ok(&tree.path),
+            Self::Missing => bail!("{side} branch is not checked out locally"),
+            Self::Ambiguous => bail!(
+                "{side} branch has multiple worktrees. Open the intended checkout in Ziff or use ziff -C <path>."
+            ),
+        }
+    }
+}
+
+pub(crate) fn checkouts(
     op: &Operation,
     repository: &Path,
     branches: [Option<&str>; 2],
-) -> Result<[Option<PathBuf>; 2]> {
+) -> Result<[Checkout; 2]> {
     let listing = op.git(repository, &["worktree", "list", "--porcelain", "-z"])?;
     let trees = worktrees(&listing);
     Ok(branches.map(|branch| {
-        let name = branch?;
-        trees
+        let Some(name) = branch else {
+            return Checkout::Missing;
+        };
+        let matches: Vec<_> = trees
             .iter()
-            .find(|tree| {
-                let matches = match &tree.branch {
-                    Some(reference) => reference == name,
-                    None => name == "HEAD" && tree.root == repository,
-                };
-                matches && tree.root.is_dir()
+            .filter(|tree| match &tree.branch {
+                Some(reference) => reference == name,
+                None => name == "HEAD" && tree.root == repository,
             })
-            .map(|tree| tree.root.clone())
+            .filter(|tree| tree.root.is_dir())
+            .collect();
+        Checkout::select(repository, &matches)
     }))
 }
 

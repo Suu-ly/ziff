@@ -145,7 +145,7 @@ pub(super) fn diff(p: Palette, ink: Hsla, layout: DiffLayout) -> Div {
                 .h(dp(DIFF_BAND_HEIGHT))
                 .flex_shrink_0()
                 .rounded_t(dp(CARD_RADIUS))
-                .bg(rgb(p.layer)),
+                .bg(rgb(p.header)),
         )
         .children(CODE_SECTIONS.iter().enumerate().map(|(index, section)| {
             let rows = if index == preceding.len() {
@@ -169,7 +169,7 @@ pub(super) fn diff(p: Palette, ink: Hsla, layout: DiffLayout) -> Div {
                         .bg(rgb(p.bg))
                         .child(code_column(section, rows, left, ink))
                         .when(layout.split, |r| {
-                            r.child(div().w(dp(1.)).flex_shrink_0().bg(rgb(p.layer)))
+                            r.child(div().w(dp(1.)).flex_shrink_0().bg(rgb(p.header)))
                                 .child(
                                     code_column(section, rows, Some(Side::Source), ink)
                                         .debug_selector(|| format!("Startup right column {index}")),

@@ -101,6 +101,47 @@ impl PickerText {
         }
     }
 
+    pub fn line_counts(
+        &self,
+        counts: Option<Option<(usize, usize)>>,
+        p: Palette,
+        highlighted: bool,
+        w: &Window,
+    ) -> (Div, Pixels) {
+        let fixed = |value: String, color| self.prepare(self.label(value, color), w);
+        match counts {
+            Some(Some((added, removed))) => {
+                let added = fixed(format!("+{added}"), p.plus);
+                let removed = fixed(format!("−{removed}"), p.minus);
+                let extent = added.width() + self.zoom.px(8.) + removed.width();
+                (
+                    row()
+                        .gap_2()
+                        .child(added.element())
+                        .child(removed.element()),
+                    extent,
+                )
+            }
+            Some(None) => {
+                let warning = p.warning_on(p.row_hover(highlighted));
+                let message = fixed("Counts unavailable".into(), warning);
+                let extent = self.zoom.px(20.) + message.width();
+                (
+                    row()
+                        .gap_2()
+                        .child(Symbol::AlertTriangle.icon(warning))
+                        .child(message.element()),
+                    extent,
+                )
+            }
+            None => {
+                let pending = fixed("…".into(), p.dim);
+                let extent = pending.width();
+                (pending.element(), extent)
+            }
+        }
+    }
+
     pub fn placeholder(&self, hint: &'static str, color: u32, width: Pixels, w: &Window) -> Div {
         let mut key = self
             .label(hint, color)

@@ -152,8 +152,7 @@ impl Viewer {
                         let rect = rect
                             .debug_selector(move || format!("Hover fragment {start}"))
                             .when(*code, |s| {
-                                let p = self.colors;
-                                s.bg(rgb(crate::theme::mix(p.bg, p.code_text, 9)))
+                                s.bg(rgb(self.colors.layer))
                                     .when(*left, |s| s.rounded_l(dp(3.)))
                                     .when(*right, |s| s.rounded_r(dp(3.)))
                             });
@@ -226,14 +225,16 @@ impl Viewer {
     }
 
     fn hover_blocks(&self, prose: &mut Document) -> Div {
+        let p = self.colors.for_dialog();
         column()
             .w_full()
             .gap_2()
             .flex_shrink_0()
             .min_w_0()
             .font_family(self.state.interface_font.family())
+            .text_color(rgb(p.dim))
             .children(self.hover.content.iter().map(|block| {
-                let element = self.hover_document(block, prose);
+                let element = self.hover_document(block, prose, p);
                 if matches!(block, DocBlock::Code(_)) {
                     element
                 } else {
@@ -242,8 +243,7 @@ impl Viewer {
             }))
     }
 
-    fn hover_document(&self, block: &DocBlock, prose: &mut Document) -> AnyElement {
-        let p = self.colors;
+    fn hover_document(&self, block: &DocBlock, prose: &mut Document, p: Palette) -> AnyElement {
         match block {
             DocBlock::Paragraph { text, heading } => {
                 let size = heading.map_or(12., |level| (19. - level as f32).max(12.));
@@ -255,7 +255,7 @@ impl Viewer {
                     .gap_1()
                     .border_l_1()
                     .border_color(rgb(p.border))
-                    .children(blocks.iter().map(|b| self.hover_document(b, prose)));
+                    .children(blocks.iter().map(|b| self.hover_document(b, prose, p)));
                 prose.record(quote, Decoration::Quote)
             }
             DocBlock::List(items) => {
@@ -280,7 +280,6 @@ impl Viewer {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_color(rgb(p.token(0)))
                                     .text_size(dp(12.))
                                     .child(prose.label(marker.clone()))
                                     .absolute()
@@ -289,7 +288,7 @@ impl Viewer {
                                     .whitespace_nowrap()
                                     .line_height(dp(18.)),
                             )
-                            .children(blocks.iter().map(|b| self.hover_document(b, prose)))
+                            .children(blocks.iter().map(|b| self.hover_document(b, prose, p)))
                     }))
                     .into_any_element()
             }
@@ -297,7 +296,7 @@ impl Viewer {
                 let block = column()
                     .w_full()
                     .font_family(self.state.code_font.clone())
-                    .text_color(rgb(p.code_text))
+                    .text_color(rgb(p.text))
                     .text_size(dp(12.))
                     .line_height(dp(18.))
                     .children(lines.iter().map(|line| prose.signature(line, p)));
@@ -341,8 +340,7 @@ impl Viewer {
             .min_w_0()
             .font_family(self.state.interface_font.family())
             .text_size(dp(size))
-            .line_height(dp(size * 1.5))
-            .text_color(rgb(self.colors.token(0)));
+            .line_height(dp(size * 1.5));
         // Group adjacent marked fragments at Unicode line-break opportunities. A backtick
         // boundary alone must not separate a word from its following punctuation.
         let mut start = 0;
@@ -394,7 +392,7 @@ impl Viewer {
             .max_w_full()
             .when(marks.code, |s| {
                 s.font_family(self.state.code_font.clone())
-                    .text_color(rgb(self.colors.code_text))
+                    .text_color(rgb(self.colors.text))
                     .py(dp(1.))
                     .when(left, |s| s.pl(dp(3.)))
                     .when(right, |s| s.pr(dp(3.)))

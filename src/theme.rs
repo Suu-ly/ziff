@@ -141,9 +141,17 @@ fn luminance(color: u32) -> f64 {
     0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
 }
 
-fn contrast(left: u32, right: u32) -> f64 {
+pub(crate) fn contrast(left: u32, right: u32) -> f64 {
     let (a, b) = (luminance(left), luminance(right));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn contrasting_ink(surface: u32) -> u32 {
+    if contrast(surface, 0) >= contrast(surface, 0xffffff) {
+        0
+    } else {
+        0xffffff
+    }
 }
 
 fn readable_ink(seed: u32, dark: bool, background: impl Fn(u32) -> u32) -> u32 {
@@ -157,14 +165,19 @@ fn readable_ink(seed: u32, dark: bool, background: impl Fn(u32) -> u32) -> u32 {
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub bg: u32,
+    // The background picker needs the original sidebar even when a swatch tints the panel.
+    pub theme_sidebar: u32,
     pub panel: u32,
     pub layer: u32,
+    pub header: u32,
     pub text: u32,
     pub dim: u32,
     pub code_text: u32,
     pub code_dim: u32,
     pub border: u32,
+    // Accent ink is contrast-adjusted for labels, icons and focus rings.
     pub accent: u32,
+    pub accent_fill: u32,
     pub tint: u32,
     pub tint_hover: u32,
     pub tint_pressed: u32,
@@ -183,28 +196,56 @@ pub(crate) fn mix(a: u32, b: u32, p: u32) -> u32 {
     let c = |shift: u32| (((a >> shift) & 255) * (100 - p) + ((b >> shift) & 255) * p) / 100;
     (c(16) << 16) | (c(8) << 8) | c(0)
 }
+
+// Material 3 uses the control's foreground as an 8% hover state layer.
+const HOVER_PERCENT: u32 = 8;
+pub(crate) const HOVER_OPACITY: f32 = HOVER_PERCENT as f32 / 100.;
+
+fn hover(background: u32, foreground: u32) -> u32 {
+    mix(background, foreground, HOVER_PERCENT)
+}
+
+fn selection_tint(background: u32, fill: u32) -> u32 {
+    let tint = mix(background, fill, 20);
+    if contrast(tint, background) < 1.05 {
+        mix(tint, contrasting_ink(background), 8)
+    } else {
+        tint
+    }
+}
+
 impl Palette {
     // Lift the tinted layer itself so custom backgrounds keep their hue.
     // Light themes already distinguish their floating surfaces with shadow.
     pub fn for_menu(mut self) -> Self {
         if self.dark {
             self.layer = mix(self.layer, 0xffffff, 3);
-            self.adjust_floating_ink(self.layer);
         }
-        self
+        self.with_readable_labels(self.layer)
     }
 
     pub fn for_dialog(mut self) -> Self {
         if self.dark {
             self.panel = mix(self.layer, 0xffffff, 7);
-            self.adjust_floating_ink(self.panel);
         }
-        self
+        self.with_controls_on(self.panel)
     }
 
-    fn adjust_floating_ink(&mut self, surface: u32) {
-        self.text = readable_ink(self.text, self.dark, |_| surface);
-        self.dim = readable_ink(self.dim, self.dark, |_| surface);
+    fn with_controls_on(self, surface: u32) -> Self {
+        let mut palette = self.with_readable_labels(surface);
+        palette.text = readable_ink(palette.text, self.dark, |ink| hover(surface, ink));
+        palette
+    }
+
+    fn with_readable_labels(self, surface: u32) -> Self {
+        let ink = |color| readable_ink(color, self.dark, |_| surface);
+        Self {
+            text: ink(self.text),
+            dim: ink(self.dim),
+            plus: ink(self.plus),
+            minus: ink(self.minus),
+            ..self
+        }
     }
 
     pub fn new(name: &str, system_dark: bool) -> Self {
@@ -216,10 +257,13 @@ impl Palette {
         } else {
             name
         };
-        // background, foreground, comment, string, keyword, function, type, constant, property
-        let (dark, colors) = match name {
+        // Use VS Code's sideBar.background, including the inherited defaults for Dark+ and Light+.
+        // Editor colors are background, foreground, comment, string, keyword, function, type,
+        // constant and property.
+        let (dark, theme_sidebar, colors) = match name {
             "GitHub Dark" => (
                 true,
+                0x010409,
                 [
                     0x0d1117, 0xe6edf3, 0x8b949e, 0xa5d6ff, 0xff7b72, 0xd2a8ff, 0xffa657, 0x79c0ff,
                     0x7ee787,
@@ -227,6 +271,7 @@ impl Palette {
             ),
             "Monokai" => (
                 true,
+                0x1e1f1c,
                 [
                     0x272822, 0xf8f8f2, 0x989683, 0xe6db74, 0xf92672, 0xa6e22e, 0x66d9ef, 0xae81ff,
                     0xfd971f,
@@ -234,6 +279,7 @@ impl Palette {
             ),
             "VS Code Default Dark" => (
                 true,
+                0x191a1b,
                 [
                     0x121314, 0xbbbebf, 0x8b949e, 0xa5d6ff, 0xff7b72, 0xd2a8ff, 0xffa657, 0x79c0ff,
                     0x7ee787,
@@ -241,6 +287,7 @@ impl Palette {
             ),
             "VS Code Default Light" => (
                 false,
+                0xfafafd,
                 [
                     0xffffff, 0x202020, 0x6e7781, 0x0a3069, 0xcf222e, 0x8250df, 0x953800, 0x0550ae,
                     0x116329,
@@ -248,6 +295,7 @@ impl Palette {
             ),
             "Material Default" => (
                 true,
+                0x263238,
                 [
                     0x263238, 0xeeffff, 0x84979f, 0xc3e88d, 0xc792ea, 0x82aaff, 0xffcb6b, 0xf78c6c,
                     0x89ddff,
@@ -255,6 +303,7 @@ impl Palette {
             ),
             "VS Code Dark+" => (
                 true,
+                0x252526,
                 [
                     0x1e1e1e, 0xd4d4d4, 0x6a9955, 0xce9178, 0x569cd6, 0xdcdcaa, 0x4ec9b0, 0xb5cea8,
                     0x9cdcfe,
@@ -262,6 +311,7 @@ impl Palette {
             ),
             "VS Code Light+" => (
                 false,
+                0xf3f3f3,
                 [
                     0xffffff, 0x000000, 0x008000, 0xa31515, 0x0000ff, 0x795e26, 0x267f99, 0x098658,
                     0x001080,
@@ -269,6 +319,7 @@ impl Palette {
             ),
             "Material Ocean" => (
                 true,
+                0x0f111a,
                 [
                     0x0f111a, 0xabb2bf, 0x717a99, 0xc3e88d, 0xc792ea, 0x82aaff, 0xffcb6b, 0xf78c6c,
                     0x89ddff,
@@ -276,27 +327,31 @@ impl Palette {
             ),
             "Ayu Dark" => (
                 true,
+                0x0d1017,
                 [
-                    0x0b0e14, 0xbfbdb6, 0x878b91, 0xaad94c, 0xff8f40, 0xffb454, 0x59c2ff, 0xd2a6ff,
+                    0x10141c, 0xbfbdb6, 0x878b91, 0xaad94c, 0xff8f40, 0xffb454, 0x59c2ff, 0xd2a6ff,
                     0x73b8ff,
                 ],
             ),
             "Ayu Mirage" => (
                 true,
+                0x1f2430,
                 [
-                    0x1f2430, 0xcccac2, 0x888e9c, 0xd5ff80, 0xffad66, 0xffd173, 0x73d0ff, 0xdfbfff,
+                    0x242936, 0xcccac2, 0x888e9c, 0xd5ff80, 0xffad66, 0xffd173, 0x73d0ff, 0xdfbfff,
                     0x80bfff,
                 ],
             ),
             "Ayu Light" => (
                 false,
+                0xf8f9fa,
                 [
-                    0xfafafa, 0x575f66, 0x787d81, 0x618600, 0xb64c00, 0x966600, 0x167baa, 0x9354ab,
+                    0xfcfcfc, 0x575f66, 0x787d81, 0x618600, 0xb64c00, 0x966600, 0x167baa, 0x9354ab,
                     0x2877a4,
                 ],
             ),
             "Dracula" => (
                 true,
+                0x21222c,
                 [
                     0x282a36, 0xf8f8f2, 0x8998c6, 0xf1fa8c, 0xff79c6, 0x50fa7b, 0x8be9fd, 0xbd93f9,
                     0xffb86c,
@@ -304,6 +359,7 @@ impl Palette {
             ),
             "Solarized Dark" => (
                 true,
+                0x00212b,
                 [
                     0x002b36, 0x93a1a1, 0x839496, 0x2aa198, 0x859900, 0x268bd2, 0xb58900, 0xd33682,
                     0xcb4b16,
@@ -311,6 +367,7 @@ impl Palette {
             ),
             "Solarized Light" => (
                 false,
+                0xeee8d5,
                 [
                     0xfdf6e3, 0x586e75, 0x657b83, 0x208781, 0x707d00, 0x2176ac, 0x947000, 0xb52f6e,
                     0xb44918,
@@ -318,6 +375,7 @@ impl Palette {
             ),
             _ => (
                 false,
+                0xf6f8fa,
                 [
                     0xffffff, 0x1f2328, 0x59636e, 0x0a3069, 0xcf222e, 0x8250df, 0x953800, 0x0550ae,
                     0x116329,
@@ -335,46 +393,56 @@ impl Palette {
             constant,
             property,
         ] = colors;
-        let tone = |choice: ColorChoice| {
-            readable_ink(choice.seed(name, dark), dark, |ink| mix(bg, ink, 20))
+        // A swatch tints each of the theme's own surfaces equally. Only ink
+        // colors need contrast correction, so use the original swatch here.
+        let tint_surface = |base| match interface.background {
+            ColorChoice::Theme => base,
+            choice => mix(base, choice.seed(name, dark), 8),
         };
-        let accent = tone(interface.accent);
-        let tint_hover = mix(bg, accent, 25);
-        let tint_pressed = mix(bg, accent, 30);
-        let (panel, layer) = match interface.background {
-            ColorChoice::Theme => (bg, mix(bg, if dark { 0xffffff } else { 0 }, 6)),
-            choice => {
-                let surface = tone(choice);
-                (mix(bg, surface, 5), mix(bg, surface, 10))
-            }
+        let bg = tint_surface(bg);
+        let panel = tint_surface(theme_sidebar);
+        let raised = |base| mix(base, if dark { 0xffffff } else { 0 }, 6);
+        let layer = raised(panel);
+        let header = raised(bg);
+        let seed = interface.accent.seed(name, dark);
+        let accent_fill = if dark {
+            readable_ink(seed, dark, |ink| mix(bg, ink, 20))
+        } else {
+            seed
         };
+        let tint = selection_tint(bg, accent_fill);
+        let accent = readable_ink(accent_fill, dark, |_| tint);
+        let accent = readable_ink(accent, dark, |_| panel);
+        let tint_hover = hover(tint, accent);
+        let tint_pressed = mix(tint, accent, 12);
         let code_dim = mix(text, bg, 34);
         let plus = if dark { 0x58d19a } else { 0x177047 };
         let minus = if dark { 0xff9299 } else { 0xb63b4d };
+        let add_bg = mix(bg, plus, 11);
+        let del_bg = mix(bg, minus, 11);
         Self {
             bg,
+            theme_sidebar,
             panel,
             layer,
-            text: readable_ink(text, dark, |_| layer),
-            dim: readable_ink(code_dim, dark, |_| layer),
-            code_text: text,
-            code_dim,
+            header,
+            text,
+            dim: code_dim,
+            code_text: readable_ink(text, dark, |_| bg),
+            code_dim: readable_ink(code_dim, dark, |_| bg),
             border: mix(bg, text, 19),
             accent,
-            on_accent: if contrast(accent, 0) >= contrast(accent, 0xffffff) {
-                0
-            } else {
-                0xffffff
-            },
-            tint: mix(bg, accent, 20),
+            accent_fill,
+            on_accent: contrasting_ink(accent_fill),
+            tint,
             tint_hover,
             tint_pressed,
             tint_hover_ink: readable_ink(accent, dark, |_| tint_hover),
             tint_pressed_ink: readable_ink(accent, dark, |_| tint_pressed),
-            plus,
-            minus,
-            add_bg: mix(bg, plus, 11),
-            del_bg: mix(bg, minus, 11),
+            plus: readable_ink(plus, dark, |_| add_bg),
+            minus: readable_ink(minus, dark, |_| del_bg),
+            add_bg,
+            del_bg,
             find: mix(
                 bg,
                 if dark { 0xffbf55 } else { 0xffbc25 },
@@ -383,9 +451,20 @@ impl Palette {
             dark,
             syntax: [comment, string, keyword, function, ty, constant, property],
         }
+        .with_controls_on(layer)
+        .with_controls_on(header)
     }
+
+    pub(crate) fn side_panel(&self) -> u32 {
+        mix(self.panel, if self.dark { 0xffffff } else { 0 }, 5)
+    }
+
+    pub(crate) fn accent_outline(&self, surface: u32) -> Option<u32> {
+        (contrast(self.accent_fill, surface) < 3.).then_some(self.accent)
+    }
+
     pub fn warning(&self) -> u32 {
-        self.warning_on(self.layer)
+        readable_ink(self.warning_on(self.layer), self.dark, |_| self.panel)
     }
 
     pub(crate) fn warning_on(&self, surface: u32) -> u32 {
@@ -396,28 +475,31 @@ impl Palette {
         )
     }
 
-    // Picker labels are shaped before GPUI applies hover styles. Use ink
+    // Row labels are shaped before GPUI applies hover styles. Use ink
     // that works on both backgrounds without reshaping on pointer movement.
     pub(crate) fn for_row(self, selected: bool) -> Self {
-        if !selected {
-            return self;
-        }
-        let ink = |color| readable_ink(color, self.dark, |_| self.tint_hover);
-        Self {
-            text: ink(self.text),
-            dim: ink(self.dim),
-            plus: ink(self.plus),
-            minus: ink(self.minus),
-            ..self
-        }
+        self.with_readable_labels(self.row_hover(selected))
     }
 
     pub(crate) fn row_hover(&self, selected: bool) -> u32 {
         if selected {
             self.tint_hover
         } else {
-            self.layer
+            // Use the stable theme foreground even after adjusting row labels.
+            hover(self.panel, self.code_text)
         }
+    }
+
+    pub(crate) fn for_tabs(self) -> Self {
+        self.with_readable_labels(self.tab_hover(true))
+    }
+
+    pub(crate) fn tab_hover(&self, active: bool) -> u32 {
+        self.neutral_hover(if active { self.layer } else { self.panel })
+    }
+
+    pub(crate) fn neutral_hover(&self, surface: u32) -> u32 {
+        hover(surface, self.text)
     }
 
     pub fn note_bg(&self) -> u32 {
@@ -431,26 +513,16 @@ impl Palette {
         mix(self.panel, self.border, 46)
     }
     pub fn gap_surface(&self) -> u32 {
-        mix(self.bg, self.layer, 46)
+        mix(self.bg, self.header, 60)
     }
 
-    pub fn copy_hover(&self) -> (u32, u32) {
-        let surface = mix(self.tint, self.accent, 12);
-        let ink = if contrast(self.text, surface) >= 4.5 {
-            self.text
-        } else if self.dark {
-            0xffffff
+    pub fn action_colors(&self, pressed: bool) -> (u32, u32) {
+        let surface = if pressed {
+            mix(self.accent_fill, self.on_accent, 12)
         } else {
-            0
+            hover(self.accent_fill, self.on_accent)
         };
-        (surface, ink)
-    }
-    pub fn action_bg(&self, pressed: bool) -> u32 {
-        mix(
-            self.accent,
-            self.on_accent ^ 0xffffff,
-            if pressed { 16 } else { 8 },
-        )
+        (surface, contrasting_ink(surface))
     }
     pub fn file_outline(&self, status: char) -> Option<u32> {
         match status {
@@ -482,11 +554,90 @@ impl Palette {
 mod tests {
     use super::*;
 
+    fn choices() -> impl Iterator<Item = ColorChoice> + Clone {
+        ColorChoice::PRESETS.into_iter().chain(
+            [
+                0, 0xffffff, 0xfffdf7, 0x777777, 0xff00ff, 0x00ffff, 0xffff00, 0x22c55e,
+            ]
+            .map(ColorChoice::Custom),
+        )
+    }
+
+    #[test]
+    fn light_accents_use_the_original_swatch_for_fills_and_tints() {
+        let ayu = Palette::new("Ayu Light", false);
+        assert_eq!((ayu.accent_fill, ayu.tint), (0xffad48, 0xfcecd8));
+        assert_ne!(ayu.accent_fill, ayu.accent);
+        let github = |color| {
+            Palette::with_colors(
+                "GitHub Light",
+                false,
+                InterfaceColors {
+                    accent: ColorChoice::Custom(color),
+                    ..Default::default()
+                },
+            )
+        };
+        let green = github(0x22c55e);
+        assert_eq!((green.accent_fill, green.tint), (0x22c55e, 0xd2f3de));
+        let white = github(0xffffff);
+        assert_eq!(white.accent_fill, 0xffffff);
+        assert!(white.accent_outline(white.panel).is_some());
+        assert!(contrast(white.bg, white.tint) >= 1.05);
+    }
+
+    #[test]
+    fn github_dark_keeps_editor_contrast_separate_from_floating_surfaces() {
+        let p = Palette::new("GitHub Dark", false);
+        assert_eq!(p.side_panel(), 0x0d1015);
+        assert_eq!(p.header, 0x1b1f24);
+        assert_eq!(p.gap_surface(), 0x15191e);
+        assert_eq!(p.for_menu().layer, 0x171a1d);
+        let dialog = p.for_dialog();
+        assert_eq!(dialog.panel, 0x202327);
+        assert_eq!(dialog.for_row(false).row_hover(false), 0x2f3337);
+    }
+
+    #[test]
+    fn follow_code_theme_uses_the_editor_and_sidebar_backgrounds() {
+        for &name in THEMES {
+            for system_dark in [false, true] {
+                let (editor, sidebar) = match name {
+                    "GitHub · System" if system_dark => (0x0d1117, 0x010409),
+                    "GitHub · System" | "GitHub Light" => (0xffffff, 0xf6f8fa),
+                    "GitHub Dark" => (0x0d1117, 0x010409),
+                    "Monokai" => (0x272822, 0x1e1f1c),
+                    "VS Code Default Dark" => (0x121314, 0x191a1b),
+                    "VS Code Default Light" => (0xffffff, 0xfafafd),
+                    "VS Code Dark+" => (0x1e1e1e, 0x252526),
+                    "VS Code Light+" => (0xffffff, 0xf3f3f3),
+                    "Material Default" => (0x263238, 0x263238),
+                    "Material Ocean" => (0x0f111a, 0x0f111a),
+                    "Ayu Dark" => (0x10141c, 0x0d1017),
+                    "Ayu Mirage" => (0x242936, 0x1f2430),
+                    "Ayu Light" => (0xfcfcfc, 0xf8f9fa),
+                    "Dracula" => (0x282a36, 0x21222c),
+                    "Solarized Dark" => (0x002b36, 0x00212b),
+                    "Solarized Light" => (0xfdf6e3, 0xeee8d5),
+                    _ => panic!("Missing background expectations for {name}"),
+                };
+                let palette = Palette::new(name, system_dark);
+                assert_eq!(palette.bg, editor, "{name}");
+                assert_eq!(palette.panel, sidebar, "{name}");
+                let end = if palette.dark { 0xffffff } else { 0 };
+                assert_eq!(palette.layer, mix(sidebar, end, 6), "{name}");
+                let header = mix(editor, end, 6);
+                assert_eq!(palette.header, header, "{name}");
+                assert_eq!(palette.gap_surface(), mix(editor, header, 60), "{name}");
+            }
+        }
+    }
+
     #[test]
     fn floating_surfaces_keep_the_theme_and_readable_labels() {
         for &name in THEMES {
             for system_dark in [false, true] {
-                for background in [ColorChoice::Theme, ColorChoice::Teal] {
+                for background in choices() {
                     let p = Palette::with_colors(
                         name,
                         system_dark,
@@ -506,11 +657,32 @@ mod tests {
                     }
                     for (palette, surface) in [(menu, menu.layer), (dialog, dialog.panel)] {
                         assert_eq!(palette.accent, p.accent);
-                        for ink in [palette.text, palette.dim] {
+                        for ink in [palette.text, palette.dim, palette.warning(), palette.minus] {
                             assert!(
                                 contrast(ink, surface) >= 4.5,
                                 "{name} {ink:x} on {surface:x}"
                             );
+                        }
+                    }
+                    for base in [p, dialog] {
+                        let row = base.for_row(false);
+                        let hover = row.row_hover(false);
+                        assert_eq!(hover, base.row_hover(false));
+                        assert_eq!(luminance(hover) > luminance(base.panel), p.dark, "{name}");
+                        assert_ne!(hover, base.panel);
+                        for surface in [base.panel, hover] {
+                            for ink in [
+                                row.text,
+                                row.dim,
+                                row.plus,
+                                row.minus,
+                                row.warning_on(hover),
+                            ] {
+                                assert!(
+                                    contrast(ink, surface) >= 4.5,
+                                    "{name} {ink:x} on {surface:x}"
+                                );
+                            }
                         }
                     }
                 }
@@ -522,10 +694,7 @@ mod tests {
     fn selected_rows_and_buttons_keep_their_accent_and_contrast() {
         for &name in THEMES {
             for system_dark in [false, true] {
-                let choices = ColorChoice::PRESETS
-                    .into_iter()
-                    .chain([0, 0xffffff, 0xff00ff, 0x777777].map(ColorChoice::Custom));
-                for accent in choices {
+                for accent in choices() {
                     let p = Palette::with_colors(
                         name,
                         system_dark,
@@ -534,7 +703,6 @@ mod tests {
                             background: ColorChoice::Teal,
                         },
                     );
-                    assert_eq!(p.row_hover(false), p.layer);
                     assert_eq!(p.row_hover(true), p.tint_hover);
                     assert_ne!(p.tint_hover, p.layer);
                     assert_ne!(p.tint_hover, p.tint);
@@ -574,54 +742,98 @@ mod tests {
 
     #[test]
     fn interface_color_choices_are_independent_in_every_theme() {
-        let choices = ColorChoice::PRESETS
-            .into_iter()
-            .chain([0, 0xffffff, 0xff00ff, 0x777777].map(ColorChoice::Custom));
         for &name in THEMES {
             for system_dark in [false, true] {
                 let theme = Palette::new(name, system_dark);
                 let palette_for = |accent, background| {
                     Palette::with_colors(name, system_dark, InterfaceColors { accent, background })
                 };
-                for accent in choices.clone() {
-                    let controls = palette_for(accent, ColorChoice::Theme);
-                    assert_eq!((controls.panel, controls.layer), (theme.panel, theme.layer));
-                    for background in choices.clone() {
-                        let palette = palette_for(accent, background);
-                        assert_eq!(
-                            (palette.accent, palette.tint),
-                            (controls.accent, controls.tint)
-                        );
-                        if background == ColorChoice::Theme {
-                            assert_eq!(palette.panel, theme.bg);
-                            assert_eq!(
-                                palette.layer,
-                                mix(theme.bg, if palette.dark { 0xffffff } else { 0 }, 6)
-                            );
-                        } else {
-                            let tone = palette_for(background, background).accent;
-                            assert_eq!(palette.panel, mix(theme.bg, tone, 5));
-                            assert_eq!(palette.layer, mix(theme.bg, tone, 10));
+                for background in choices() {
+                    let base = palette_for(ColorChoice::Theme, background);
+                    let tinted = |color| match background {
+                        ColorChoice::Theme => color,
+                        choice => mix(color, choice.seed(name, theme.dark), 8),
+                    };
+                    let end = if theme.dark { 0xffffff } else { 0 };
+                    let editor = tinted(theme.bg);
+                    let panel = tinted(theme.panel);
+                    let header = mix(editor, end, 6);
+                    for accent in choices() {
+                        let p = palette_for(accent, background);
+                        assert_eq!(p.theme_sidebar, theme.panel);
+                        assert_eq!((p.bg, p.panel), (editor, panel));
+                        assert_eq!(p.layer, mix(panel, end, 6));
+                        assert_eq!(p.side_panel(), mix(panel, end, 5));
+                        assert_eq!(p.header, header);
+                        assert_eq!(p.gap_surface(), mix(editor, header, 60));
+                        if contrast(theme.code_text, editor) >= 4.5 {
+                            assert_eq!(p.code_text, theme.code_text);
                         }
+                        assert!(contrast(p.code_text, editor) >= 4.5);
+                        assert!(contrast(p.code_dim, editor) >= 4.5);
+                        assert_eq!(p.syntax, theme.syntax);
+                        assert!(contrast(p.plus, p.add_bg) >= 4.5);
+                        assert!(contrast(p.minus, p.del_bg) >= 4.5);
+                        if p.dark {
+                            assert_eq!(p.accent_fill, p.accent);
+                        } else {
+                            assert_eq!(p.accent_fill, accent.seed(name, false));
+                        }
+                        let tint = mix(editor, p.accent_fill, 20);
+                        if contrast(tint, editor) >= 1.05 {
+                            assert_eq!(p.tint, tint);
+                        }
+                        assert!(contrast(p.tint, editor) >= 1.05);
+                        assert_eq!(p.tint_hover, mix(p.tint, p.accent, 8));
+                        assert_eq!(p.action_colors(false).0, mix(p.accent_fill, p.on_accent, 8));
+                        assert!(contrast(p.on_accent, p.accent_fill) >= 4.5);
+                        assert!(contrast(p.accent, p.tint) >= 4.5);
                         assert_eq!(
-                            (palette.bg, palette.code_text, palette.code_dim),
-                            (theme.bg, theme.code_text, theme.code_dim)
+                            (p.add_bg, p.del_bg, p.note_bg(), p.find),
+                            (base.add_bg, base.del_bg, base.note_bg(), base.find)
                         );
-                        assert_eq!(palette.syntax, theme.syntax);
-                        assert!(contrast(palette.on_accent, palette.accent) >= 4.5);
-                        assert_eq!(
-                            (
-                                palette.add_bg,
-                                palette.del_bg,
-                                palette.note_bg(),
-                                palette.find
-                            ),
-                            (theme.add_bg, theme.del_bg, theme.note_bg(), theme.find)
+                        assert!(
+                            contrast(p.accent, p.panel) >= 4.5,
+                            "{name} {background:?} {accent:?} panel label"
                         );
-                        for surface in [palette.panel, palette.layer] {
-                            assert!(contrast(palette.text, surface) >= 4.5);
-                            assert!(contrast(palette.dim, surface) >= 4.5);
-                            assert!(contrast(palette.accent, surface) >= 3.);
+                        for surface in [
+                            p.bg,
+                            p.panel,
+                            p.side_panel(),
+                            p.layer,
+                            p.header,
+                            p.gap_surface(),
+                        ] {
+                            let edge = p.accent_outline(surface).unwrap_or(p.accent_fill);
+                            assert!(
+                                contrast(edge, surface) >= 3.,
+                                "{name} {edge:x} on {surface:x}"
+                            );
+                            assert!(contrast(p.text, surface) >= 4.5, "{name} {surface:x}");
+                            assert!(contrast(p.dim, surface) >= 4.5, "{name} {surface:x}");
+                            assert!(contrast(p.accent, surface) >= 3., "{name} {surface:x}");
+                            assert!(
+                                contrast(p.text, p.neutral_hover(surface)) >= 4.5,
+                                "{name} {background:?} hovered button on {surface:x}"
+                            );
+                        }
+                        let dialog = p.for_dialog();
+                        assert!(
+                            contrast(dialog.text, dialog.neutral_hover(dialog.panel)) >= 4.5,
+                            "{name} {background:?} dialog button"
+                        );
+                        let tabs = p.for_tabs();
+                        for active in [false, true] {
+                            let hover = tabs.tab_hover(active);
+                            let resting = if active { tabs.layer } else { tabs.panel };
+                            assert_eq!(hover, mix(resting, tabs.text, 8));
+                            assert_ne!(hover, resting);
+                            assert_ne!(tabs.border, tabs.layer);
+                            assert_ne!(hover, tabs.tab_hover(!active));
+                            assert!(
+                                contrast(tabs.text, hover) >= 4.5,
+                                "{name} {background:?} {accent:?} tab {hover:x}"
+                            );
                         }
                     }
                 }

@@ -74,7 +74,7 @@ impl FileTabStrip {
             tabs: Vec::new(),
             active: None,
             preview: None,
-            colors,
+            colors: colors.for_tabs(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             edges: Default::default(),
@@ -89,7 +89,7 @@ impl FileTabStrip {
     }
 
     pub(crate) fn set_colors(&mut self, colors: Palette, cx: &mut Context<Self>) {
-        self.colors = colors;
+        self.colors = colors.for_tabs();
         cx.notify();
     }
 
@@ -282,10 +282,16 @@ impl FileTabStrip {
             .debug_selector(|| format!("tab-{}", tab.hint))
             .h(dp(TAB_HEIGHT))
             .px_2()
+            .when(!closable, |r| r.pr_3())
             .gap_1()
             .rounded_full()
             .flex_shrink_0()
-            .when(active, |s| s.bg(rgb(p.layer)))
+            // A neutral hover can be the same shade as the active fill.
+            // Keep selection visible without changing the tab's measured width.
+            .when(active, |s| {
+                s.relative().bg(rgb(p.layer)).child(pill_outline(p.border))
+            })
+            .hover(move |s| s.bg(rgb(p.tab_hover(active))))
             .cursor_pointer()
             .child(icon)
             .child(self.tab_label(tab))

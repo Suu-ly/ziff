@@ -2169,6 +2169,20 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
             });
             cx.run_until_parked();
         }
+        if name == "Background color Follow code theme" {
+            cx.update(|w, cx| {
+                view.update(cx, |v, cx| {
+                    v.select_color(ColorSetting::Background, ColorChoice::Teal, w, cx);
+                    assert_eq!((v.colors.bg, v.colors.panel), (0x26312a, 0x1e2824));
+                    assert_eq!(v.colors.theme_sidebar, 0x1e1f1c);
+                    assert_eq!(
+                        v.file_header(0, w, cx).style().background,
+                        Some(gpui::rgb(v.colors.header).into())
+                    );
+                })
+            });
+            cx.run_until_parked();
+        }
         if name == "JetBrains Mono" {
             let sample = cx.debug_bounds("Font preview").unwrap();
             assert!(sample.size.height >= px(18. * crate::syntax::FONT_SAMPLE.len() as f32 + 16.));
@@ -2183,6 +2197,8 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         }
         click(cx, name);
     }
+    let monokai = cx.update(|_, cx| view.read(cx).colors);
+    assert_eq!((monokai.bg, monokai.panel), (0x272822, 0x1e1f1c));
     assert_eq!(
         cx.update(|_, cx| view.read(cx).state.interface_colors.accent),
         ColorChoice::Custom(0x773abc)
@@ -3110,28 +3126,71 @@ fn first_comparison_uses_the_saved_layout_while_loading(cx: &mut gpui::TestAppCo
     }
 }
 
-#[test]
-fn review_state_assets_render_in_both_appearances() {
-    use crate::{
-        icons::TablerAssets,
-        review_state::{ReviewState, outline},
-    };
+fn review_state_tree(path: &str) -> resvg::usvg::Tree {
+    use crate::icons::TablerAssets;
     use gpui::AssetSource;
+    use resvg::usvg;
+
+    let bytes = TablerAssets.load(path).unwrap().unwrap();
+    usvg::Tree::from_data(&bytes, &usvg::Options::default()).unwrap()
+}
+
+#[test]
+fn review_state_images_follow_theme_and_swatch_changes() {
+    use crate::review_state::ReviewState;
+    use resvg::tiny_skia;
+
+    let folder = |palette| {
+        let path = ReviewState::NoFiles.asset_path(palette);
+        let tree = review_state_tree(&path);
+        let mut pixels = tiny_skia::Pixmap::new(130, 96).unwrap();
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::identity(),
+            &mut pixels.as_mut(),
+        );
+        (path, pixels)
+    };
+    let custom = |accent, background| {
+        Palette::with_colors(THEMES[0], false, InterfaceColors { accent, background })
+    };
+    let light = Palette::new(THEMES[0], false);
+    let dark = Palette::new(THEMES[0], true);
+    let (path, pixels) = folder(light);
+    let rose = custom(ColorChoice::Rose, ColorChoice::Theme);
+    // The folder's left cheek should take on some of the accent at normal size.
+    assert_ne!(pixels.pixel(47, 58), folder(rose).1.pixel(47, 58));
+    for palette in [
+        rose,
+        custom(ColorChoice::Theme, ColorChoice::Teal),
+        Palette::new("Solarized Light", false),
+        dark,
+    ] {
+        let (changed_path, changed_pixels) = folder(palette);
+        assert_ne!(path, changed_path);
+        assert_ne!(pixels, changed_pixels);
+    }
+    assert_ne!(folder(dark), folder(Palette::new("Dracula", true)));
+    assert_eq!(folder(Palette::new("GitHub Light", false)), (path, pixels));
+    assert_eq!(
+        ReviewState::EmptyGroup.asset_path(light),
+        ReviewState::NoChanges.asset_path(light)
+    );
+}
+
+#[test]
+fn review_state_assets_render_with_the_active_palette() {
+    use crate::{review_state::ReviewState, theme::contrast};
     use resvg::{tiny_skia, usvg};
 
-    fn check_shadow_on_backgrounds(tree: &usvg::Tree, dark: bool) {
-        let colors = InterfaceColors {
-            background: ColorChoice::Custom(0xd05d86),
-            ..Default::default()
-        };
-        let palette = Palette::with_colors(THEMES[0], dark, colors);
+    fn check_shadow_on_backgrounds(tree: &usvg::Tree, palette: Palette) {
         let mut pixels = tiny_skia::Pixmap::new(130, 96).unwrap();
-        for surface in [palette.bg, palette.panel, palette.layer] {
+        for surface in [palette.bg, palette.panel, palette.side_panel()] {
             let [_, r, g, b] = surface.to_be_bytes();
             pixels.fill(tiny_skia::Color::from_rgba8(r, g, b, 255));
             resvg::render(tree, tiny_skia::Transform::identity(), &mut pixels.as_mut());
             let pixel = pixels.pixel(65, 86).unwrap();
-            let [_, r, g, b] = crate::theme::mix(surface, outline(dark), 15).to_be_bytes();
+            let [_, r, g, b] = crate::theme::mix(surface, palette.dim, 15).to_be_bytes();
             // The renderer rounds channels to bytes, while mix truncates.
             assert!(
                 pixel.red().abs_diff(r) <= 1
@@ -3142,30 +3201,81 @@ fn review_state_assets_render_in_both_appearances() {
         }
     }
 
-    for dark in [false, true] {
-        for (state, fill) in [
+    fn check_decorative_stroke(pixels: &tiny_skia::Pixmap, state: ReviewState, p: Palette) {
+        // Sample a folder ray or a line on the front sheet at 2× scale.
+        let (x, y) = match state {
+            ReviewState::NoRepository | ReviewState::NoFiles => (22, 83),
+            ReviewState::NoChanges => (96, 126),
+            _ => return,
+        };
+        let pixel = pixels.pixel(x, y).unwrap();
+        assert_eq!(pixel.alpha(), 255);
+        let stroke = u32::from_be_bytes([0, pixel.red(), pixel.green(), pixel.blue()]);
+        for surface in [p.bg, p.panel, p.tint, p.layer] {
+            let ratio = contrast(stroke, surface);
+            assert!(
+                ratio >= 2.0 && ratio < contrast(p.accent, surface),
+                "{}: {stroke:06x} on {surface:06x} ({ratio:.2})",
+                state.title()
+            );
+        }
+    }
+
+    // Include a swatch matching the original SVG outline.
+    let outline = ColorChoice::Custom(0x526172);
+    for (name, dark, accent, background) in [
+        (THEMES[0], false, ColorChoice::Rose, ColorChoice::Theme),
+        (THEMES[0], false, outline, ColorChoice::Theme),
+        (THEMES[0], true, ColorChoice::Teal, ColorChoice::Rose),
+        (
+            "Solarized Light",
+            false,
+            ColorChoice::Theme,
+            ColorChoice::Custom(0),
+        ),
+        ("Monokai", true, ColorChoice::Theme, ColorChoice::Theme),
+        ("Dracula", true, ColorChoice::Blue, ColorChoice::Lilac),
+        (THEMES[0], false, ColorChoice::Custom(0), ColorChoice::Theme),
+        (
+            THEMES[0],
+            true,
+            ColorChoice::Custom(0xffffff),
+            ColorChoice::Theme,
+        ),
+    ] {
+        let p = Palette::with_colors(name, dark, InterfaceColors { accent, background });
+        if accent == outline {
+            assert_eq!(p.accent, 0x526172);
+        }
+        let gold = if dark { 0x4b3827 } else { 0xf7e8ca };
+        let orange = if dark { 0xd3a677 } else { 0xad7139 };
+        let pencil = if dark { 0xa8b5c8 } else { 0x526172 };
+        for (state, colors, cheeks) in [
             (
                 ReviewState::NoRepository,
-                if dark { 0x253d53 } else { 0xd9e9f7 },
+                &[p.layer, p.tint][..],
+                Some((p.tint, (96, 118), (158, 117))),
+            ),
+            (
+                ReviewState::NoFiles,
+                &[p.layer, p.tint],
+                Some((p.tint, (94, 116), (156, 115))),
             ),
             (
                 ReviewState::NoChanges,
-                if dark { 0x21413cu32 } else { 0xd8eee3 },
+                &[p.bg, p.tint],
+                Some((p.bg, (66, 104), (121, 101))),
             ),
+            (ReviewState::Filtered, &[p.bg, p.tint], None),
+            (ReviewState::LoadError, &[p.bg, p.del_bg, p.minus], None),
             (
-                ReviewState::Filtered,
-                if dark { 0x352c4c } else { 0xe8e3f6 },
+                ReviewState::NoNotes,
+                &[p.bg, gold, orange, pencil],
+                Some((p.bg, (69, 98), (135, 95))),
             ),
-            (
-                ReviewState::LoadError,
-                if dark { 0x432e34 } else { 0xf8e3dc },
-            ),
-            (ReviewState::NoNotes, if dark { 0x4b3827 } else { 0xf7e8ca }),
-            (ReviewState::NoFiles, if dark { 0x253d53 } else { 0xd9e9f7 }),
         ] {
-            let path = state.asset_path(dark);
-            let bytes = TablerAssets.load(&path).unwrap().unwrap();
-            let tree = usvg::Tree::from_data(&bytes, &usvg::Options::default()).unwrap();
+            let path = state.asset_path(p);
+            let tree = review_state_tree(&path);
             let size = tree.size().to_int_size();
             assert_eq!((size.width(), size.height()), (130, 96), "{path}");
             let mut pixels = tiny_skia::Pixmap::new(260, 192).unwrap();
@@ -3176,17 +3286,22 @@ fn review_state_assets_render_in_both_appearances() {
             );
             assert_eq!(pixels.pixels()[0].alpha(), 0, "{path}");
             // (65, 86) is inside every ground shadow, clear of the characters.
-            let [_, r, g, b] = outline(dark).to_be_bytes();
+            let [_, r, g, b] = p.dim.to_be_bytes();
             let alpha = (0.15_f32 * 255.).round() as u8;
             let shadow = tiny_skia::ColorU8::from_rgba(r, g, b, alpha).premultiply();
             assert_eq!(pixels.pixel(130, 172), Some(shadow), "{path}");
-            check_shadow_on_backgrounds(&tree, dark);
-            if matches!(state, ReviewState::NoChanges) {
-                let pink = if dark { 0x704656u32 } else { 0xeecbd4 };
-                let [_, r, g, b] = pink.to_be_bytes();
-                let blush = tiny_skia::ColorU8::from_rgba(r, g, b, 255).premultiply();
-                assert_eq!(pixels.pixel(66, 104), Some(blush), "{path} left cheek");
-                assert_eq!(pixels.pixel(121, 101), Some(blush), "{path} right cheek");
+            check_shadow_on_backgrounds(&tree, p);
+            check_decorative_stroke(&pixels, state, p);
+            if let Some((face, (x, y), (rx, ry))) = cheeks {
+                let blush = pixels.pixel(x, y).unwrap();
+                assert_eq!(Some(blush), pixels.pixel(rx, ry), "{path} cheeks");
+                assert_eq!(blush.alpha(), 255);
+                let (r, g, b) = (blush.red(), blush.green(), blush.blue());
+                assert!(r > b && b > g, "{path} blush {blush:?}");
+                assert!(
+                    contrast(u32::from_be_bytes([0, r, g, b]), face) >= 1.2,
+                    "{path}"
+                );
             }
             if matches!(
                 state,
@@ -3194,10 +3309,10 @@ fn review_state_assets_render_in_both_appearances() {
             ) {
                 // Leave clear space above the shadow and below its lowest edge.
                 assert_eq!(pixels.pixel(130, 166).unwrap().alpha(), 0, "{path}");
-                let bottom = pixels.pixels().chunks_exact(260).next_back().unwrap();
+                let bottom = pixels.pixels().last_chunk::<260>().unwrap();
                 assert!(bottom.iter().all(|pixel| pixel.alpha() == 0), "{path}");
             }
-            for color in [outline(dark), fill] {
+            for &color in [p.dim].iter().chain(colors) {
                 assert!(
                     pixels.pixels().iter().any(|pixel| {
                         [pixel.alpha(), pixel.red(), pixel.green(), pixel.blue()]
@@ -4068,7 +4183,7 @@ fn icon_strokes_and_note_button_contrast() {
                         ..Default::default()
                     },
                 );
-                let (hover_surface, hover_ink) = p.copy_hover();
+                let (hover_surface, hover_ink) = (p.tint_hover, p.tint_hover_ink);
                 assert_ne!(hover_surface, p.layer);
                 assert_ne!(hover_surface, p.tint);
                 assert!(
@@ -4076,8 +4191,13 @@ fn icon_strokes_and_note_button_contrast() {
                     "copy hover: {name} {choice:?}"
                 );
                 assert!(contrast(p.accent, p.tint) >= 4.5, "{name} {choice:?}");
-                for bg in [p.accent, p.action_bg(false), p.action_bg(true)] {
-                    assert!(contrast(bg, p.on_accent) >= 4.5, "{name} {choice:?}");
+                for (bg, ink) in [
+                    (p.accent_fill, p.on_accent),
+                    p.action_colors(false),
+                    p.action_colors(true),
+                ] {
+                    assert!(contrast(bg, ink) >= 4.5, "{name} {choice:?}");
+                    assert!(contrast(bg, p.on_accent) >= 3., "{name} {choice:?} icon");
                 }
                 assert_eq!(
                     (p.plus, p.minus, p.add_bg, p.del_bg, p.note_bg(), p.find),

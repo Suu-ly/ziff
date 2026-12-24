@@ -181,6 +181,8 @@ impl Viewer {
         let p = self.colors;
         let document = self.document_target(WorkspaceMode::Diff);
         let selection = self.selection;
+        let (hover, hover_ink) = p.action_colors(false);
+        let (pressed, pressed_ink) = p.action_colors(true);
         let button = button_shape(("annotate", self.document_layout))
             .debug_selector(|| "Add note".into())
             .h(dp(34.))
@@ -189,12 +191,19 @@ impl Viewer {
             .occlude()
             .on_scroll_wheel(cx.listener(Viewer::scroll_diff_overlay))
             .shadow(Elevation::Menu.shadows(self.state.zoom))
-            .bg(rgb(p.accent))
-            .hover(move |s| s.bg(rgb(p.action_bg(false))))
-            .active(move |s| s.bg(rgb(p.action_bg(true))))
+            .bg(rgb(p.accent_fill))
+            .when_some(p.accent_outline(p.bg), |s, ink| s.border_color(rgb(ink)))
+            .text_color(rgb(p.on_accent))
+            .hover(move |s| s.bg(rgb(hover)).text_color(rgb(hover_ink)))
+            .active(move |s| s.bg(rgb(pressed)).text_color(rgb(pressed_ink)))
             .focus(move |s| s.border_color(rgb(p.text)))
             .child(Symbol::AddNote.icon(p.on_accent))
-            .child(label("Add note", p.on_accent).font_weight(FontWeight::SEMIBOLD))
+            .child(
+                div()
+                    .text_size(dp(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Add note"),
+            )
             .on_click(cx.listener(move |v, _, w, cx| {
                 cx.stop_propagation();
                 if v.can_edit_notes()
@@ -390,7 +399,7 @@ impl Viewer {
 
         let can_copy = target.current(self) && notes.clone().any(|card| card.interactive(false));
         let copied = can_copy && self.copied.contains_key(&None);
-        let (hover_surface, hover_ink) = p.copy_hover();
+        let (hover_surface, hover_ink) = (p.tint_hover, p.tint_hover_ink);
         let copy = row()
             .id("copy-all")
             .group("copy-open-notes")
