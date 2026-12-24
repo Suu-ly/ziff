@@ -228,6 +228,7 @@ const CORE: &[Command] = &[
 pub(super) struct Registry {
     actions: BTreeMap<String, Command>,
     profile: &'static str,
+    cli_version: &'static str,
 }
 
 impl Registry {
@@ -250,6 +251,8 @@ impl Registry {
         Self {
             actions,
             profile: provider.map_or("standard", ReviewProvider::id),
+            cli_version: provider
+                .map_or(env!("CARGO_PKG_VERSION"), ReviewProvider::edition_version),
         }
     }
     fn resolve(&self, request: &Invocation) -> Result<Intent> {

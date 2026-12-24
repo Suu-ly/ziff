@@ -152,7 +152,7 @@ impl Registry {
             })
             .collect();
         Ok(json!({
-            "version":VERSION, "cli_version":env!("CARGO_PKG_VERSION"), "edition":self.profile,
+            "version":VERSION, "cli_version":self.cli_version, "edition":self.profile,
             "actions":actions, "options":{"-C":"checkout path", "--json":"JSON result"},
             "error_schema":schema::failure(), "recovery":RECOVERY
         }))
@@ -199,7 +199,7 @@ impl Registry {
 
     pub(crate) fn discovery(&self, tokens: &[String], json: bool) -> Result<Option<Value>> {
         if matches!(tokens, [flag] if matches!(flag.as_str(), "--version" | "-V")) {
-            let version = env!("CARGO_PKG_VERSION");
+            let version = self.cli_version;
             return Ok(Some(if json {
                 json!({"cli_version":version, "edition":self.profile, "version":VERSION})
             } else {

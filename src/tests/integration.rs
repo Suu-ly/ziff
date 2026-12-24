@@ -19,6 +19,10 @@ fn target(number: u64) -> Target {
 }
 
 impl ReviewProvider for Fixture {
+    fn edition_version(&self) -> &'static str {
+        "9.8.7"
+    }
+
     fn agent_actions(&self) -> &'static [AgentAction] {
         const ACTIONS: &[AgentAction] = &[AgentAction::open_review("mr open", "Open a fixture")];
         ACTIONS
@@ -417,8 +421,14 @@ fn provider_help_uses_qualified_names_and_describes_intermediate_replies() {
         repo: PathBuf::new(),
     };
     let registry = crate::agent::Registry::new(Some(&fixture));
+    let version = registry
+        .discovery(&["--version".into()], true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(version["cli_version"], fixture.edition_version());
     let tokens = ["fixture", "mr", "open", "--help"].map(str::to_owned);
     let catalog = registry.discovery(&tokens, true).unwrap().unwrap();
+    assert_eq!(catalog["cli_version"], version["cli_version"]);
     let action = &catalog["actions"][0];
     assert_eq!(action["name"], "fixture mr open");
     assert!(

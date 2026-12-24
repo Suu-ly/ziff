@@ -47,7 +47,6 @@ pub struct AppConfig {
 }
 
 pub fn run(config: AppConfig) {
-    let registry = agent::Registry::new(config.integration.as_ref().map(|i| i.provider.as_ref()));
     let mut args = std::env::args_os().skip(1).peekable();
     if let Some(first) = args.peek() {
         // LaunchServices may supply Finder or Cocoa arguments when starting the GUI.
@@ -59,9 +58,17 @@ pub fn run(config: AppConfig) {
             if flag == "--cli" {
                 args.next();
             }
+            let registry =
+                agent::Registry::new(config.integration.as_ref().map(|i| i.provider.as_ref()));
             std::process::exit(agent::run_cli(&registry, args));
         }
     }
+    run_gui(config);
+}
+
+/// Starts the viewer directly, preserving process arguments for integration startup hooks.
+pub fn run_gui(config: AppConfig) {
+    let registry = agent::Registry::new(config.integration.as_ref().map(|i| i.provider.as_ref()));
     let app = Application::new().with_assets(icons::TablerAssets);
     let (send, requests) = async_channel::unbounded();
     app.on_open_urls(move |urls| {

@@ -1,6 +1,11 @@
 //! Exercise the shipped launcher and executable without a checkout or running viewer.
 use serde_json::Value;
-use std::{fs, os::unix::fs::symlink, path::Path, process::Command};
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::Path,
+    process::Command,
+};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_ziff");
 
@@ -16,12 +21,14 @@ fn run(command: &Path, home: &Path, args: &[&str]) -> String {
 }
 
 #[test]
-fn installed_launcher_forwards_discovery_arguments_without_opening_a_viewer() {
+fn installed_launcher_discovers_commands_after_the_bundle_changes() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let macos = home.join("Applications/Ziff.app/Contents/MacOS");
     fs::create_dir_all(&macos).unwrap();
-    symlink(BINARY, macos.join("Ziff")).unwrap();
+    let executable = macos.join("Ziff");
+    fs::write(&executable, "#!/bin/sh\nprintf 'old build\\n'\n").unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
     let launcher = home.join("ziff");
     fs::copy(
         concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/ziff"),
@@ -29,6 +36,10 @@ fn installed_launcher_forwards_discovery_arguments_without_opening_a_viewer() {
     )
     .unwrap();
     let ziff = |args: &[&str]| run(&launcher, home, args);
+
+    assert_eq!(ziff(&["--version"]), "old build\n");
+    fs::remove_file(&executable).unwrap();
+    symlink(BINARY, executable).unwrap();
 
     let help = ziff(&["--help"]);
     assert!(help.contains("ziff actions --json"));

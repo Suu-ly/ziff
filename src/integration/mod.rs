@@ -96,6 +96,10 @@ pub trait ReviewProvider: Send + Sync {
     /// Stable, profile-safe identifier using ASCII letters, digits, dash or
     /// underscore. The standard profile name is reserved.
     fn id(&self) -> &'static str;
+    /// Version of the executable when the integration ships independently of Ziff.
+    fn edition_version(&self) -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
     /// Commands contributed to the installed CLI under this provider's ID.
     fn agent_actions(&self) -> &'static [AgentAction] {
         &[]
