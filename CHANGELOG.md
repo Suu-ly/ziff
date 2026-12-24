@@ -3,6 +3,7 @@
 ## 1.5.1 — 2026-12-24
 
 - If you replaced only `/Applications/Ziff.app`, Ziff offers to update the original system launcher once. Choose **Update CLI** and approve the macOS administrator prompt, or return to Settings later. The package already installs both files.
+- Settings hides **Update CLI** as soon as the launcher is current, including when another user updated it.
 - The CLI reports the version of the installed edition. Integrations can start the viewer directly with their own launch arguments.
 
 ## 1.5.0 — 2026-12-24

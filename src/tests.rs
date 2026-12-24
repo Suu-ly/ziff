@@ -5992,7 +5992,7 @@ fn symbol_hover_follows_the_pointer_and_revision(cx: &mut gpui::TestAppContext) 
 
 #[gpui::test]
 fn launcher_offer_is_once_with_retry_from_settings(cx: &mut gpui::TestAppContext) {
-    use crate::launcher::State;
+    use crate::launcher::{Check, State};
 
     let data = tempfile::tempdir().unwrap();
     let (view, w) = open_profile(data.path(), None, cx);
@@ -6001,13 +6001,21 @@ fn launcher_offer_is_once_with_retry_from_settings(cx: &mut gpui::TestAppContext
             view.update(cx, |v, cx| {
                 v.launcher.needs_update = if legacy { || true } else { || false };
                 v.launcher.migrate = || panic!("unexpected launcher migration");
-                v.check_launcher(window.window_handle(), data.path().to_owned(), cx);
+                v.check_launcher(
+                    window.window_handle(),
+                    Check::Startup(data.path().to_owned()),
+                    cx,
+                );
             });
         });
         w.run_until_parked();
     };
     check(w, false);
     assert!(!w.has_pending_prompt());
+    assert_eq!(
+        w.update(|_, cx| view.read(cx).launcher.state),
+        State::Hidden
+    );
     check(w, true);
     assert!(
         w.pending_prompt()
@@ -6038,15 +6046,63 @@ fn launcher_offer_is_once_with_retry_from_settings(cx: &mut gpui::TestAppContext
         w.simulate_prompt_answer("Update CLI");
         w.run_until_parked();
         w.update(|_, cx| {
-            let u = view.read(cx);
-            assert_eq!(
-                u.launcher.state,
-                if success {
-                    State::Updated
-                } else {
-                    State::Available
-                }
-            );
+            view.update(cx, |v, cx| {
+                assert_eq!(v.launcher_row(v.colors, cx).is_none(), success);
+                assert_eq!(
+                    v.launcher.state,
+                    if success {
+                        State::Hidden
+                    } else {
+                        State::Available
+                    }
+                );
+            });
         });
     }
+    check(w, false);
+    assert!(!w.has_pending_prompt());
+    assert_eq!(
+        w.update(|_, cx| view.read(cx).launcher.state),
+        State::Hidden
+    );
+}
+
+#[gpui::test]
+fn settings_rechecks_a_launcher_updated_outside_ziff(cx: &mut gpui::TestAppContext) {
+    use crate::launcher::State;
+    use crate::viewer::Page;
+
+    let data = tempfile::tempdir().unwrap();
+    let (view, w) = open_profile(data.path(), None, cx);
+    w.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.launcher.state = State::Available;
+            v.launcher.needs_update = || false;
+            v.launcher.migrate = || panic!("current CLI must not be replaced");
+            v.open_panel(Page::Settings, window, cx);
+        });
+    });
+    w.run_until_parked();
+    assert_eq!(
+        w.update(|_, cx| view.read(cx).launcher.state),
+        State::Hidden
+    );
+    assert!(!w.has_pending_prompt());
+
+    // If the launcher changed while Settings was open, a stale click must also be harmless.
+    w.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.launcher.state = State::Available;
+            cx.notify();
+        })
+    });
+    finish_transition(w, crate::motion::PANEL_DURATION);
+    let button = w.debug_bounds("Update CLI").unwrap();
+    w.simulate_click(button.center(), Default::default());
+    w.run_until_parked();
+    assert!(!w.has_pending_prompt());
+    assert_eq!(
+        w.update(|_, cx| view.read(cx).launcher.state),
+        State::Hidden
+    );
 }

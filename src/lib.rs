@@ -130,7 +130,11 @@ pub fn run_gui(config: AppConfig) {
             let viewer = owner.downgrade();
             integration::on_first_frame(cx, move |window, cx| {
                 let _ = viewer.update(cx, |v, cx| {
-                    v.check_launcher(window.window_handle(), store::support(), cx);
+                    v.check_launcher(
+                        window.window_handle(),
+                        launcher::Check::Startup(store::support()),
+                        cx,
+                    );
                 });
             });
         }

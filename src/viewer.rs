@@ -539,6 +539,8 @@ impl Viewer {
             if !w.is_window_active() {
                 v.selection_drag = None;
                 v.finish_tab_cycle(cx);
+            } else if v.page == Page::Settings {
+                v.check_launcher(w.window_handle(), crate::launcher::Check::Refresh, cx);
             }
             cx.notify();
         }));
@@ -1948,6 +1950,9 @@ impl Viewer {
         }
         self.hovered_font = None;
         self.server_notices.reveal = None;
+        if page == Page::Settings {
+            self.check_launcher(w.window_handle(), crate::launcher::Check::Refresh, cx);
+        }
         if page == Page::Settings
             && self
                 .integration

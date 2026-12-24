@@ -41,7 +41,25 @@ pub(crate) enum State {
     Available,
     Prompting,
     Installing,
-    Updated,
+}
+
+pub(crate) enum Check {
+    Startup(PathBuf),
+    Refresh,
+    Request,
+}
+
+impl Check {
+    fn resolve(self, needs_update: fn() -> bool) -> State {
+        if !needs_update() {
+            return State::Hidden;
+        }
+        match self {
+            Self::Startup(support) if first_offer(&support) => State::Prompting,
+            Self::Request => State::Prompting,
+            _ => State::Available,
+        }
+    }
 }
 
 // Declining the prompt leaves Settings available across launches and updates.
@@ -54,21 +72,26 @@ impl Viewer {
     pub(crate) fn check_launcher(
         &self,
         window: AnyWindowHandle,
-        support: PathBuf,
+        check: Check,
         cx: &mut Context<Self>,
     ) {
+        let previous = self.launcher.state;
+        if previous != State::Available && !matches!(check, Check::Startup(_)) {
+            return;
+        }
         let needs_update = self.launcher.needs_update;
         cx.spawn(async move |this, cx| {
-            let Some(offer) = cx
-                .background_spawn(async move { needs_update().then(|| first_offer(&support)) })
-                .await
-            else {
-                return;
-            };
+            let next = cx
+                .background_spawn(async move { check.resolve(needs_update) })
+                .await;
             let _ = window.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |u, cx| {
-                    u.set_launcher(State::Available, cx);
-                    if offer {
+                    // A delayed check must not restore a button after installation.
+                    if u.launcher.state != previous {
+                        return;
+                    }
+                    u.set_launcher(next, cx);
+                    if next == State::Prompting {
                         u.offer_launcher(window, cx);
                     }
                 });
@@ -78,11 +101,8 @@ impl Viewer {
     }
 
     fn offer_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.launcher.state != State::Available {
-            return;
-        }
-        self.set_launcher(State::Prompting, cx);
         let migrate = self.launcher.migrate;
+        let needs_update = self.launcher.needs_update;
         let answer = window.prompt(
             PromptLevel::Info,
             "Enable the new ziff commands?",
@@ -91,26 +111,31 @@ impl Viewer {
             cx,
         );
         cx.spawn(async move |this, cx| {
-            if !matches!(answer.await, Ok(0)) {
-                let _ = this.update(cx, |u, cx| u.set_launcher(State::Available, cx));
-                return;
-            }
-            if this
-                .update(cx, |u, cx| u.set_launcher(State::Installing, cx))
-                .is_err()
+            let approved = matches!(answer.await, Ok(0));
+            if approved
+                && this
+                    .update(cx, |u, cx| u.set_launcher(State::Installing, cx))
+                    .is_err()
             {
                 return;
             }
-            let success = cx.background_spawn(async move { migrate() }).await;
+            let still_needed = cx
+                .background_spawn(async move {
+                    let installed = approved && migrate();
+                    !installed && needs_update()
+                })
+                .await;
             let _ = this.update(cx, |u, cx| {
-                if success {
-                    u.set_launcher(State::Updated, cx);
-                } else {
+                if still_needed {
                     u.set_launcher(State::Available, cx);
-                    u.warn(
-                        "CLI unchanged. Retry in Settings or ask your administrator.",
-                        cx,
-                    );
+                    if approved {
+                        u.warn(
+                            "CLI unchanged. Retry in Settings or ask your administrator.",
+                            cx,
+                        );
+                    }
+                } else {
+                    u.set_launcher(State::Hidden, cx);
                 }
             });
         })
@@ -118,8 +143,10 @@ impl Viewer {
     }
 
     fn set_launcher(&mut self, state: State, cx: &mut Context<Self>) {
-        self.launcher.state = state;
-        cx.notify();
+        if self.launcher.state != state {
+            self.launcher.state = state;
+            cx.notify();
+        }
     }
 
     pub(crate) fn launcher_row(&self, p: Palette, cx: &Context<Self>) -> Option<Div> {
@@ -128,7 +155,6 @@ impl Viewer {
             State::Hidden => return None,
             State::Available | State::Prompting => "Command-line launcher",
             State::Installing => "Updating CLI…",
-            State::Updated => "CLI updated",
         };
         let row = row()
             .w_full()
@@ -148,7 +174,7 @@ impl Viewer {
                 )
                 .on_click(cx.listener(|view, _, window, cx| {
                     cx.stop_propagation();
-                    view.offer_launcher(window, cx);
+                    view.check_launcher(window.window_handle(), Check::Request, cx);
                 })),
             ),
             State::Installing => row.child(spinner(p.dim, 16)),
