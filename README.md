@@ -6,6 +6,16 @@ A native macOS branch review app. Open `dist/Ziff.app` in Finder, then use the t
 
 ## Review
 
+### Review groups
+
+In **Diff**, right-click a changed file, its diff, or a folder and choose **Add to group → New group**. Type a name and press Enter. The first group adds tabs beside **Diff / File**. Select a tab to limit the sidebar, diff, Find and Quick Open to that group. Your filters still apply. The tab shortcuts below work in both views, with separate histories.
+
+Each file belongs to one group. **Add to group** moves it and keeps you on the current tab. Adding a folder moves all its changed files, including filtered files and files from other groups. **Remove from group** returns files to **Unassigned**. On a folder, it affects only the active group, including its filtered files.
+
+**Unassigned** stays available even when empty. Closing a named group asks for confirmation and returns its files to Unassigned. The tabs disappear when you close the last named group. Ziff saves groups locally for each merge request and separately for each repository and branch pair.
+
+### Review controls
+
 Transient warnings stack in the lower-right corner. Each lasts eight seconds. Hover over one to pause its timer. Repeating the same warning resets its timer in place.
 
 - Press **⌘D** or use the **Diff / File** switcher to browse the selected source commit and return to the diff. Click a file in the File sidebar to preview it immediately. The preview tab has an *italic* filename. Previewing another file replaces that tab, even if a permanent tab is active. Double-click the file or its tab to keep it open. Shift-click and **⌘P** open permanent tabs. Selecting an open file reuses its tab. **⌘P** searches all tracked paths and **⌘F** searches the active file. Use **⌘W** to close the active tab. Press **⌘⇧T** to reopen the last tab you closed, including a preview. It returns as a permanent tab in its original position with its scroll position, selection and SVG mode restored. Any current preview stays open. Repeat to reopen up to 50 tabs from the same source revision. Closing the last tab leaves File view empty, including when it was a preview. Press **⌘W** with no tabs to return to Diff. **⌘D** preserves all tabs, including the preview. Both file trees center an automatically selected file only when it falls partly or completely outside the visible area. Line blame and the source worktree appear together in the lower-right corner in both views. Lines introduced by local edits show **Uncommitted changes**. Switching back restores the diff and any unfinished review note.
@@ -91,6 +101,28 @@ Use the `review` string from the successful comparison as `review_id`. An open c
 Git-style shortcuts accept `ziff main...topic` for a merge-base comparison and `ziff main..topic` or `ziff main topic` for a direct comparison. An omitted side means `HEAD`. `ziff main` compares `main` directly to `HEAD`. Use `ziff ./path` to open a checkout, `-C DIR` to set the working directory and `--` before a revision named like a command.
 
 Notes are local. Choose `source` or `base` and the repository-relative path on that side, including the old name for a rename on the base side. Lines are one-based and inclusive. Omit `--columns` for whole lines. Otherwise use one-based UTF-16 columns from the first line to the exclusive end on the last. Only ranges selectable in the diff are valid. A `saved` result confirms the write. Errors return a nonzero exit code and `error.code` and `error.message` with `--json`.
+
+### Organize the current review
+
+With Ziff running, read `review` from `ziff status --json`. Use it as `review_id` below. **Group list** includes every changed file, even when filtered. Follow each non-null `next_cursor` with `--cursor "$next_cursor"` to collect the remaining files and groups. A null `group_id` means Unassigned.
+
+```sh
+ziff group list --review "$review_id" --json
+
+# Set version to the number returned by group list.
+ziff group apply --review "$review_id" --if-version "$version" --plan - --json <<'JSON'
+{
+  "groups": [
+    {"name": "Payments", "files": ["src/payment.ts", "src/receipt.ts"]},
+    {"name": "API", "files": ["src/router.ts"]}
+  ]
+}
+JSON
+```
+
+Use `name` to create a group or an existing group's numeric `id` to add files to it. For example, `{"groups":[{"id":2,"files":[0,"src/api.ts"]}]}` moves file ID 0 and the named path into group 2. Use the exact paths or file IDs from the listing. Each file may appear once. Omitted files keep their assignments.
+
+Ziff validates and saves the entire batch together. A stale review or grouping version rejects the batch. Read the current status and groups again before retrying. A successful response includes the new version and the totals for named groups and assigned files.
 
 ## Building an integration
 

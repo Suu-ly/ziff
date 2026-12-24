@@ -46,7 +46,7 @@ impl HoverFrame {
 
 impl Viewer {
     pub(super) fn hover_card(&self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.colors;
+        let p = self.colors.for_menu();
         let entrance = self.entrance(("hover-entry", self.hover.generation as usize), w, cx);
         let inset = hover_docs::content_inset(w) * 2.;
         let max_width = (self
@@ -85,11 +85,11 @@ impl Viewer {
             .h(extent.height * entrance.scale)
             .overflow_hidden()
             .rounded(dp(12.))
-            .bg(rgb(p.bg))
+            .bg(rgb(if p.dark { p.layer } else { p.bg }))
             .border(px(entrance.scale))
             .border_color(rgb(p.border))
             .text_color(rgb(p.code_text))
-            .shadow_lg()
+            .shadow(Elevation::Menu.shadows(self.state.zoom))
             .occlude()
             .on_mouse_move(cx.listener(move |v, event: &MouseMoveEvent, _, _| {
                 if v.hover.generation == generation {
@@ -121,7 +121,7 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = self.colors;
+        let p = self.colors.for_dialog();
         let generation = self.hover.generation;
         let scroll = w
             .use_keyed_state(
@@ -132,7 +132,7 @@ impl Viewer {
             .read(cx)
             .clone();
         let entrance = self.entrance(("definitions-entry", self.hover.generation as usize), w, cx);
-        let list = popup_surface("definition-picker", p)
+        let list = popup_surface("definition-picker", p, self.state.zoom)
             .debug_selector(|| "Definition choices".into())
             .relative()
             .w(dp(380.))

@@ -4,6 +4,8 @@ mod deprecations;
 mod external;
 mod files;
 mod find;
+mod groups;
+pub(crate) use groups::GroupDialog;
 mod highlighting;
 mod hover;
 mod loading;
@@ -170,6 +172,9 @@ pub struct Viewer {
     file_destination: Option<FileDestination>,
     pub(crate) workspace: workspace::WorkspaceTransition,
     pub(crate) file_tabs: Entity<FileTabStrip>,
+    pub(crate) group_tabs: Entity<FileTabStrip>,
+    pub(crate) groups: groups::GroupView,
+    pub(crate) group_dialog: Option<Rc<GroupDialog>>,
     pub ui: Inputs,
     pub field_edits: HashMap<EntityId, crate::edit_menu::FieldEdits>,
     pub page: Page,
@@ -477,6 +482,7 @@ impl Viewer {
                     }
                     let value = input.read(cx).value().to_string();
                     match field {
+                        Field::Quick if this.group_dialog.is_some() => this.clear_group_error(),
                         Field::Quick => match this.picker.as_mut() {
                             Some(p) if p.kind == PickerKind::External => {
                                 if this.review_load.is_some() {
@@ -520,7 +526,11 @@ impl Viewer {
         }));
         // GPUI reports an empty focus path when the focused control is unmounted.
         subscriptions.push(cx.on_focus_lost(window, |v: &mut Self, w, _| {
-            if v.picker.is_none() && v.shortcut_panel.is_none() && v.diff_menu.is_none() {
+            if v.picker.is_none()
+                && v.shortcut_panel.is_none()
+                && v.diff_menu.is_none()
+                && v.group_dialog.is_none()
+            {
                 w.focus(&v.focus);
             }
         }));
@@ -548,6 +558,8 @@ impl Viewer {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let colors = Palette::with_colors(&state.theme, dark, state.interface_colors);
+        let group_tabs = cx.new(|cx| FileTabStrip::new(colors, cx));
+        subscriptions.push(cx.subscribe_in(&group_tabs, window, Self::on_group_tab));
         let file_tabs = cx.new(|cx| FileTabStrip::new(colors, cx));
         subscriptions.push(cx.subscribe_in(&file_tabs, window, Self::on_tab_event));
         let animation_switches = crate::store::Animation::ALL
@@ -591,6 +603,9 @@ impl Viewer {
             file_destination: None,
             workspace: Default::default(),
             file_tabs,
+            group_tabs,
+            groups: Default::default(),
+            group_dialog: None,
             ui,
             field_edits,
             page: Page::Review,
@@ -783,6 +798,8 @@ impl Viewer {
         t.popover = rgb(p.panel).into();
         t.popover_foreground = rgb(p.text).into();
         self.file_tabs.update(cx, |tabs, cx| tabs.set_colors(p, cx));
+        self.group_tabs
+            .update(cx, |tabs, cx| tabs.set_colors(p, cx));
         cx.notify();
     }
     pub fn select_color(
@@ -919,6 +936,7 @@ impl Viewer {
         self.invalidate_document();
         self.file_destination = None;
         self.review_load = None;
+        self.group_dialog = None;
         self.picker = None;
         for motion in &mut self.segment_motion {
             motion.set(false);
@@ -1136,6 +1154,7 @@ impl Viewer {
         self.hover.accept_revision(&review);
         self.previews.reset(&self.review, &review);
         let previous = std::mem::replace(&mut self.review, review);
+        let groups_changed = self.load_groups(cx);
         let tables = self.syntax.reset(self.review.files.len());
         cx.background_spawn(async move { drop((previous, tables)) })
             .detach();
@@ -1187,7 +1206,7 @@ impl Viewer {
             self.active_file = self.shown.first().copied();
         }
         // Switching revisions in the same repository changes no stored preference.
-        if self.saved_repo != self.state.repo {
+        if groups_changed || self.saved_repo != self.state.repo {
             self.save();
         }
     }
@@ -1251,8 +1270,13 @@ impl Viewer {
     fn apply_filter(&mut self, filter: Filter, change: FilterChange, cx: &mut Context<Self>) {
         self.reset_reveals();
         self.filter_incoming(&filter);
-        (self.shown, self.hidden_indentation) =
-            loading::filtered_files(&self.review, &self.reviewed, &self.state, &filter);
+        (self.shown, self.hidden_indentation) = loading::filtered_files(
+            &self.review,
+            &self.reviewed,
+            &self.state,
+            &filter,
+            &self.groups.filter,
+        );
         if !self.files.enabled {
             self.selected_diff = None;
             self.selection = None;
@@ -1279,7 +1303,7 @@ impl Viewer {
 
     fn display_filtered(&mut self, change: FilterChange, cx: &mut Context<Self>) {
         self.sync_draft_reveal(change);
-        if let Some((file, first, last)) = self.inline_draft {
+        if let Some((file, first, last)) = self.visible_inline_draft() {
             self.reveal_original(file, first..last + 1);
         }
         self.rebuild();
@@ -1659,6 +1683,7 @@ impl Viewer {
         let Some(anchor @ (file, first, last)) = self.anchors.get(index).copied().flatten() else {
             return;
         };
+        self.follow_note_group(file, cx);
         // Explicit navigation takes ownership even when the draft already revealed this file.
         self.draft_reveal = None;
         let previous = self.note_file.replace(file);
@@ -2142,6 +2167,13 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.inline_draft.is_some() && self.visible_inline_draft().is_none() {
+            self.warn(
+                "Save or cancel the unfinished note in the other group first.",
+                cx,
+            );
+            return;
+        }
         if anchor.is_none() {
             self.open_panel(Page::Notes, w, cx);
         } else if self.page != Page::Review && !self.dock_panel(w) {

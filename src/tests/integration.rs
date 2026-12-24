@@ -163,7 +163,7 @@ impl IntegrationUi for TestUi {
     }
 }
 
-fn fixture(path: &Path) -> Option<Integration> {
+pub(super) fn fixture(path: &Path) -> Option<Integration> {
     Some(Integration {
         provider: Arc::new(Fixture {
             legacy_owner: false,
@@ -464,7 +464,7 @@ fn agent_disambiguates_external_reviews_and_keeps_notes_local(cx: &mut gpui::Tes
     );
 }
 
-fn remote_review_checkout() -> (tempfile::TempDir, tempfile::TempDir) {
+pub(super) fn remote_review_checkout() -> (tempfile::TempDir, tempfile::TempDir) {
     let upstream = panels::comparison(1);
     let origin = upstream.path();
     run(origin, &["branch", "remote-topic", "topic"]);

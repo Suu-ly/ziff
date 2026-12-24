@@ -19,6 +19,7 @@ pub(crate) struct IncomingTree {
     pub hidden_indentation: bool,
     pub paths: ReviewPaths,
     stage: TreeStage,
+    group_filter: groups::GroupFilter,
 }
 
 pub(super) fn review_paths(review: &Review) -> ReviewPaths {
@@ -34,6 +35,7 @@ pub(super) fn filtered_files(
     reviewed: &HashSet<usize>,
     state: &State,
     filter: &Filter,
+    group: &groups::GroupFilter,
 ) -> (Vec<usize>, bool) {
     let mut hidden_indentation = false;
     let shown = review
@@ -41,7 +43,10 @@ pub(super) fn filtered_files(
         .iter()
         .enumerate()
         .filter_map(|(i, file)| {
-            if !filter.accepts(&file.path) || (!state.show_reviewed && reviewed.contains(&i)) {
+            if !group.includes(i)
+                || !filter.accepts(&file.path)
+                || (!state.show_reviewed && reviewed.contains(&i))
+            {
                 return None;
             }
             if !state.show_whitespace {
@@ -69,7 +74,8 @@ impl IncomingTree {
             return;
         }
         let reviewed = state.reviewed.matching(&self.review);
-        let (shown, hidden) = filtered_files(&self.review, &reviewed, state, filter);
+        let (shown, hidden) =
+            filtered_files(&self.review, &reviewed, state, filter, &self.group_filter);
         self.hidden_indentation = hidden;
         self.selected = self.selected.filter(|i| shown.binary_search(i).is_ok());
         self.tree.show_whitespace = state.show_whitespace;
@@ -96,6 +102,7 @@ impl Viewer {
             return;
         };
         let mut incoming = IncomingTree {
+            group_filter: self.groups.preview(&self.state, &review),
             paths: review_paths(&review),
             snapshot: None,
             tree: if self.same_branches(&review) {

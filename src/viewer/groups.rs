@@ -1,0 +1,373 @@
+use super::*;
+use crate::{
+    groups::{Assignment, Groups, Removal, Scope, Subject, UNASSIGNED},
+    interface::file_tabs::{TabAction, TabEvent},
+    shortcuts::FileTabCommand,
+};
+use anyhow::{Result, ensure};
+
+#[derive(Default)]
+pub(super) struct GroupFilter {
+    owners: Vec<usize>,
+    active: usize,
+}
+
+impl GroupFilter {
+    pub fn includes(&self, index: usize) -> bool {
+        self.owner(index) == self.active
+    }
+    fn owner(&self, index: usize) -> usize {
+        self.owners.get(index).copied().unwrap_or(UNASSIGNED)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct GroupView {
+    scope: Option<Scope>,
+    pub data: Groups,
+    pub(super) filter: GroupFilter,
+    recent: Vec<usize>,
+    cycling: bool,
+    pub version: u64,
+}
+
+impl GroupView {
+    pub fn active(&self) -> usize {
+        self.filter.active
+    }
+    pub fn visible(&self) -> bool {
+        !self.data.named.is_empty()
+    }
+    pub fn owner(&self, file: usize) -> usize {
+        self.filter.owner(file)
+    }
+    pub fn assigned_count(&self) -> usize {
+        self.filter
+            .owners
+            .iter()
+            .filter(|&&id| id != UNASSIGNED)
+            .count()
+    }
+    pub fn empty(&self) -> bool {
+        self.visible() && !self.filter.owners.contains(&self.active())
+    }
+
+    fn load_filter(&self, scope: &Scope, data: &Groups, review: &Review) -> GroupFilter {
+        let active =
+            if self.scope.as_ref() == Some(scope) && data.ids().any(|id| id == self.active()) {
+                self.active()
+            } else {
+                UNASSIGNED
+            };
+        GroupFilter {
+            owners: data.membership(review),
+            active,
+        }
+    }
+
+    pub(super) fn preview(&self, state: &State, review: &Review) -> GroupFilter {
+        let scope = Scope::for_review(review, None);
+        let mut data = state.groups.load(&scope);
+        data.reconcile(review);
+        self.load_filter(&scope, &data, review)
+    }
+
+    fn visit(&mut self, id: usize) {
+        self.cycling = false;
+        self.recent.retain(|&other| other != id);
+        self.recent.insert(0, id);
+    }
+
+    pub(super) fn finish_cycle(&mut self) {
+        if self.cycling {
+            self.visit(self.active());
+        }
+    }
+
+    fn install(&mut self, scope: Scope, data: Groups, review: &Review) {
+        if self.scope.as_ref() != Some(&scope) {
+            self.recent.clear();
+        }
+        self.filter = self.load_filter(&scope, &data, review);
+        self.data = data;
+        self.scope = Some(scope);
+        let mut missing: HashSet<_> = self.data.ids().collect();
+        self.recent.retain(|id| missing.remove(id));
+        self.recent
+            .extend(self.data.ids().filter(|id| missing.contains(id)));
+        self.visit(self.active());
+        self.version += 1;
+    }
+
+    fn index(&self) -> usize {
+        self.data
+            .ids()
+            .position(|id| id == self.active())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum GroupDialog {
+    Create {
+        subject: Subject,
+        error: Option<String>,
+    },
+    Close(usize),
+}
+
+impl Viewer {
+    pub(crate) fn groups_ready(&self) -> bool {
+        !self.review.head.is_empty()
+            && self.pending.is_none()
+            && self.review_load.is_none()
+            && self.incoming.is_none()
+    }
+
+    pub(super) fn load_groups(&mut self, cx: &mut Context<Self>) -> bool {
+        let scope = Scope::for_review(&self.review, self.session.as_ref());
+        let mut data = self.state.groups.load(&scope);
+        let changed = data.reconcile(&self.review);
+        if changed {
+            self.state.groups.replace(&scope, data.clone());
+        }
+        self.groups.install(scope, data, &self.review);
+        self.sync_group_tabs(cx);
+        changed
+    }
+
+    fn sync_group_tabs(&mut self, cx: &mut Context<Self>) {
+        self.group_tabs.update(cx, |tabs, cx| {
+            tabs.set_groups(
+                &self.groups.data,
+                self.groups.index(),
+                self.groups.version,
+                cx,
+            )
+        });
+    }
+
+    // The same transaction handles menus and agent batches. Only publish new
+    // membership and advance the version after the profile is safely on disk.
+    pub(super) fn save_groups(&mut self, next: Groups, cx: &mut Context<Self>) -> Result<()> {
+        ensure!(
+            self.groups_ready(),
+            "Wait for the comparison to finish loading."
+        );
+        if next == self.groups.data {
+            return Ok(());
+        }
+        let scope = self.groups.scope.clone().expect("mounted comparison");
+        let previous = self.state.groups.replace(&scope, next.clone());
+        if let Err(e) = self.persist() {
+            self.state.groups.replace(&scope, previous);
+            return Err(e);
+        }
+        let old = self.groups.active();
+        self.groups.install(scope, next, &self.review);
+        self.sync_group_tabs(cx);
+        self.refresh_group(old != self.groups.active(), cx);
+        Ok(())
+    }
+
+    fn refresh_group(&mut self, switched: bool, cx: &mut Context<Self>) {
+        let previous = self.active_file;
+        self.refilter(cx);
+        if !switched && previous.is_some_and(|i| self.shown.binary_search(&i).is_ok()) {
+            return;
+        }
+        let wanted = if switched {
+            0
+        } else {
+            previous.unwrap_or_default()
+        };
+        let pos = self.shown.partition_point(|&i| i < wanted);
+        self.active_file = self.shown.get(pos).or_else(|| self.shown.last()).copied();
+        if let Some(i) = self.active_file {
+            self.tree.reveal(i, &self.review.files[i].path);
+            let header = self.rows.partition_point(|row| row.file() < i);
+            self.scroll.scroll_to(ListOffset {
+                item_ix: header,
+                offset_in_item: px(0.),
+            });
+        }
+    }
+
+    pub(crate) fn assign_group(&mut self, subject: Subject, to: usize, cx: &mut Context<Self>) {
+        let mut next = self.groups.data.clone();
+        let files = subject.files(&self.review);
+        if to == UNASSIGNED {
+            next.remove(
+                &self.review,
+                Removal {
+                    from: self.groups.active(),
+                    files: &files,
+                },
+            );
+        } else if let Err(e) = next.assign(&self.review, Assignment { files: &files, to }) {
+            self.warn(e.to_string(), cx);
+            return;
+        }
+        if let Err(e) = self.save_groups(next, cx) {
+            self.warn(e.to_string(), cx)
+        }
+    }
+
+    pub(crate) fn open_group_dialog(
+        &mut self,
+        dialog: GroupDialog,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.groups_ready() || self.files.enabled {
+            return;
+        }
+        self.dismiss_picker(w, cx);
+        self.dismiss_diff_menu(w, cx);
+        self.hover.reset();
+        self.cancel_definition();
+        self.open_swatches = None;
+        if matches!(dialog, GroupDialog::Create { .. }) {
+            self.set_field(self.ui.quick.clone(), "", w, cx);
+            self.ui.quick.update(cx, |input, cx| input.focus(w, cx));
+        } else {
+            w.focus(&self.focus);
+        }
+        self.group_dialog = Some(Rc::new(dialog));
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_group_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.group_dialog.take().is_some() {
+            w.focus(&self.focus);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_group_error(&mut self) {
+        if let Some(dialog) = &mut self.group_dialog
+            && matches!(dialog.as_ref(), GroupDialog::Create { error: Some(_), .. })
+            && let GroupDialog::Create { error, .. } = Rc::make_mut(dialog)
+        {
+            *error = None;
+        }
+    }
+
+    fn dialog_result(&self, cx: &App) -> Result<Groups> {
+        let mut next = self.groups.data.clone();
+        match self.group_dialog.as_deref().expect("open group dialog") {
+            GroupDialog::Create { subject, .. } => {
+                let to = next.create(&self.ui.quick.read(cx).value())?;
+                next.assign(
+                    &self.review,
+                    Assignment {
+                        to,
+                        files: &subject.files(&self.review),
+                    },
+                )?;
+            }
+            GroupDialog::Close(id) => next.close(*id),
+        }
+        Ok(next)
+    }
+
+    pub(crate) fn confirm_group(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.group_dialog.is_none() {
+            return;
+        }
+        match self
+            .dialog_result(cx)
+            .and_then(|next| self.save_groups(next, cx))
+        {
+            Ok(()) => self.dismiss_group_dialog(w, cx),
+            Err(e) => {
+                if let Some(dialog) = &mut self.group_dialog
+                    && let GroupDialog::Create { error, .. } = Rc::make_mut(dialog)
+                {
+                    *error = Some(e.to_string());
+                    cx.notify();
+                } else {
+                    self.warn(e.to_string(), cx);
+                }
+            }
+        }
+    }
+
+    fn select_group(&mut self, id: usize, cx: &mut Context<Self>) {
+        if id == self.groups.active() {
+            return;
+        }
+        self.groups.filter.active = id;
+        self.group_tabs
+            .update(cx, |tabs, cx| tabs.activate(Some(self.groups.index()), cx));
+        self.refresh_group(true, cx);
+    }
+
+    pub(super) fn follow_note_group(&mut self, file: usize, cx: &mut Context<Self>) {
+        let id = self.groups.owner(file);
+        if id != self.groups.active() {
+            self.groups.visit(id);
+            self.select_group(id, cx);
+        }
+    }
+
+    pub(super) fn on_group_tab(
+        &mut self,
+        _: &Entity<FileTabStrip>,
+        event: &TabEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.files.enabled
+            || !self.groups_ready()
+            || self.group_dialog.is_some()
+            || event.activation != self.groups.version
+        {
+            return;
+        }
+        match event.action {
+            TabAction::Activate(id) | TabAction::Promote(id) => {
+                self.groups.visit(id.0);
+                self.select_group(id.0, cx);
+                w.focus(&self.focus);
+            }
+            TabAction::Close(id) if id.0 != UNASSIGNED => {
+                self.open_group_dialog(GroupDialog::Close(id.0), w, cx)
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn group_tab_command(
+        &mut self,
+        cmd: &FileTabCommand,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use FileTabCommand::*;
+        w.focus(&self.focus);
+        let count = self.groups.data.named.len() + 1;
+        let index = self.groups.index();
+        let next = match *cmd {
+            Cycle(dir) if self.state.cycle_recent_tabs => {
+                let order = &self.groups.recent;
+                let Some(i) = order.iter().position(|id| *id == self.groups.active()) else {
+                    return;
+                };
+                let id = order[dir.step(i, order.len())];
+                self.groups.cycling = true;
+                self.select_group(id, cx);
+                return;
+            }
+            Adjacent(dir) | Cycle(dir) => dir.step(index, count),
+            Last => count - 1,
+            Position(i) if i < count => i,
+            _ => return,
+        };
+        let Some(id) = self.groups.data.ids().nth(next) else {
+            return;
+        };
+        self.groups.visit(id);
+        self.select_group(id, cx);
+    }
+}

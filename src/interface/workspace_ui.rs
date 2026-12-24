@@ -153,7 +153,7 @@ impl Viewer {
                         .bottom_0()
                         .occlude()
                         .bg(rgb(self.colors.panel))
-                        .shadow_md()
+                        .shadow(Elevation::Menu.shadows(self.state.zoom))
                 })
                 .h_full()
                 .min_w_0()

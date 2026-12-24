@@ -18,14 +18,21 @@ pub(crate) enum TabAction {
     Close(TabId),
 }
 
+enum TabIcon {
+    File {
+        light: ImageSource,
+        dark: ImageSource,
+    },
+    Group,
+}
+
 struct TabHeader {
     id: TabId,
     focus: FocusHandle,
     name: SharedString,
     hint: SharedString,
     group: SharedString,
-    light_icon: ImageSource,
-    dark_icon: ImageSource,
+    icon: TabIcon,
 }
 
 impl TabHeader {
@@ -34,8 +41,10 @@ impl TabHeader {
         Self {
             id: tab.id,
             focus: tab.focus.clone(),
-            light_icon: file_icons::image_source(file_icons::filename_icon(&name, false)),
-            dark_icon: file_icons::image_source(file_icons::filename_icon(&name, true)),
+            icon: TabIcon::File {
+                light: file_icons::image_source(file_icons::filename_icon(&name, false)),
+                dark: file_icons::image_source(file_icons::filename_icon(&name, true)),
+            },
             name: name.into_owned().into(),
             hint: tab.path.display().to_string().into(),
             group: format!("tab-{}", tab.id.0).into(),
@@ -99,6 +108,31 @@ impl FileTabStrip {
         }));
         self.preview = files.preview_tab;
         self.activate(files.active, cx);
+    }
+
+    pub(crate) fn set_groups(
+        &mut self,
+        groups: &crate::groups::Groups,
+        index: usize,
+        version: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.activation = version;
+        self.tabs.clear();
+        if !groups.named.is_empty() {
+            let headers =
+                std::iter::once((crate::groups::UNASSIGNED, crate::groups::UNASSIGNED_NAME))
+                    .chain(groups.named.iter().map(|g| (g.id, g.name.as_str())));
+            self.tabs.extend(headers.map(|(id, name)| TabHeader {
+                id: TabId(id),
+                name: name.to_owned().into(),
+                hint: name.to_owned().into(),
+                focus: cx.focus_handle(),
+                group: format!("group-tab-{id}").into(),
+                icon: TabIcon::Group,
+            }));
+        }
+        self.activate((!self.tabs.is_empty()).then_some(index), cx);
     }
 
     pub(crate) fn activate(&mut self, active: Option<usize>, cx: &mut Context<Self>) {
@@ -214,11 +248,15 @@ impl FileTabStrip {
         let hint = tab.hint.clone();
         let p = self.colors;
         let focused = tab.focus.contains_focused(w, cx);
-        let icon = if p.dark {
-            &tab.dark_icon
-        } else {
-            &tab.light_icon
+        let icon = match &tab.icon {
+            TabIcon::File { light, dark } => img(if p.dark { dark.clone() } else { light.clone() })
+                .size(dp(12.))
+                .flex_shrink_0()
+                .debug_selector(|| format!("tab-icon-{}", tab.hint))
+                .into_any_element(),
+            TabIcon::Group => group_dot(id.0, p).into_any_element(),
         };
+        let closable = !matches!(tab.icon, TabIcon::Group) || id.0 != crate::groups::UNASSIGNED;
         let close = control(("close-tab", id.0), false, p)
             .size(dp(18.))
             .when(!active && !focused, |s| s.invisible())
@@ -249,14 +287,9 @@ impl FileTabStrip {
             .flex_shrink_0()
             .when(active, |s| s.bg(rgb(p.layer)))
             .cursor_pointer()
-            .child(
-                img(icon.clone())
-                    .size(dp(12.))
-                    .flex_shrink_0()
-                    .debug_selector(|| format!("tab-icon-{}", tab.hint)),
-            )
+            .child(icon)
             .child(self.tab_label(tab))
-            .child(close)
+            .when(closable, |r| r.child(close))
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx))
             .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
                 let action = if event.click_count() > 1 {
@@ -266,5 +299,43 @@ impl FileTabStrip {
                 };
                 cx.emit(TabEvent { activation, action });
             }))
+    }
+}
+
+fn group_color(id: usize, p: Palette) -> u32 {
+    let palette = if p.dark {
+        [0x74adff, 0xd2a2ff, 0x51c9a4, 0xffb564, 0xf588ae, 0x70cfde]
+    } else {
+        [0x3474d4, 0x9857ce, 0x149475, 0xd07818, 0xd64d80, 0x1488a4]
+    };
+    if id == crate::groups::UNASSIGNED {
+        p.dim
+    } else {
+        palette[(id - 1) % palette.len()]
+    }
+}
+
+pub(super) fn group_dot(id: usize, p: Palette) -> Div {
+    let color = group_color(id, p);
+    row()
+        .size(dp(12.))
+        .flex_shrink_0()
+        .justify_center()
+        .child(div().size(dp(9.)).rounded_full().bg(rgb(color)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Palette, group_color};
+    #[test]
+    fn group_colors_cycle_independently_of_the_unassigned_dot() {
+        for dark in [false, true] {
+            let p = Palette::new("GitHub", dark);
+            let colors: std::collections::HashSet<_> =
+                (1..=6).map(|id| group_color(id, p)).collect();
+            assert_eq!(colors.len(), 6);
+            assert_eq!(group_color(7, p), group_color(1, p));
+            assert_eq!(group_color(0, p), p.dim);
+        }
     }
 }

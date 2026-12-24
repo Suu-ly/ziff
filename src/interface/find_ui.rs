@@ -62,7 +62,7 @@ impl Viewer {
     }
 
     pub(super) fn floating_find(&self, w: &Window, cx: &Context<Self>) -> impl IntoElement {
-        let p = self.colors;
+        let p = self.colors.for_menu();
         let value = self.ui.find.read(cx).value();
         let message = |severity, text| {
             let shift = point(-self.state.zoom.px(TRIANGLE_INSET), px(0.));
@@ -201,7 +201,7 @@ impl Viewer {
             .occlude()
             .rounded(dp(20.))
             .bg(rgb(p.layer))
-            .shadow_md()
+            .shadow(Elevation::Menu.shadows(self.state.zoom))
             .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" && v.dismiss_find(w, cx) {
                     w.prevent_default();

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 pub enum ReviewState {
     NoRepository,
     NoChanges,
+    EmptyGroup,
     Filtered,
     LoadError,
     NoNotes,
@@ -24,6 +25,7 @@ impl ReviewState {
         match self {
             Self::NoRepository => "Open a Git repository to start reviewing",
             Self::NoChanges => "No changes to review",
+            Self::EmptyGroup => "No files in this group",
             Self::Filtered => "All files are filtered",
             Self::LoadError => "Couldn’t load comparison",
             Self::NoNotes => "Select text in a diff and choose Add note.",
@@ -37,7 +39,7 @@ impl ReviewState {
                 "no-repository.svg",
                 include_str!("../assets/review-states/no-repository.svg"),
             ),
-            Self::NoChanges => (
+            Self::NoChanges | Self::EmptyGroup => (
                 "no-changes-to-review.svg",
                 include_str!("../assets/review-states/no-changes-to-review.svg"),
             ),

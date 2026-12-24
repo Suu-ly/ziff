@@ -1,6 +1,7 @@
 mod automation;
 mod context;
 mod files;
+mod groups;
 mod integration;
 mod interactions;
 mod notes;
@@ -66,8 +67,6 @@ fn open_with<'a>(
     gpui::Entity<crate::viewer::Viewer>,
     &'a mut gpui::VisualTestContext,
 ) {
-    use crate::viewer::Viewer;
-    use gpui::{prelude::*, px, size};
     let data = tempfile::tempdir().unwrap();
     State {
         repo: repo.as_ref().into(),
@@ -75,6 +74,20 @@ fn open_with<'a>(
     }
     .save(data.path())
     .unwrap();
+    let (view, cx) = open_profile(data.path(), integration, cx);
+    (data, view, cx)
+}
+
+fn open_profile<'a>(
+    data: &Path,
+    integration: Option<crate::integration::Integration>,
+    cx: &'a mut gpui::TestAppContext,
+) -> (
+    gpui::Entity<crate::viewer::Viewer>,
+    &'a mut gpui::VisualTestContext,
+) {
+    use crate::viewer::Viewer;
+    use gpui::{prelude::*, px, size};
     cx.update(|cx| {
         crate::fonts::register(cx).unwrap();
         gpui_component::init(cx);
@@ -84,7 +97,7 @@ fn open_with<'a>(
     let (_, cx) = cx.add_window_view(|w, cx| {
         let v = cx.new(|cx| {
             Viewer::for_checkout(
-                crate::viewer::Startup::temporary(data.path().into(), integration),
+                crate::viewer::Startup::temporary(data.into(), integration),
                 w,
                 cx,
             )
@@ -96,7 +109,7 @@ fn open_with<'a>(
     let view = view.unwrap();
     cx.simulate_resize(size(px(1220.), px(900.)));
     cx.run_until_parked();
-    (data, view, cx)
+    (view, cx)
 }
 
 #[test]

@@ -291,6 +291,12 @@ impl Bindings {
                 .iter()
                 .map(|&(key, action)| KeyBinding::new(key, action, Some("FileView"))),
         );
+        cx.bind_keys(
+            FileTabCommand::KEYS
+                .iter()
+                .filter(|(_, cmd)| !matches!(cmd, FileTabCommand::Close | FileTabCommand::Reopen))
+                .map(|&(key, action)| KeyBinding::new(key, action, Some("GroupTabs"))),
+        );
         let external = self
             .commands()
             .find(|&cmd| cmd == Command::External)

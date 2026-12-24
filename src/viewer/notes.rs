@@ -42,6 +42,13 @@ fn relocated_selection(review: &Review, note: &Note, (file, first, last): Anchor
 }
 
 impl Viewer {
+    // Changing groups hides the editor with its file. Keep the draft and undo
+    // history alive, and never reveal a file from a different group.
+    pub(crate) fn visible_inline_draft(&self) -> Option<Anchor> {
+        self.inline_draft
+            .filter(|&(file, _, _)| self.groups.filter.includes(file))
+    }
+
     // Keep the input entity (including its undo history) alive. Only remap the
     // draft that's still open when the comparison finishes, since Cancel can
     // dismiss it while the worker is running.
@@ -105,7 +112,7 @@ impl Viewer {
 
     pub(super) fn rebuild_notes(&mut self, cx: &mut Context<Self>) {
         let changed = self.sync_draft_reveal(FilterChange::Preferences);
-        if let Some((file, _, last)) = self.inline_draft {
+        if let Some((file, _, last)) = self.visible_inline_draft() {
             // The editor follows the last line. Keep folds inside the selection intact.
             self.reveal_original(file, last..last + 1);
         }
@@ -129,7 +136,7 @@ impl Viewer {
             self.note_file = reveal.previous_file;
             self.replace_note_projection(reveal.previous_projection);
         }
-        if let Some(anchor) = self.inline_draft {
+        if let Some(anchor) = self.visible_inline_draft() {
             self.prepare_inline_draft(anchor, change);
         }
         if previous_file == self.note_file {

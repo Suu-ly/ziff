@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_MESSAGE: u64 = 1024 * 1024;
+pub(super) const MAX_MESSAGE: u64 = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(240);
 
 fn socket_path(profile: &str) -> Result<PathBuf> {
@@ -107,7 +107,10 @@ fn connect(path: &Path, launch: bool) -> Result<UnixStream> {
 pub(super) fn send(request: &Invocation) -> Result<Value> {
     let stream = connect(
         &socket_path(&request.profile)?,
-        !matches!(request.action.as_str(), "note add" | "status"),
+        !matches!(
+            request.action.as_str(),
+            "note add" | "status" | "group list" | "group apply"
+        ),
     )?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     write(&stream, request)?;

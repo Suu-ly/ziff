@@ -413,7 +413,7 @@ fn prepaint_draft(
     cx: &mut App,
 ) -> Option<(AnyElement, Bounds<Pixels>)> {
     let (mut editor, frame, anchor) = view.update(cx, |v, cx| {
-        let (file, _, _) = v.inline_draft?;
+        let (file, _, _) = v.visible_inline_draft()?;
         let (_, note) = v.draft.as_ref()?;
         let inset = v.state.zoom.px(FLOATING_INSET);
         let split = v.state.split && !v.review.files[file].whole();

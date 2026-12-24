@@ -51,7 +51,7 @@ struct ReviewedVersion {
 }
 
 // Preserve arbitrary Git path bytes, including tabs and invalid UTF-8, in JSON keys.
-fn path_key(path: &Path) -> String {
+pub(crate) fn path_key(path: &Path) -> String {
     path.as_os_str()
         .as_encoded_bytes()
         .escape_ascii()
@@ -184,6 +184,8 @@ pub struct State {
     #[serde(skip_serializing_if = "HashSet::is_empty")]
     pub deleted_imports: HashSet<crate::integration::ImportId>,
     pub reviewed: ReviewedFiles,
+    #[serde(skip_serializing_if = "crate::groups::SavedGroups::is_empty")]
+    pub(crate) groups: crate::groups::SavedGroups,
     pub show_reviewed: bool,
     pub show_whitespace: bool,
 }
@@ -210,6 +212,7 @@ impl Default for State {
             notes: vec![],
             deleted_imports: Default::default(),
             reviewed: ReviewedFiles::default(),
+            groups: Default::default(),
             show_reviewed: true,
             show_whitespace: false,
         }

@@ -7,6 +7,7 @@ mod editor;
 mod file_icons;
 mod fonts;
 mod git;
+mod groups;
 mod history;
 mod hover;
 mod icons;

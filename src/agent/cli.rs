@@ -210,6 +210,10 @@ fn invocation(
         }
         ("compare".into(), git_arguments(tokens)?)
     };
+    let mut args = args;
+    if action == "group apply" && args.get("plan").is_some_and(|v| v == "-") {
+        args.insert("plan".into(), read_group_plan(std::io::stdin().lock())?);
+    }
     let request = Invocation {
         version: VERSION,
         profile: registry.profile.into(),
@@ -219,6 +223,19 @@ fn invocation(
     };
     registry.resolve(&request)?;
     Ok(request)
+}
+
+fn read_group_plan(reader: impl std::io::Read) -> Result<String> {
+    use std::io::Read;
+    let mut plan = String::new();
+    reader
+        .take(ipc::MAX_MESSAGE + 1)
+        .read_to_string(&mut plan)?;
+    ensure!(
+        plan.len() as u64 <= ipc::MAX_MESSAGE,
+        "Group plan exceeds the CLI message limit"
+    );
+    Ok(plan)
 }
 
 fn execute(registry: &Registry, tokens: &[String]) -> Result<Value> {
@@ -334,8 +351,36 @@ mod tests {
             .iter()
             .map(|a| a["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["compare", "note add", "status"]);
+        assert_eq!(
+            names,
+            ["compare", "group apply", "group list", "note add", "status"]
+        );
     }
+    #[test]
+    fn groups_accept_json_paths_and_file_ids_and_bound_stdin() {
+        let json = br#"{"groups":[{"name":"App","files":["app.rs",2]}]}"#;
+        let plan = read_group_plan(&json[..]).unwrap();
+        assert!(matches!(
+            parse(&[
+                "group",
+                "apply",
+                "--review",
+                "abc",
+                "--if-version",
+                "12",
+                "--plan",
+                &plan
+            ])
+            .unwrap(),
+            Intent::GroupApply { version: 12, .. }
+        ));
+        assert!(matches!(
+            parse(&["group","list","--review","abc","--cursor","12:128"]).unwrap(),
+            Intent::GroupList { cursor: Some(cursor), .. } if cursor == "12:128"
+        ));
+        assert!(read_group_plan(std::io::repeat(b'a')).is_err());
+    }
+
     #[test]
     fn reject_invalid_input() {
         for tokens in [
@@ -345,6 +390,18 @@ mod tests {
             &["compare", "--target", "a", "--target", "b"],
             &["-C"],
             &["status", "x"],
+            &["group", "list"],
+            &["group", "apply", "--review", "abc", "--plan", "{}"],
+            &[
+                "group",
+                "apply",
+                "--review",
+                "abc",
+                "--if-version",
+                "1",
+                "--plan",
+                "bad",
+            ],
         ] {
             assert!(parse(tokens).is_err());
         }

@@ -36,6 +36,20 @@ impl TreeSource {
 }
 
 #[derive(Clone)]
+pub(super) struct TreeFolder {
+    source: TreeSource,
+    row: usize,
+    pub path: std::path::PathBuf,
+    expanded: bool,
+}
+impl TreeFolder {
+    pub fn current(&self, view: &Viewer) -> bool {
+        self.source
+            .directory_current(view, self.row, &self.path, self.expanded)
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct TreeFile {
     pub source: TreeSource,
     pub index: usize,
@@ -366,6 +380,17 @@ impl Viewer {
                 };
                 base.id(SharedString::from(format!("dir-{}", path.display())))
                     .debug_selector(|| format!("folder-{}", path.display()))
+                    .when(mode == WorkspaceMode::Diff, |row| {
+                        row.capture_any_mouse_down(self.folder_secondary_click(
+                            TreeFolder {
+                                source,
+                                row: ix,
+                                path: path.clone(),
+                                expanded: *expanded,
+                            },
+                            cx,
+                        ))
+                    })
                     .child(
                         name_column.child(
                             branch
@@ -536,7 +561,7 @@ impl Viewer {
         let width = panel_width - zoom.px(40.); // Two 8 px margins and 12 px insets.
         let picker = self.picker.as_ref().unwrap();
         let highlighted = ix == picker.selected;
-        let p = self.colors.for_row(highlighted);
+        let p = self.colors.for_dialog().for_row(highlighted);
         let regular = |value: String, color, max| {
             text.prepare(text.label(value, color).fit(max), w).element()
         };
@@ -673,7 +698,7 @@ impl Viewer {
                     row()
                         .gap_2()
                         .when(selected, |r| r.child(Symbol::Check.icon(p.accent)))
-                        .child(Symbol::Worktree.icon(p.dim))
+                        .child(Symbol::UncommittedChanges.icon(p.dim))
                         .child(title(
                             crate::git::WORKTREE_LABEL.to_owned(),
                             width - zoom.px(48.),
@@ -853,14 +878,14 @@ impl Viewer {
             .line_height(zoom.px(18.))
             .w_full()
             .border_0()
-            .bg(rgb(self.colors.panel))
+            .bg(rgb(self.colors.for_dialog().panel))
             .rounded_t(dp(20.))
             .rounded_b(dp(0.))
     }
 
     pub(super) fn quick_picker(&self, w: &mut Window, cx: &Context<Self>) -> impl IntoElement {
         let picker = self.picker.as_ref().expect("open picker");
-        let p = self.colors;
+        let p = self.colors.for_dialog();
         let kind = picker.kind;
         let session = picker.version.session;
         let external = (kind == PickerKind::External).then(|| {
@@ -995,7 +1020,7 @@ impl Viewer {
         } else {
             ElementId::from(("quick-picker", session))
         };
-        let popup = popup_surface(popup_id, p)
+        let popup = popup_surface(popup_id, p, zoom)
             .debug_selector(move || {
                 match kind {
                     PickerKind::Branch(_) => "Branch picker",

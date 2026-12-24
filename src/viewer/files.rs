@@ -179,6 +179,7 @@ impl Viewer {
         }
         self.hover.reset();
         self.cancel_definition();
+        self.groups.finish_cycle();
         self.files.finish_cycle();
         self.files.enabled = files;
         self.workspace_activation += 1;
@@ -590,6 +591,7 @@ impl Viewer {
         self.reveal_active_tab(cx);
     }
     pub(crate) fn finish_tab_cycle(&mut self, cx: &mut Context<Self>) {
+        self.groups.finish_cycle();
         if self.files.finish_cycle() {
             self.warm_file_tab(cx);
             cx.notify();

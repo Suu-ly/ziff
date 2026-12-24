@@ -9,7 +9,7 @@ impl Viewer {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let entrance = self.entrance("shortcut-entry", w, cx);
-        let p = self.colors;
+        let p = self.colors.for_dialog();
         let zoom = self.state.zoom;
         let viewport = w.viewport_size();
         let header = row()
@@ -54,7 +54,7 @@ impl Viewer {
                             }),
                     )
             }));
-        let popup = popup_surface("shortcut-panel", p)
+        let popup = popup_surface("shortcut-panel", p, self.state.zoom)
             .debug_selector(|| "Shortcut panel".into())
             .track_focus(&panel.focus)
             .tab_group()
@@ -95,7 +95,7 @@ impl Viewer {
         let clear_focused = !focused && panel.rows[i].contains_focused(w, cx);
         let recording = panel.capture == Some(cmd);
         let selected = focused || recording;
-        let p = self.colors.for_row(selected);
+        let p = self.colors.for_dialog().for_row(selected);
         let name = self.state.shortcuts.label(cmd);
         let keys = self.state.shortcuts.hint(cmd);
         let bound = !keys.is_empty();

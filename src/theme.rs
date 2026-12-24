@@ -184,6 +184,29 @@ pub(crate) fn mix(a: u32, b: u32, p: u32) -> u32 {
     (c(16) << 16) | (c(8) << 8) | c(0)
 }
 impl Palette {
+    // Lift the tinted layer itself so custom backgrounds keep their hue.
+    // Light themes already distinguish their floating surfaces with shadow.
+    pub fn for_menu(mut self) -> Self {
+        if self.dark {
+            self.layer = mix(self.layer, 0xffffff, 3);
+            self.adjust_floating_ink(self.layer);
+        }
+        self
+    }
+
+    pub fn for_dialog(mut self) -> Self {
+        if self.dark {
+            self.panel = mix(self.layer, 0xffffff, 7);
+            self.adjust_floating_ink(self.panel);
+        }
+        self
+    }
+
+    fn adjust_floating_ink(&mut self, surface: u32) {
+        self.text = readable_ink(self.text, self.dark, |_| surface);
+        self.dim = readable_ink(self.dim, self.dark, |_| surface);
+    }
+
     pub fn new(name: &str, system_dark: bool) -> Self {
         Self::with_colors(name, system_dark, InterfaceColors::default())
     }
@@ -458,6 +481,42 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floating_surfaces_keep_the_theme_and_readable_labels() {
+        for &name in THEMES {
+            for system_dark in [false, true] {
+                for background in [ColorChoice::Theme, ColorChoice::Teal] {
+                    let p = Palette::with_colors(
+                        name,
+                        system_dark,
+                        InterfaceColors {
+                            background,
+                            ..Default::default()
+                        },
+                    );
+                    let menu = p.for_menu();
+                    let dialog = p.for_dialog();
+                    if p.dark {
+                        assert!(luminance(p.layer) < luminance(menu.layer));
+                        assert!(luminance(menu.layer) < luminance(dialog.panel));
+                    } else {
+                        assert_eq!(menu.layer, p.layer);
+                        assert_eq!(dialog.panel, p.panel);
+                    }
+                    for (palette, surface) in [(menu, menu.layer), (dialog, dialog.panel)] {
+                        assert_eq!(palette.accent, p.accent);
+                        for ink in [palette.text, palette.dim] {
+                            assert!(
+                                contrast(ink, surface) >= 4.5,
+                                "{name} {ink:x} on {surface:x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn selected_rows_and_buttons_keep_their_accent_and_contrast() {

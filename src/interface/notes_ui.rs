@@ -188,7 +188,7 @@ impl Viewer {
             .gap_2()
             .occlude()
             .on_scroll_wheel(cx.listener(Viewer::scroll_diff_overlay))
-            .shadow_md()
+            .shadow(Elevation::Menu.shadows(self.state.zoom))
             .bg(rgb(p.accent))
             .hover(move |s| s.bg(rgb(p.action_bg(false))))
             .active(move |s| s.bg(rgb(p.action_bg(true))))

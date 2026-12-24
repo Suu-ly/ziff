@@ -2,6 +2,37 @@ use super::*;
 use crate::motion::{ENTRANCE_DURATION, entrance_progress};
 use std::{sync::Arc, time::Instant};
 
+#[derive(Clone, Copy)]
+pub(super) enum Elevation {
+    Menu,
+    Dialog,
+}
+
+impl Elevation {
+    // Material Web elevation levels 2 and 3. Keep the key and ambient
+    // shadows in logical pixels so they scale with the panel's corners.
+    pub fn shadows(self, zoom: crate::zoom::Zoom) -> Vec<BoxShadow> {
+        let (key_blur, offset, blur, spread) = match self {
+            Self::Menu => (2., 2., 6., 2.),
+            Self::Dialog => (3., 4., 8., 3.),
+        };
+        vec![
+            BoxShadow {
+                color: black().opacity(0.30),
+                offset: point(px(0.), zoom.px(1.)),
+                blur_radius: zoom.px(key_blur),
+                spread_radius: px(0.),
+            },
+            BoxShadow {
+                color: black().opacity(0.15),
+                offset: point(px(0.), zoom.px(offset)),
+                blur_radius: zoom.px(blur),
+                spread_radius: zoom.px(spread),
+            },
+        ]
+    }
+}
+
 // Project an already shaped line. The glyph IDs, byte offsets, decorations
 // and wrapping decisions remain those of the settled panel.
 pub(super) fn scaled_layout(raw: &LineLayout, scale: f32) -> Arc<LineLayout> {
@@ -32,6 +63,7 @@ pub(super) fn scaled_line(line: &WrappedLine, scale: f32) -> WrappedLine {
 #[derive(Clone, Copy)]
 pub(super) enum Placement {
     TopCenter,
+    Center,
     Selection(Point<Pixels>),
     Control(Bounds<Pixels>),
     Pointer {
@@ -71,6 +103,11 @@ impl Placement {
     ) -> (Point<Pixels>, Point<Pixels>) {
         let (desired, trigger, margin) = match self {
             Self::Prepared { start, pivot } => return (*start, *pivot),
+            Self::Center => (
+                viewport.center() - point(extent.width * 0.5, extent.height * 0.5),
+                viewport.center(),
+                rem * 0.5,
+            ),
             Self::TopCenter => {
                 let center = point(viewport.center().x, viewport.top() + rem * 4.);
                 (
@@ -199,9 +236,32 @@ impl Entrance {
 
 #[cfg(test)]
 mod tests {
-    use super::{Placement, entrance_progress};
+    use super::{Elevation, Placement, entrance_progress};
+    use crate::zoom::Zoom;
     use gpui::{Bounds, point, px, size};
     use std::time::Duration;
+
+    #[test]
+    fn floating_shadows_scale_with_the_panel() {
+        let zoom = Zoom::default().stepped(1);
+        for (level, key_blur, offset, blur, spread) in [
+            (Elevation::Menu, 2., 2., 6., 2.),
+            (Elevation::Dialog, 3., 4., 8., 3.),
+        ] {
+            let shadows = level.shadows(zoom);
+            let [key, ambient] = shadows.as_slice() else {
+                panic!("expected key and ambient shadows");
+            };
+            assert_eq!(key.color.a, 0.30);
+            assert_eq!(key.offset, point(px(0.), zoom.px(1.)));
+            assert_eq!(key.blur_radius, zoom.px(key_blur));
+            assert_eq!(key.spread_radius, px(0.));
+            assert_eq!(ambient.color.a, 0.15);
+            assert_eq!(ambient.offset, point(px(0.), zoom.px(offset)));
+            assert_eq!(ambient.blur_radius, zoom.px(blur));
+            assert_eq!(ambient.spread_radius, zoom.px(spread));
+        }
+    }
 
     #[test]
     fn entrance_uses_the_requested_curve_and_duration() {

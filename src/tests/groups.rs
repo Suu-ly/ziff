@@ -1,0 +1,675 @@
+use super::*;
+use crate::{agent::Intent, viewer::Viewer};
+use gpui::{Entity, MouseButton, VisualTestContext, point, px, size};
+use serde_json::{Value, json};
+
+fn click(cx: &mut VisualTestContext, id: &'static str) {
+    let at = cx
+        .debug_bounds(id)
+        .unwrap_or_else(|| panic!("Missing {id}"))
+        .center();
+    cx.simulate_click(at, Default::default());
+    cx.run_until_parked();
+}
+
+fn menu(cx: &mut VisualTestContext, id: &'static str) {
+    let at = cx
+        .debug_bounds(id)
+        .unwrap_or_else(|| panic!("Missing {id}"))
+        .center();
+    cx.simulate_mouse_down(at, MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(at, MouseButton::Right, Default::default());
+    advance_animation(cx, 200);
+}
+
+fn hover_add(cx: &mut VisualTestContext) {
+    let at = cx.debug_bounds("Context Add to group").unwrap().center();
+    cx.simulate_mouse_move(at, None, Default::default());
+    advance_animation(cx, 200);
+}
+
+fn add_to(cx: &mut VisualTestContext, choice: &'static str) {
+    hover_add(cx);
+    click(cx, choice);
+    advance_animation(cx, 200);
+}
+
+fn create(cx: &mut VisualTestContext, name: &str) {
+    add_to(cx, "Group choice New group");
+    cx.simulate_input(name);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+}
+
+fn list(review: &Value) -> Intent {
+    Intent::GroupList {
+        review: review["review"].as_str().unwrap().into(),
+        cursor: None,
+    }
+}
+
+fn apply(listing: &Value, groups: Value) -> Intent {
+    Intent::GroupApply {
+        review: listing["review"].as_str().unwrap().into(),
+        version: listing["version"].as_u64().unwrap(),
+        plan: serde_json::from_value(json!({"groups":groups})).unwrap(),
+    }
+}
+
+fn owners(cx: &mut VisualTestContext, view: &Entity<Viewer>) -> Vec<usize> {
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        (0..v.review.files.len())
+            .map(|file| v.groups.owner(file))
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn file_and_diff_menus_move_the_current_file_and_confirm_closure(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(3);
+    let (data, view, cx) = open_view(&repo, cx);
+    click(cx, "review-file-0");
+    menu(cx, "sidebar-0");
+    hover_add(cx);
+    let submenu = cx.debug_bounds("Group submenu").unwrap();
+    assert_eq!(submenu.size, size(px(192.), px(48.)));
+    assert_eq!(
+        cx.debug_bounds("Diff context menu").unwrap().right() - submenu.left(),
+        px(4.)
+    );
+    assert!(cx.debug_bounds("Group submenu list").is_none());
+    click(cx, "Group choice New group");
+    advance_animation(cx, 200);
+    let field = cx.debug_bounds("New group").unwrap();
+    assert_eq!(field.size, gpui::size(gpui::px(600.), gpui::px(48.)));
+    cx.simulate_input("Discard");
+    cx.simulate_keystrokes("escape");
+    assert!(cx.update(|_, cx| !view.read(cx).groups.visible()));
+    menu(cx, "card-title-0");
+    create(cx, "Payments");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.groups.active(), 0);
+        assert_eq!(v.shown, [1, 2]);
+        assert_eq!(v.tree.matches(), &[1, 2]);
+        assert_eq!(v.active_file, Some(1));
+        assert!(v.reviewed.contains(&0));
+    });
+    menu(cx, "sidebar-2");
+    add_to(cx, "Group choice Payments");
+    click(cx, "tab-Payments");
+    assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [0, 2]);
+    menu(cx, "sidebar-2");
+    click(cx, "Context Remove from group");
+    assert_eq!(owners(cx, &view), [1, 0, 0]);
+    click(cx, "close-Payments");
+    advance_animation(cx, 200);
+    let dialog = cx.debug_bounds("Confirm close group").unwrap();
+    let title = cx.debug_bounds("Close group title").unwrap();
+    let body = cx.debug_bounds("Close group body").unwrap();
+    let actions = cx.debug_bounds("Close group actions").unwrap();
+    assert_eq!(dialog.center(), point(px(610.), px(450.)));
+    assert_eq!(title.top() - dialog.top(), px(24.));
+    assert_eq!(title.left() - dialog.left(), px(24.));
+    assert_eq!(body.top() - title.bottom(), px(16.));
+    assert_eq!(actions.top() - body.bottom(), px(24.));
+    assert_eq!(dialog.bottom() - actions.bottom(), px(24.));
+    assert_eq!(dialog.right() - actions.right(), px(24.));
+    cx.simulate_resize(size(px(900.), px(650.)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.debug_bounds("Confirm close group").unwrap().center(),
+        point(px(450.), px(325.))
+    );
+    click(cx, "Cancel");
+    assert_eq!(owners(cx, &view), [1, 0, 0]);
+    click(cx, "close-Payments");
+    advance_animation(cx, 200);
+    click(cx, "Close");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.groups.visible());
+        assert_eq!(v.groups.active(), 0);
+        assert_eq!(v.shown, [0, 1, 2]);
+        assert!(v.reviewed.contains(&0));
+    });
+    assert!(State::load(data.path()).unwrap().groups.is_empty());
+}
+
+#[gpui::test]
+fn group_name_errors_stay_inline_until_the_next_edit(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    menu(cx, "sidebar-0");
+    create(cx, "Payments");
+    menu(cx, "sidebar-1");
+    add_to(cx, "Group choice New group");
+    let field = cx.debug_bounds("New group").unwrap();
+    cx.simulate_input("Payments");
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("New group"), Some(field));
+    for submit in ["keyboard", "mouse"] {
+        if submit == "keyboard" {
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+        } else {
+            click(cx, "Create group");
+        }
+        let error = cx.debug_bounds("Group name error").unwrap();
+        let panel = cx.debug_bounds("New group").unwrap();
+        assert_eq!(panel.top(), field.top());
+        assert_eq!(error.top(), field.bottom());
+        assert_eq!(error.bottom(), panel.bottom());
+        assert!(error.size.height > px(0.));
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(v.warnings.ids().is_empty());
+            assert_eq!(v.ui.quick.read(cx).value().as_str(), "Payments");
+            assert_eq!(v.groups.data.named.len(), 1);
+            assert_eq!(v.groups.owner(1), 0);
+        });
+        cx.simulate_input(" API");
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("New group"), Some(field));
+        if submit == "keyboard" {
+            cx.simulate_keystrokes("cmd-a");
+            cx.simulate_input("Payments");
+            cx.run_until_parked();
+        }
+    }
+    click(cx, "Create group");
+    assert_eq!(owners(cx, &view), [1, 2]);
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).groups.data.named[1].name.clone()),
+        "Payments API"
+    );
+}
+
+#[gpui::test]
+fn group_submenu_scrolls_only_names_and_keyboard_reaches_both_ends(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(26);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let send =
+        |cx: &mut VisualTestContext, intent| automation::request(cx, &view, repo.path(), intent);
+    let review = send(cx, Intent::Status);
+    let page = send(cx, list(&review));
+    let names: Vec<_> = (0..25)
+        .map(|i| {
+            let name = if i == 0 {
+                "Authorization and session handling for payments".to_string()
+            } else {
+                format!("Group {i}")
+            };
+            json!({"name":name,"files":[i]})
+        })
+        .collect();
+    assert_eq!(
+        send(cx, apply(&page, Value::Array(names)))["status"],
+        "saved"
+    );
+    cx.simulate_resize(size(px(930.), px(560.)));
+    cx.simulate_keystrokes("cmd-2");
+    cx.run_until_parked();
+    let long = cx
+        .debug_bounds("tab-label-Authorization and session handling for payments")
+        .unwrap();
+    assert!(long.size.width > px(200.));
+    let card = cx.debug_bounds("card-title-0").unwrap();
+    let pos = point(card.right() - px(150.), card.center().y);
+    cx.simulate_mouse_down(pos, MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(pos, MouseButton::Right, Default::default());
+    advance_animation(cx, 200);
+    hover_add(cx);
+    let main = cx.debug_bounds("Diff context menu").unwrap();
+    let sub = cx.debug_bounds("Group submenu").unwrap();
+    let header = cx.debug_bounds("Group submenu header").unwrap();
+    let list = cx.debug_bounds("Group submenu list").unwrap();
+    assert_eq!(main.size.width, px(240.));
+    assert_eq!(sub.size.width, px(192.));
+    assert_eq!(sub.right() - main.left(), px(4.));
+    assert_eq!(list.top() - header.bottom(), px(2.));
+    assert!(list.bottom() <= px(556.));
+    let name = "Group choice Authorization and session handling for payments";
+    let first = cx.debug_bounds(name).unwrap();
+    assert_eq!(first.top(), list.top() + px(4.));
+    let label = cx.debug_bounds("Group label 1").unwrap();
+    assert!(label.size.width < long.size.width);
+    assert!(label.right() <= first.right() - px(12. + 8. + 16.));
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: list.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-100.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("Group submenu header"), Some(header));
+    assert!(cx.debug_bounds(name).unwrap().top() < first.top());
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    let last = cx.debug_bounds("Group choice Group 24").unwrap();
+    assert!(last.bottom() <= list.bottom(), "{last:?} {list:?}");
+    assert_eq!(cx.debug_bounds("Group submenu header"), Some(header));
+    cx.simulate_keystrokes("down down");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(name).unwrap().top() >= list.top());
+    cx.simulate_keystrokes("up up enter");
+    cx.run_until_parked();
+    assert_eq!(owners(cx, &view)[0], 25);
+}
+
+#[gpui::test]
+fn group_submenu_stays_in_bounds_at_double_zoom(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            for _ in 0..6 {
+                v.change_zoom(1, w, cx);
+            }
+        })
+    });
+    cx.run_until_parked();
+    menu(cx, "sidebar-0");
+    hover_add(cx);
+    let sub = cx.debug_bounds("Group submenu").unwrap();
+    assert_eq!(sub.size, size(px(384.), px(96.)));
+    cx.simulate_resize(size(px(820.), px(900.)));
+    cx.run_until_parked();
+    let main = cx.debug_bounds("Diff context menu").unwrap();
+    let sub = cx.debug_bounds("Group submenu").unwrap();
+    assert!(main.left().min(sub.left()) >= px(8.));
+    assert!(main.right().max(sub.right()) <= px(812.));
+    let overlap = main.right().min(sub.right()) - main.left().max(sub.left());
+    assert!((overlap - px(8.)).abs() < px(1.));
+    click(cx, "Group choice New group");
+    advance_animation(cx, 200);
+    assert!(cx.debug_bounds("New group").is_some());
+}
+
+#[gpui::test]
+fn folder_actions_include_filtered_descendants_and_only_remove_from_active_group(
+    cx: &mut gpui::TestAppContext,
+) {
+    let repo = repository();
+    let root = repo.path();
+    fs::write(root.join("base"), "base").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "topic"]);
+    fs::create_dir_all(root.join("src/sub")).unwrap();
+    for path in ["src/a.txt", "src/b.txt", "src/sub/hidden.txt", "src2/c.txt"] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), path).unwrap();
+    }
+    commit(root, "changes");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.exclude = "**/hidden.txt".into();
+            v.refilter(cx);
+            assert_eq!(v.shown, [0, 1, 3]);
+        })
+    });
+    cx.run_until_parked();
+    menu(cx, "folder-src");
+    create(cx, "Payments");
+    assert_eq!(owners(cx, &view), [1, 1, 1, 0]);
+    click(cx, "tab-Payments");
+    menu(cx, "card-title-0");
+    create(cx, "API");
+    assert_eq!(owners(cx, &view), [2, 1, 1, 0]);
+    menu(cx, "folder-src");
+    click(cx, "Context Remove from group");
+    assert_eq!(owners(cx, &view), [2, 0, 0, 0]);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.groups.active(), 1);
+        assert!(v.shown.is_empty() && v.tree.matches().is_empty());
+    });
+    assert!(cx.debug_bounds("No files in this group").is_some());
+    click(cx, "tab-Unassigned");
+    menu(cx, "folder-src");
+    add_to(cx, "Group choice Payments");
+    assert_eq!(owners(cx, &view), [1, 1, 1, 0]);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.exclude.clear();
+            v.refilter(cx);
+            assert_eq!(v.shown, [3]);
+        })
+    });
+    cx.simulate_keystrokes("cmd-2");
+    assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [0, 1, 2]);
+}
+
+#[gpui::test]
+fn cli_batches_and_manual_edits_share_one_version_and_save_atomically(
+    cx: &mut gpui::TestAppContext,
+) {
+    let repo = panels::comparison(3);
+    let (data, view, cx) = open_view(&repo, cx);
+    let send =
+        |cx: &mut VisualTestContext, intent| automation::request(cx, &view, repo.path(), intent);
+    let initial = send(cx, Intent::Status);
+    let before = send(cx, list(&initial));
+    assert_eq!(before["files"][0]["group_id"], Value::Null);
+    let saved = send(
+        cx,
+        apply(
+            &before,
+            json!([{"name":"API","files":[0,"file01.txt"]},{"name":"UI","files":[2]}]),
+        ),
+    );
+    assert_eq!(saved["assigned_count"], 3, "{saved}");
+    assert_eq!(saved["group_count"], 2);
+    assert!(cx.update(|_, cx| view.read(cx).shown.is_empty()));
+    let after = send(cx, list(&initial));
+    assert_eq!(saved["version"], after["version"]);
+    let ui = &after["groups"][1]["id"];
+    assert_eq!(after["files"][2]["group_id"], *ui);
+    let move_file = || json!([{"id":ui,"files":[0]}]);
+    assert_eq!(send(cx, apply(&after, move_file()))["status"], "saved");
+    assert_eq!(owners(cx, &view), [2, 1, 2]);
+    let stale = send(cx, list(&initial));
+    click(cx, "tab-UI");
+    menu(cx, "sidebar-0");
+    click(cx, "Context Remove from group");
+    assert_eq!(
+        send(cx, apply(&stale, move_file()))["error"]["code"],
+        "stale_groups"
+    );
+    let current = send(cx, list(&initial));
+    let stored = fs::read(data.path().join("review.json")).unwrap();
+    for invalid in [
+        json!([{"name":"Extra","files":[0]},{"id":1,"files":["file00.txt"]}]),
+        json!([{"name":"Extra","files":[0,999]}]),
+        json!([{"name":"Extra","files":["missing.txt"]}]),
+        json!([{"id":999,"files":[1]}]),
+        json!([{"name":"API","files":[0]}]),
+    ] {
+        assert_eq!(
+            send(cx, apply(&current, invalid))["error"]["code"],
+            "invalid_group_plan"
+        );
+    }
+    assert_eq!(send(cx, list(&initial)), current);
+    assert_eq!(fs::read(data.path().join("review.json")).unwrap(), stored);
+    fs::rename(
+        data.path().join("review.json"),
+        data.path().join("previous.json"),
+    )
+    .unwrap();
+    fs::create_dir(data.path().join("review.json")).unwrap();
+    assert_eq!(
+        send(cx, apply(&current, move_file()))["error"]["code"],
+        "save_failed"
+    );
+    assert_eq!(send(cx, list(&initial)), current);
+    assert_eq!(owners(cx, &view), [0, 1, 2]);
+}
+
+#[gpui::test]
+fn shortcuts_filter_find_and_quick_open_without_affecting_file_tabs(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(4);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let send =
+        |cx: &mut VisualTestContext, intent| automation::request(cx, &view, repo.path(), intent);
+    let review = send(cx, Intent::Status);
+    let page = send(cx, list(&review));
+    send(
+        cx,
+        apply(
+            &page,
+            json!([{"name":"A","files":[0]},{"name":"B","files":[1]},{"name":"C","files":[2]}]),
+        ),
+    );
+    let check = |cx: &mut VisualTestContext, keys: &str, id| {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.groups.active(), id, "{keys}");
+            assert_eq!(v.shown, [(id + 3) % 4]);
+            assert_eq!(v.tree.matches(), v.shown);
+        });
+    };
+    check(cx, "ctrl-tab", 1);
+    check(cx, "ctrl-shift-tab", 0);
+    check(cx, "cmd-9", 3);
+    check(cx, "cmd-shift-]", 0);
+    check(cx, "cmd-shift-[", 3);
+    check(cx, "cmd-2", 1);
+    check(cx, "cmd-3", 2);
+    cx.update(|_, cx| view.update(cx, |v, _| v.state.cycle_recent_tabs = true));
+    check(cx, "ctrl-tab", 1);
+    check(cx, "ctrl-tab", 3);
+    check(cx, "ctrl-shift-tab", 1);
+    cx.simulate_modifiers_change(Default::default());
+    check(cx, "ctrl-tab", 2);
+    cx.simulate_modifiers_change(Default::default());
+    check(cx, "cmd-shift-]", 3);
+    check(cx, "cmd-1", 0);
+    cx.simulate_keystrokes("cmd-p");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).picker.as_ref().unwrap().results.to_vec()),
+        [3]
+    );
+    cx.simulate_keystrokes("escape cmd-f");
+    cx.simulate_input("first");
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).hits.len()), 25);
+    cx.simulate_keystrokes("escape cmd-d");
+    advance_animation(cx, WORKSPACE_MS);
+    click(cx, "tracked-0");
+    menu(cx, "tracked-0");
+    assert!(cx.debug_bounds("Context Add to group").is_none());
+    cx.simulate_keystrokes("escape cmd-d");
+    advance_animation(cx, WORKSPACE_MS);
+    check(cx, "cmd-2", 1);
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).files.tab().unwrap().path,
+            Path::new("file00.txt")
+        )
+    });
+}
+
+#[gpui::test]
+fn hidden_inline_draft_survives_an_agent_move_and_refresh(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    fs::write(repo.path().join("file00.txt"), "first\nsecond\n").unwrap();
+    commit(repo.path(), "unique lines");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let send =
+        |cx: &mut VisualTestContext, intent| automation::request(cx, &view, repo.path(), intent);
+    notes::start_inline_note(&view, cx);
+    let review = send(cx, Intent::Status);
+    let page = send(cx, list(&review));
+    let result = send(cx, apply(&page, json!([{"name":"Draft","files":[0]}])));
+    assert_eq!(result["status"], "saved");
+    fs::write(repo.path().join("extra.txt"), "new").unwrap();
+    commit(repo.path(), "other change");
+    click(cx, "Refresh");
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.shown, [0, 2]);
+        assert_eq!(v.tree.matches(), v.shown);
+        assert!(v.visible_inline_draft().is_none() && v.draft_row.is_none());
+        assert!(v.inline_draft.is_some());
+    });
+    click(cx, "tab-Draft");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.visible_inline_draft().unwrap().0, 1);
+        assert!(v.draft_row.is_some());
+        assert_eq!(v.ui.note.read(cx).value().as_str(), "draft");
+    });
+}
+
+#[gpui::test]
+fn group_persistence_follows_changed_files_and_git_renames(app: &mut gpui::TestAppContext) {
+    let repo = repository();
+    let root = repo.path();
+    let text = (0..40).map(|i| format!("line {i}\n")).collect::<String>();
+    fs::write(root.join("old.txt"), &text).unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "topic"]);
+    fs::write(root.join("old.txt"), format!("{text}changed\n")).unwrap();
+    fs::write(root.join("edited.txt"), "first").unwrap();
+    commit(root, "edit");
+    let (data, view, cx) = open_view(&repo, app);
+    let send = |cx: &mut VisualTestContext, intent| automation::request(cx, &view, root, intent);
+    let review = send(cx, Intent::Status);
+    let page = send(cx, list(&review));
+    let plan = || json!([{"name":"Saved","files":[0,1]}]);
+    send(cx, apply(&page, plan()));
+    click(cx, "tab-Saved");
+    run(root, &["mv", "old.txt", "renamed.txt"]);
+    fs::write(root.join("edited.txt"), "second").unwrap();
+    fs::write(root.join("new.txt"), "new").unwrap();
+    commit(root, "rename, modify and add");
+    click(cx, "Refresh");
+    assert_eq!(
+        send(cx, apply(&page, plan()))["error"]["code"],
+        "stale_review"
+    );
+    assert_eq!(owners(cx, &view), [1, 0, 1]);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.review.files[2].status, 'R');
+        assert_eq!(v.shown, [0, 2]);
+        assert_eq!(v.tree.matches(), v.shown);
+    });
+    let (view, cx) = open_profile(data.path(), None, app);
+    assert_eq!(owners(cx, &view), [1, 0, 1]);
+    assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [1]);
+}
+
+#[gpui::test]
+fn mr_and_branch_groups_stay_separate_across_restarts(app: &mut gpui::TestAppContext) {
+    let (upstream, checkout) = integration::remote_review_checkout();
+    // The fixture clones only main. A normal branch comparison needs a local ref.
+    run(
+        checkout.path(),
+        &[
+            "fetch",
+            "-q",
+            "origin",
+            "remote-topic:refs/remotes/origin/remote-topic",
+        ],
+    );
+    let fixture = || integration::fixture(upstream.path());
+    let (data, view, cx) = open_with(&checkout, fixture(), app);
+    let send = |cx: &mut VisualTestContext, intent| {
+        automation::request(cx, &view, checkout.path(), intent)
+    };
+    let mr = || Intent::OpenReview {
+        link: "review:21".into(),
+        selection: None,
+    };
+    let local = || Intent::Compare {
+        direct: false,
+        source: "origin/remote-topic".into(),
+        target: "origin/main".into(),
+        source_rev: None,
+        target_rev: None,
+    };
+    let review = send(cx, mr());
+    assert_eq!(review["status"], "ready", "{review}");
+    let page = send(cx, list(&review));
+    assert_eq!(
+        send(cx, apply(&page, json!([{"name":"MR","files":[0]}])))["status"],
+        "saved"
+    );
+    let branches = send(cx, local());
+    assert_eq!(branches["status"], "ready", "{branches}");
+    let page = send(cx, list(&branches));
+    assert_eq!(page["groups"], json!([]));
+    assert_eq!(
+        send(cx, apply(&page, json!([{"name":"Local","files":[0]}])))["status"],
+        "saved"
+    );
+    let (view, cx) = open_profile(data.path(), fixture(), app);
+    let send = |cx: &mut VisualTestContext, intent| {
+        automation::request(cx, &view, checkout.path(), intent)
+    };
+    for (intent, name) in [(mr(), "MR"), (local(), "Local")] {
+        let review = send(cx, intent);
+        let page = send(cx, list(&review));
+        assert_eq!(page["groups"][0]["name"], name);
+        assert_eq!(page["files"][0]["group_id"], page["groups"][0]["id"]);
+    }
+}
+
+#[gpui::test]
+fn listing_includes_filtered_files_and_rejects_stale_cursors(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(130);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let send =
+        |cx: &mut VisualTestContext, intent| automation::request(cx, &view, repo.path(), intent);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.exclude = "*.txt".into();
+            v.refilter(cx);
+            assert!(v.shown.is_empty());
+        })
+    });
+    let review = send(cx, Intent::Status);
+    let page = send(cx, list(&review));
+    assert_eq!(page["files"].as_array().unwrap().len(), 128);
+    let next = || Intent::GroupList {
+        review: review["review"].as_str().unwrap().into(),
+        cursor: Some(page["next_cursor"].as_str().unwrap().into()),
+    };
+    let end = send(cx, next());
+    assert_eq!(end["files"][0]["id"], 128);
+    assert_eq!(end["files"].as_array().unwrap().len(), 2);
+    assert!(end["next_cursor"].is_null());
+    send(cx, apply(&end, json!([{"name":"Last","files":[129]}])));
+    assert_eq!(send(cx, next())["error"]["code"], "stale_groups");
+}
+
+#[gpui::test]
+fn stale_confirmation_and_interrupted_refresh_leave_groups_intact(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let send =
+        |cx: &mut VisualTestContext, intent| automation::request(cx, &view, repo.path(), intent);
+    let review = send(cx, Intent::Status);
+    let page = send(cx, list(&review));
+    let plan = || json!([{"name":"New","files":[1]}]);
+    cx.simulate_keystrokes("cmd-a");
+    menu(cx, "code-0-6-source");
+    add_to(cx, "Group choice New group");
+    cx.simulate_input("Selected");
+    cx.run_until_parked();
+    assert_eq!(send(cx, apply(&page, plan()))["error"]["code"], "busy");
+    click(cx, "Create group");
+    assert_eq!(owners(cx, &view), [1, 0]);
+    menu(cx, "sidebar-1");
+    cx.simulate_keystrokes("up right enter");
+    cx.simulate_input("Other");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(owners(cx, &view), [1, 2]);
+    click(cx, "tab-Selected");
+    click(cx, "close-Selected");
+    advance_animation(cx, 200);
+    let confirm = cx.debug_bounds("Close").unwrap().center();
+    stale::before_click(&view, cx, confirm, |v, w, cx| {
+        v.dismiss_group_dialog(w, cx);
+        v.open_group_dialog(crate::viewer::GroupDialog::Close(2), w, cx);
+    });
+    assert_eq!(owners(cx, &view), [1, 2]);
+    cx.simulate_keystrokes("escape");
+    let page = send(cx, list(&review));
+    let (release, gate) = async_channel::bounded(1);
+    cx.update(|_, cx| view.update(cx, |v, _| v.comparison_gate = Some(gate)));
+    click(cx, "Refresh");
+    assert_eq!(send(cx, apply(&page, plan()))["error"]["code"], "busy");
+    drop(release);
+    cx.run_until_parked();
+    assert_eq!(send(cx, list(&review)), page);
+    assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [0]);
+}

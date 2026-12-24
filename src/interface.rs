@@ -8,6 +8,7 @@ use context_ui::DiffLocation;
 pub(crate) mod file_tabs;
 mod files_ui;
 pub(crate) mod find_ui;
+mod group_ui;
 mod hover_docs;
 mod hover_ui;
 mod image_ui;
@@ -15,7 +16,7 @@ mod navigation_ui;
 mod notes_ui;
 mod picker_text;
 mod popup_ui;
-use popup_ui::Placement;
+use popup_ui::{Elevation, Placement};
 mod scrollbar;
 pub(crate) mod selection_scroll;
 mod shortcuts_ui;
@@ -118,13 +119,13 @@ fn search_row() -> Div {
 pub fn column() -> Div {
     div().flex().flex_col()
 }
-fn popup_surface(id: impl Into<ElementId>, p: Palette) -> Stateful<Div> {
+fn popup_surface(id: impl Into<ElementId>, p: Palette, zoom: crate::zoom::Zoom) -> Stateful<Div> {
     column()
         .id(id)
         .overflow_hidden()
         .bg(rgb(p.panel))
         .rounded(dp(20.))
-        .shadow_lg()
+        .shadow(Elevation::Dialog.shadows(zoom))
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
@@ -1243,19 +1244,28 @@ impl Viewer {
             .justify_end()
             .child(self.view_selector(ViewSelector::Workspace, cx))
             .when(switching, |bar| bar.child(div().flex_1()))
-            .when(self.files.enabled && !switching, |bar| {
-                bar.child(
-                    AnyView::from(self.file_tabs.clone()).cached(
-                        StyleRefinement::default()
-                            .flex_1()
-                            .min_w_0()
-                            .h(dp(TAB_HEIGHT)),
-                    ),
-                )
-            })
-            .when(!self.files.enabled && !switching, |bar| {
-                bar.child(div().flex_1())
-            })
+            .when(
+                (self.files.enabled || self.groups.visible()) && !switching,
+                |bar| {
+                    let tabs = if self.files.enabled {
+                        &self.file_tabs
+                    } else {
+                        &self.group_tabs
+                    };
+                    bar.child(
+                        AnyView::from(tabs.clone()).cached(
+                            StyleRefinement::default()
+                                .flex_1()
+                                .min_w_0()
+                                .h(dp(TAB_HEIGHT)),
+                        ),
+                    )
+                },
+            )
+            .when(
+                !self.files.enabled && !self.groups.visible() && !switching,
+                |bar| bar.child(div().flex_1()),
+            )
             .child(
                 icon_button(
                     "find-trigger",
@@ -1315,8 +1325,8 @@ impl Viewer {
         w: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let show_rows =
-            skeleton.is_none() && (!self.rows.is_empty() || self.inline_draft.is_some());
+        let has_draft = self.visible_inline_draft().is_some();
+        let show_rows = skeleton.is_none() && (!self.rows.is_empty() || has_draft);
         column()
             .id("document-pane")
             .relative()
@@ -1334,13 +1344,12 @@ impl Viewer {
                 };
                 s.rounded_t(dp(CARD_RADIUS))
                     .child(startup::diff(self.colors, ink, layout))
-                    .when(
-                        self.is_loading(LoadTrigger::Refresh) && self.inline_draft.is_some(),
-                        |s| s.relative().child(self.refresh_draft_overlay(cx)),
-                    )
+                    .when(self.is_loading(LoadTrigger::Refresh) && has_draft, |s| {
+                        s.relative().child(self.refresh_draft_overlay(cx))
+                    })
             })
             .when(
-                skeleton.is_none() && self.rows.is_empty() && self.inline_draft.is_none(),
+                skeleton.is_none() && self.rows.is_empty() && !has_draft,
                 |s| {
                     let chooser = || {
                         button(
@@ -1361,6 +1370,8 @@ impl Viewer {
                     let state = if self.review.root.as_os_str().is_empty() && !self.error.is_empty()
                     {
                         ReviewState::LoadError
+                    } else if self.groups.empty() {
+                        ReviewState::EmptyGroup
                     } else if self.review.files.is_empty() {
                         ReviewState::NoChanges
                     } else {
@@ -1429,7 +1440,7 @@ impl Viewer {
             .when(
                 skeleton.is_none()
                     && self.incoming.is_none()
-                    && self.inline_draft.is_none()
+                    && !has_draft
                     && self.attribution(WorkspaceMode::Diff).1.is_none()
                     && (self.attribution(WorkspaceMode::Diff).0.is_some()
                         || self.review.source_worktree.is_some()),
@@ -1637,7 +1648,9 @@ impl Viewer {
             .overflow_hidden()
             .rounded(dp(CARD_RADIUS))
             .bg(rgb(p.layer))
-            .when(!dock, |s| s.shadow_lg())
+            .when(!dock, |s| {
+                s.shadow(Elevation::Menu.shadows(self.state.zoom))
+            })
             .track_focus(&self.panel_focus)
             .child(
                 row()
@@ -2435,14 +2448,14 @@ impl Viewer {
     }
     fn swatches(&self, setting: ColorSetting, cx: &Context<Self>) -> Stateful<Div> {
         use gpui_component::ColorName::*;
-        let p = self.colors;
+        let p = self.colors.for_menu();
         let scales = [950, 900, 800, 700, 600, 500, 400, 300, 200, 100, 50];
         column()
             .id("shade-grid")
             .debug_selector(|| "Shade grid".into())
             .w(dp(312.))
             .occlude()
-            .shadow_lg()
+            .shadow(Elevation::Menu.shadows(self.state.zoom))
             .on_mouse_down_out(cx.listener(move |v, event: &MouseDownEvent, _, cx| {
                 if !v.color_pickers[setting as usize]
                     .bounds
@@ -2456,7 +2469,7 @@ impl Viewer {
             .gap_1()
             .p_2()
             .rounded(dp(16.))
-            .bg(rgb(p.panel))
+            .bg(rgb(if p.dark { p.layer } else { p.panel }))
             .children(
                 [Gray, Red, Orange, Yellow, Green, Cyan, Blue, Purple, Pink].map(|family| {
                     row().w_full().gap_1().children(scales.map(|scale| {
@@ -3140,8 +3153,8 @@ impl Viewer {
             .px_4()
             .py_2()
             .gap_2()
-            .bg(rgb(self.colors.layer))
-            .shadow_md()
+            .bg(rgb(self.colors.for_menu().layer))
+            .shadow(Elevation::Menu.shadows(self.state.zoom))
     }
 
     fn review_feedback(
@@ -3197,6 +3210,9 @@ impl Viewer {
 impl Render for Viewer {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.dismiss_stale_menu(w);
+        if self.group_dialog.is_some() && !self.groups_ready() {
+            self.dismiss_group_dialog(w, cx);
+        }
         let p = self.colors;
         let switching = self.is_loading(LoadTrigger::Repository);
         let skeleton = self
@@ -3267,6 +3283,17 @@ impl Render for Viewer {
             .font_weight(FontWeight::NORMAL)
             .line_height(relative(1.35))
             .size_full()
+            .when(self.group_dialog.is_some(), |s| {
+                s.capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                    match e.keystroke.key.as_str() {
+                        "escape" => v.dismiss_group_dialog(w, cx),
+                        "enter" => v.confirm_group(w, cx),
+                        _ => return,
+                    }
+                    w.prevent_default();
+                    cx.stop_propagation();
+                }))
+            })
             .on_modifiers_changed(cx.listener(|v, e: &ModifiersChangedEvent, w, cx| {
                 if !e.modifiers.control {
                     v.finish_tab_cycle(cx);
@@ -3280,13 +3307,18 @@ impl Render for Viewer {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_drag))
             .track_focus(&self.focus)
             .key_context(
-                if self.files.enabled
+                if (self.files.enabled || (self.groups.visible() && self.groups_ready()))
+                    && self.group_dialog.is_none()
                     && self.shortcut_panel.is_none()
                     && self.picker.is_none()
                     && self.diff_menu.is_none()
                     && self.open_swatches.is_none()
                 {
-                    "Review FileView"
+                    if self.files.enabled {
+                        "Review FileView"
+                    } else {
+                        "Review GroupTabs"
+                    }
                 } else {
                     "Review"
                 },
@@ -3295,10 +3327,17 @@ impl Render for Viewer {
                 self.files.enabled && !switching && !self.review_busy(),
                 |s| s.on_action(cx.listener(Viewer::file_tab_command)),
             )
+            .when(
+                !self.files.enabled
+                    && self.groups.visible()
+                    && self.groups_ready()
+                    && self.group_dialog.is_none(),
+                |s| s.on_action(cx.listener(Viewer::group_tab_command)),
+            )
             .text_size(dp(14.))
             .text_color(rgb(p.text))
             .bg(rgb(p.panel))
-            .when(!self.review_busy(), |s| {
+            .when(!self.review_busy() && self.group_dialog.is_none(), |s| {
                 s.on_action(cx.listener(|v, _: &ToggleSidebar, w, cx| v.toggle_sidebar(w, cx)))
                     .on_action(cx.listener(|v, _: &ToggleWorkspaceView, w, cx| {
                         v.switch_view(!v.files.enabled, w, cx)
@@ -3320,6 +3359,10 @@ impl Render for Viewer {
                     }))
             })
             .on_action(cx.listener(|v, _: &DismissPanel, w, cx| {
+                if v.group_dialog.is_some() {
+                    v.dismiss_group_dialog(w, cx);
+                    return;
+                }
                 if v.editor_warning.take().is_some() {
                     cx.notify();
                     return;
@@ -3348,8 +3391,10 @@ impl Render for Viewer {
                 if v.dismiss_find(w, cx) {
                     return;
                 }
-                if (!v.files.enabled && v.inline_draft.is_some())
-                    || (v.draft.is_some() && v.ui.note.read(cx).focus_handle(cx).is_focused(w))
+                if (!v.files.enabled && v.visible_inline_draft().is_some())
+                    || (v.draft.is_some()
+                        && v.inline_draft.is_none()
+                        && v.ui.note.read(cx).focus_handle(cx).is_focused(w))
                 {
                     v.cancel_note(w, cx);
                     return;
@@ -3367,7 +3412,7 @@ impl Render for Viewer {
                 s.on_action(cx.listener(|v, _: &NextMatch, _, cx| v.step(1, cx)))
                     .on_action(cx.listener(|v, _: &PreviousMatch, _, cx| v.step(-1, cx)))
             })
-            .when(!self.review_busy(), |s| {
+            .when(!self.review_busy() && self.group_dialog.is_none(), |s| {
                 s.on_action(
                     cx.listener(|v, _: &ToggleNotes, w, cx| v.toggle_panel(Page::Notes, w, cx)),
                 )
@@ -3450,6 +3495,9 @@ impl Render for Viewer {
             .when(self.picker.is_some(), |root| {
                 root.child(self.quick_picker(w, cx))
             })
+            .when_some(self.group_dialog.as_ref(), |root, dialog| {
+                root.child(self.group_overlay(dialog, w, cx))
+            })
             .children(self.review_feedback(server_toast, warnings, cx))
             .when_some(self.diff_menu.as_ref(), |root, menu| {
                 root.child(self.context_overlay(menu, w, cx))
@@ -3460,7 +3508,7 @@ impl Render for Viewer {
             .on_action(cx.listener(|v, _: &ZoomIn, w, cx| v.change_zoom(1, w, cx)))
             .on_action(cx.listener(|v, _: &ZoomOut, w, cx| v.change_zoom(-1, w, cx)))
             .on_action(cx.listener(|v, _: &ActualSize, w, cx| v.change_zoom(0, w, cx)))
-            .when(!self.review_busy(), |s| {
+            .when(!self.review_busy() && self.group_dialog.is_none(), |s| {
                 s.on_action(cx.listener(|v, _: &ShowShortcuts, w, cx| v.open_shortcuts(w, cx)))
                     .on_action(cx.listener(|v, _: &Preferences, w, cx| {
                         v.close_shortcuts(w, cx);

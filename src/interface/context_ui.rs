@@ -1,7 +1,11 @@
 use super::*;
 use crate::editor::EditorTarget;
 use crate::git::{File, Review};
+use crate::groups::{Group, Subject, UNASSIGNED};
 use crate::whitespace::{Cells, WhitespaceDiff};
+
+const MENU_OUTER_RADIUS: f32 = 16.;
+const MENU_ITEM_RADIUS: f32 = 12.;
 
 #[derive(Clone, Copy)]
 pub(super) struct DiffLocation {
@@ -61,7 +65,7 @@ impl DiffLocation {
                 .filter(|word| viewer.can_define(*word, cx));
             viewer.open_diff_menu(
                 target,
-                MenuOrigin::Document(self.document, word),
+                MenuOrigin::Document(self.document, word, self.file),
                 position,
                 w,
                 cx,
@@ -178,14 +182,24 @@ impl MenuTarget {
 }
 
 enum MenuOrigin {
-    Document(DocumentTarget, Option<CodeWord>),
+    Document(DocumentTarget, Option<CodeWord>, usize),
+    Folder(navigation_ui::TreeFolder),
     Tree(navigation_ui::TreeFile),
 }
 
 impl MenuOrigin {
+    fn subject(&self) -> Subject {
+        match self {
+            Self::Document(_, _, index) => Subject::File(*index),
+            Self::Tree(file) => Subject::File(file.index),
+            Self::Folder(dir) => Subject::Folder(dir.path.clone()),
+        }
+    }
+
     fn current(&self, view: &Viewer) -> bool {
         match self {
-            Self::Document(document, _) => document.current(view),
+            Self::Document(document, _, _) => document.current(view),
+            Self::Folder(folder) => folder.current(view),
             Self::Tree(file) => file.current(view),
         }
     }
@@ -193,6 +207,8 @@ impl MenuOrigin {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Item {
+    AddGroup,
+    RemoveGroup,
     Definition,
     Open,
     Path,
@@ -211,11 +227,76 @@ pub(crate) struct DiffMenu {
     text: Option<String>,
     note_range: Option<(Pos, Pos)>,
     selected: usize,
+    group_version: u64,
+    submenu: Option<usize>,
+    submenu_scroll: ScrollHandle,
     focus: FocusHandle,
     return_focus: Option<FocusHandle>,
 }
 
+struct MenuLayout {
+    width: Pixels,
+    submenu_width: Pixels,
+    margin: Pixels,
+    main: Point<Pixels>,
+    submenu: Point<Pixels>,
+}
+
+struct GroupChoice<'a> {
+    menu: &'a DiffMenu,
+    text: &'a picker_text::PickerText,
+    colors: Palette,
+    width: Pixels,
+    index: usize,
+    group: Option<&'a Group>,
+}
+
 impl DiffMenu {
+    // Keep the menus at their natural widths until the pair no longer fits.
+    fn layout(&self, viewport: Size<Pixels>, zoom: crate::zoom::Zoom) -> MenuLayout {
+        let margin = zoom.px(4.);
+        let has_submenu = self.items.contains(&Item::AddGroup);
+        let available = (viewport.width - margin * 2.).max(px(0.));
+        let overlap = zoom.px(4.).min(available * 0.5);
+        let main = zoom.px(240.);
+        let sub = zoom.px(192.);
+        let width = main.min(if has_submenu {
+            (available + overlap) * (main / (main + sub))
+        } else {
+            available
+        });
+        let submenu_width = sub.min(available + overlap - width);
+        let extension = submenu_width - overlap;
+        let height = zoom.px(8. + 40. * self.items.len() as f32);
+        let top = self
+            .position
+            .y
+            .min(viewport.height - margin - height)
+            .max(margin);
+        let left = self
+            .position
+            .x
+            .min(viewport.width - margin - width)
+            .max(margin);
+        let right_limit = viewport.width - margin - width - extension;
+        let (x, submenu_x) = if !has_submenu {
+            (left, left)
+        } else if left <= right_limit || left + width * 0.5 < viewport.width * 0.5 {
+            let x = left.min(right_limit);
+            (x, x + width - overlap)
+        } else {
+            let x = left.max(margin + extension);
+            (x, x - extension)
+        };
+        MenuLayout {
+            margin,
+            width,
+            submenu_width,
+            main: point(x, top),
+            submenu: point(submenu_x, top + zoom.px(40. * self.selected as f32)),
+        }
+    }
+
     fn enabled(&self, item: Item, can_edit_notes: bool) -> bool {
         item != Item::Note || (can_edit_notes && self.note_range.is_some())
     }
@@ -233,6 +314,20 @@ impl DiffMenu {
 }
 
 impl Viewer {
+    pub(super) fn folder_secondary_click(
+        &self,
+        folder: navigation_ui::TreeFolder,
+        cx: &Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        secondary_click(cx, move |viewer, position, w, cx| {
+            if !folder.current(viewer) || !viewer.groups_ready() {
+                return;
+            }
+            let target = MenuTarget::source(&viewer.review, &folder.path, 1);
+            viewer.open_diff_menu(target, MenuOrigin::Folder(folder.clone()), position, w, cx);
+        })
+    }
+
     pub(super) fn tree_secondary_click(
         &self,
         file: navigation_ui::TreeFile,
@@ -276,10 +371,10 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let (word, text) = match &origin {
-            MenuOrigin::Document(_, word) => {
+            MenuOrigin::Document(_, word, _) => {
                 (*word, self.selected_code().filter(|s| !s.is_empty()))
             }
-            MenuOrigin::Tree(_) => (None, None),
+            MenuOrigin::Tree(_) | MenuOrigin::Folder(_) => (None, None),
         };
         let note_range = if text.is_none() || self.files.enabled {
             None
@@ -302,6 +397,15 @@ impl Viewer {
         if word.is_some() {
             items.push(Item::Definition);
         }
+        if !self.files.enabled && self.groups_ready() {
+            if matches!(origin, MenuOrigin::Folder(_)) {
+                items.clear();
+            }
+            items.push(Item::AddGroup);
+            if self.groups.active() != UNASSIGNED {
+                items.push(Item::RemoveGroup);
+            }
+        }
         if text.is_some() {
             items.push(Item::Copy);
         }
@@ -319,6 +423,9 @@ impl Viewer {
             text,
             note_range,
             selected: 0,
+            group_version: self.groups.version,
+            submenu: None,
+            submenu_scroll: ScrollHandle::new(),
             focus: focus.clone(),
             return_focus,
         });
@@ -328,7 +435,9 @@ impl Viewer {
 
     pub(super) fn dismiss_stale_menu(&mut self, w: &mut Window) {
         if let Some(menu) = &self.diff_menu
-            && !menu.origin.current(self)
+            && (!menu.origin.current(self)
+                || (menu.items.contains(&Item::AddGroup)
+                    && menu.group_version != self.groups.version))
         {
             if menu.focus.is_focused(w) {
                 w.focus(&self.focus);
@@ -349,6 +458,17 @@ impl Viewer {
     }
 
     fn perform_menu_item(&mut self, item: Item, w: &mut Window, cx: &mut Context<Self>) {
+        if item == Item::AddGroup {
+            if let Some(menu) = self.diff_menu.as_mut()
+                && let Some(i) = menu.items.iter().position(|&entry| entry == item)
+            {
+                menu.selected = i;
+                menu.submenu = Some(0);
+                menu.submenu_scroll.scroll_to_item(0);
+                cx.notify();
+            }
+            return;
+        }
         let Some(menu) = self.take_diff_menu(w, cx) else {
             return;
         };
@@ -359,8 +479,14 @@ impl Viewer {
             return;
         }
         match item {
+            Item::AddGroup => unreachable!(),
+            Item::RemoveGroup => {
+                if self.valid_group_menu(&menu) {
+                    self.assign_group(menu.origin.subject(), UNASSIGNED, cx)
+                }
+            }
             Item::Definition => {
-                if let MenuOrigin::Document(_, Some(word)) = menu.origin {
+                if let MenuOrigin::Document(_, Some(word), _) = menu.origin {
                     self.go_to_word(word, menu.position, w, cx);
                 }
             }
@@ -395,35 +521,55 @@ impl Viewer {
         w: &mut Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let p = self.colors;
+        let p = self.colors.for_menu();
         let keys = menu.focus.clone();
         let backdrop = menu.focus.clone();
+        let layout = menu.layout(w.viewport_size(), self.state.zoom);
+        let entrance = self.entrance("context-entry", w, cx);
         let panel = column()
             .id(&menu.focus)
             .debug_selector(|| "Diff context menu".into())
             .track_focus(&menu.focus)
-            .w(dp(240.))
+            .w(layout.width * entrance.scale)
             .max_w_full()
             .p(dp(4.))
-            .rounded(dp(12.))
+            .rounded(dp(MENU_OUTER_RADIUS))
             .bg(rgb(p.layer))
-            .shadow_lg()
+            .shadow(Elevation::Menu.shadows(self.state.zoom))
             .occlude()
             .capture_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
                 let can_edit_notes = v.can_edit_notes();
                 let Some(menu) = v.diff_menu.as_mut().filter(|menu| menu.focus == keys) else {
                     return;
                 };
-                match event.keystroke.key.as_str() {
-                    "down" => menu.navigate(1, can_edit_notes),
-                    "up" => menu.navigate(-1, can_edit_notes),
-                    "enter" | "space" => {
+                match (event.keystroke.key.as_str(), menu.submenu) {
+                    ("left" | "escape", Some(_)) => menu.submenu = None,
+                    (key @ ("down" | "up"), Some(i)) => {
+                        let count = v.groups.data.named.len() + 1;
+                        let index = if key == "down" {
+                            (i + 1) % count
+                        } else {
+                            (i + count - 1) % count
+                        };
+                        menu.submenu = Some(index);
+                        // Index zero is fixed above the scrolling children.
+                        if let Some(row) = index.checked_sub(1) {
+                            menu.submenu_scroll.scroll_to_item(row);
+                        }
+                    }
+                    ("enter" | "space", Some(index)) => v.pick_group(index, w, cx),
+                    ("right", None) if menu.items[menu.selected] == Item::AddGroup => {
+                        v.perform_menu_item(Item::AddGroup, w, cx)
+                    }
+                    ("down", _) => menu.navigate(1, can_edit_notes),
+                    ("up", _) => menu.navigate(-1, can_edit_notes),
+                    ("enter" | "space", _) => {
                         let Some(&item) = menu.items.get(menu.selected) else {
                             return;
                         };
                         v.perform_menu_item(item, w, cx);
                     }
-                    "escape" => {
+                    ("escape", _) => {
                         v.take_diff_menu(w, cx);
                     }
                     _ => return,
@@ -434,6 +580,8 @@ impl Viewer {
             }))
             .children(menu.items.iter().copied().enumerate().map(|(i, item)| {
                 let (title, symbol) = match item {
+                    Item::AddGroup => ("Add to group", Symbol::CategoryPlus),
+                    Item::RemoveGroup => ("Remove from group", Symbol::Close),
                     Item::Definition => ("Go to Definition", Symbol::SourceCode),
                     Item::Open => ("Open in Editor", Symbol::Open),
                     Item::Path => ("Copy File Path", Symbol::Copy),
@@ -454,9 +602,10 @@ impl Viewer {
                     .id(("context-item", i))
                     .debug_selector(move || format!("Context {title}"))
                     .h(dp(40.))
+                    .flex_shrink_0()
                     .px_3()
                     .gap_2()
-                    .rounded(dp(8.))
+                    .rounded(dp(MENU_ITEM_RADIUS))
                     .when(menu.selected == i, |r| r.bg(rgb(p.tint)))
                     .child(symbol.icon(p.dim))
                     .child(label(title, if enabled { p.text } else { p.dim }))
@@ -465,6 +614,9 @@ impl Viewer {
                         label(hint.clone(), p.dim)
                             .debug_selector(move || format!("Shortcut {hint}")),
                     )
+                    .when(item == Item::AddGroup, |r| {
+                        r.child(Symbol::Disclosure.icon(p.dim))
+                    })
                     .when(!enabled, |r| {
                         let reason = if self.can_edit_notes() {
                             "Select a range on one side to add a note"
@@ -484,6 +636,7 @@ impl Viewer {
                                     && menu.items.get(i) == Some(&item)
                                 {
                                     menu.selected = i;
+                                    menu.submenu = (item == Item::AddGroup).then_some(0);
                                     cx.notify();
                                 }
                             }))
@@ -495,6 +648,9 @@ impl Viewer {
                             }))
                     })
             }));
+        let submenu = menu
+            .submenu
+            .map(|_| self.group_submenu(menu, &layout, w, cx));
         div()
             .absolute()
             .inset_0()
@@ -511,12 +667,199 @@ impl Viewer {
                         cx.stop_propagation();
                     })),
             )
-            .child(self.entrance("context-entry", w, cx).panel(
+            .child(entrance.panel(
                 panel,
                 Placement::Pointer {
-                    at: menu.position,
-                    margin: self.state.zoom.px(4.),
+                    at: layout.main,
+                    margin: layout.margin,
                 },
             ))
+            .children(submenu)
+    }
+}
+
+impl Viewer {
+    fn valid_group_menu(&self, menu: &DiffMenu) -> bool {
+        self.groups_ready()
+            && !self.files.enabled
+            && menu.group_version == self.groups.version
+            && menu.origin.current(self)
+    }
+
+    fn pick_group(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.take_diff_menu(w, cx) else {
+            return;
+        };
+        if !self.valid_group_menu(&menu) || menu.submenu.is_none() {
+            return;
+        }
+        let subject = menu.origin.subject();
+        if index == 0 {
+            self.open_group_dialog(
+                GroupDialog::Create {
+                    subject,
+                    error: None,
+                },
+                w,
+                cx,
+            )
+        } else if let Some(group) = self.groups.data.named.get(index - 1) {
+            self.assign_group(subject, group.id, cx)
+        }
+    }
+
+    fn group_choice(
+        &self,
+        choice: GroupChoice<'_>,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let GroupChoice {
+            menu,
+            text,
+            colors,
+            width,
+            index,
+            group,
+        } = choice;
+        let selected = menu.submenu == Some(index);
+        let p = colors.for_row(selected);
+        let hover = menu.focus.clone();
+        let click = menu.focus.clone();
+        let name = group.map_or("New group", |group| group.name.as_str());
+        let title = name.to_owned();
+        let checked = group.is_some_and(|group| group.id == self.groups.active());
+        // Section and row padding, leading icon, gaps, and optional check.
+        let leading = if group.is_some() { 12. } else { 16. };
+        let reserved = 8. + 24. + leading + 8. + if checked { 24. } else { 0. };
+        let label = text.prepare(
+            text.label(title.clone(), p.text)
+                .fit(width - self.state.zoom.px(reserved)),
+            w,
+        );
+        let hint = label.truncated(name).then(|| title.clone());
+        row()
+            .id(("choose-group", index))
+            .debug_selector(move || format!("Group choice {title}"))
+            .w_full()
+            .flex_shrink_0()
+            .h(dp(40.))
+            .px_3()
+            .gap_2()
+            .rounded(dp(MENU_ITEM_RADIUS))
+            .cursor_pointer()
+            .when(selected, |r| r.bg(rgb(p.tint)))
+            .child(match group {
+                None => Symbol::Plus.icon(p.dim).into_any_element(),
+                Some(group) => file_tabs::group_dot(group.id, p).into_any_element(),
+            })
+            .child(
+                row().flex_1().min_w_0().overflow_hidden().child(
+                    label
+                        .element()
+                        .debug_selector(move || format!("Group label {index}")),
+                ),
+            )
+            .when_some(hint, |r, hint| {
+                r.tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
+                })
+            })
+            .when(checked, |r| r.child(Symbol::Check.icon(p.dim)))
+            .on_hover(cx.listener(move |v, over, _, cx| {
+                if *over
+                    && let Some(m) = &mut v.diff_menu
+                    && m.focus == hover
+                    && m.submenu.is_some()
+                {
+                    m.submenu = Some(index);
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |v, _, w, cx| {
+                cx.stop_propagation();
+                if v.diff_menu.as_ref().is_some_and(|m| m.focus == click) {
+                    v.pick_group(index, w, cx);
+                }
+            }))
+    }
+
+    fn group_submenu(
+        &self,
+        menu: &DiffMenu,
+        layout: &MenuLayout,
+        w: &mut Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let p = self.colors.for_menu();
+        let zoom = self.state.zoom;
+        let entrance = self.entrance("group-submenu-entry", w, cx);
+        let margin = layout.margin;
+        let groups = &self.groups.data.named;
+        let text = picker_text::PickerText::new(self, entrance.scale, w);
+        let choice = |index, group| {
+            self.group_choice(
+                GroupChoice {
+                    menu,
+                    text: &text,
+                    colors: p,
+                    width: layout.submenu_width,
+                    index,
+                    group,
+                },
+                w,
+                cx,
+            )
+        };
+        let outer = dp(MENU_OUTER_RADIUS);
+        let inner = dp(GROUP_INNER_RADIUS);
+        let pinned = column()
+            .debug_selector(|| "Group submenu header".into())
+            .flex_shrink_0()
+            .p(dp(4.))
+            .rounded_t(outer)
+            .rounded_b(if groups.is_empty() { outer } else { inner })
+            .bg(rgb(p.layer))
+            .child(choice(0, None));
+        let panel = column()
+            .id("group-submenu")
+            .debug_selector(|| "Group submenu".into())
+            .w(layout.submenu_width * entrance.scale)
+            .rounded(outer)
+            .shadow(Elevation::Menu.shadows(zoom))
+            .occlude()
+            .gap(dp(2.))
+            .child(pinned)
+            .when(!groups.is_empty(), |panel| {
+                let available = w.viewport_size().height - margin * 2. - zoom.px(48. + 2.);
+                let height = zoom
+                    .px(8. + 40. * groups.len() as f32)
+                    .min(available.max(px(0.)));
+                panel.child(
+                    column()
+                        .id("group-submenu-list")
+                        .debug_selector(|| "Group submenu list".into())
+                        .h(height * entrance.scale)
+                        .p(dp(4.))
+                        .rounded_t(inner)
+                        .rounded_b(outer)
+                        .bg(rgb(p.layer))
+                        .overflow_y_scroll()
+                        .track_scroll(&menu.submenu_scroll)
+                        .children(
+                            groups
+                                .iter()
+                                .enumerate()
+                                .map(|(i, group)| choice(i + 1, Some(group))),
+                        ),
+                )
+            });
+        entrance.panel(
+            panel,
+            Placement::Pointer {
+                at: layout.submenu,
+                margin,
+            },
+        )
     }
 }

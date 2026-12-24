@@ -1,5 +1,11 @@
 # Ziff changelog
 
+## Unreleased
+
+- Split a merge request or branch comparison into review groups from the Diff context menu. Switch groups with the same shortcuts as File tabs. Ziff saves groups locally and keeps the sidebar, Find and Quick Open focused on the active group.
+- Agents can inspect assignments with `ziff group list` and create groups or move files in a single update with `ziff group apply`.
+- Floating menus and dialogs use layered shadows in both themes. In dark mode, lighter surfaces help them stand out from the workspace.
+
 ## 1.4.2 — 2026-12-21
 
 - In **Settings → File tabs**, turn on **Cycle tabs in recently viewed order** to switch between recent files with **Ctrl+Tab**. The default still follows the tab bar.

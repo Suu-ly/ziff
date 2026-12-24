@@ -1,0 +1,298 @@
+//! Review identities and file membership are independent of the current filters,
+//! UI row numbers, and the contents used for the reviewed-file checklist.
+use crate::{
+    git::Review,
+    integration::{ReviewSession, Target},
+    store::path_key,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+};
+
+pub(crate) const UNASSIGNED: usize = 0;
+pub(crate) const UNASSIGNED_NAME: &str = "Unassigned";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Scope {
+    MergeRequest {
+        provider: String,
+        target: Target,
+    },
+    Branches {
+        root: PathBuf,
+        source: String,
+        target: String,
+    },
+}
+
+impl Scope {
+    pub fn for_review(review: &Review, session: Option<&ReviewSession>) -> Self {
+        match session {
+            Some(s) => Self::MergeRequest {
+                provider: s.provider.into(),
+                target: s.target.clone(),
+            },
+            None => Self::Branches {
+                root: review.root.clone(),
+                source: review.source.clone(),
+                target: review.target.clone(),
+            },
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct SavedGroups(Vec<(Scope, Groups)>);
+
+impl SavedGroups {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn load(&self, scope: &Scope) -> Groups {
+        self.0
+            .iter()
+            .find(|(key, _)| key == scope)
+            .map(|(_, groups)| groups.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn replace(&mut self, scope: &Scope, next: Groups) -> Groups {
+        if let Some(i) = self.0.iter().position(|(key, _)| key == scope) {
+            if next.named.is_empty() {
+                return self.0.remove(i).1;
+            }
+            return std::mem::replace(&mut self.0[i].1, next);
+        }
+        if !next.named.is_empty() {
+            self.0.push((scope.clone(), next));
+        }
+        Groups::default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Group {
+    pub id: usize,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Groups {
+    last_id: usize,
+    pub named: Vec<Group>,
+    // Unassigned is implicit. The same path can have at most one owner.
+    assignments: BTreeMap<String, usize>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Subject {
+    File(usize),
+    Folder(PathBuf),
+}
+
+impl Subject {
+    pub fn files(&self, review: &Review) -> Vec<usize> {
+        match self {
+            Self::File(file) => vec![*file],
+            Self::Folder(dir) => review
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.path.starts_with(dir) && f.path != *dir)
+                .map(|(i, _)| i)
+                .collect(),
+        }
+    }
+}
+
+impl Groups {
+    pub fn ids(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(UNASSIGNED).chain(self.named.iter().map(|g| g.id))
+    }
+
+    pub fn create(&mut self, name: &str) -> Result<usize> {
+        let name = name.trim();
+        ensure!(
+            !name.is_empty() && !name.contains(char::is_control) && name.chars().count() <= 100,
+            "Enter a group name of 1 to 100 characters on one line."
+        );
+        ensure!(
+            !name.eq_ignore_ascii_case(UNASSIGNED_NAME)
+                && !self.named.iter().any(|g| g.name.eq_ignore_ascii_case(name)),
+            "That group name is already in use."
+        );
+        self.last_id = self
+            .last_id
+            .checked_add(1)
+            .context("No group IDs available")?;
+        self.named.push(Group {
+            id: self.last_id,
+            name: name.into(),
+        });
+        Ok(self.last_id)
+    }
+
+    pub fn close(&mut self, id: usize) {
+        self.named.retain(|g| g.id != id);
+        self.assignments.retain(|_, owner| *owner != id);
+        if self.named.is_empty() {
+            self.last_id = 0;
+        }
+    }
+
+    pub fn assign(&mut self, review: &Review, change: Assignment<'_>) -> Result<()> {
+        ensure!(
+            self.named.iter().any(|group| group.id == change.to),
+            "Unknown group {}",
+            change.to
+        );
+        ensure!(!change.files.is_empty(), "No changed files selected");
+        for &i in change.files {
+            let f = review.files.get(i).context("Unknown changed file")?;
+            self.assignments.insert(path_key(&f.path), change.to);
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, review: &Review, change: Removal<'_>) {
+        for &i in change.files {
+            let key = path_key(&review.files[i].path);
+            if self.assignments.get(&key) == Some(&change.from) {
+                self.assignments.remove(&key);
+            }
+        }
+    }
+
+    // Only use an old Git name when it has exactly one destination and
+    // isn't also a current path. A copy must not inherit the original's group.
+    pub fn reconcile(&mut self, review: &Review) -> bool {
+        if self.assignments.is_empty() {
+            return false;
+        }
+        let mut origins = HashMap::new();
+        let mut paths = HashSet::new();
+        for file in &review.files {
+            paths.insert(&file.path);
+            if file.status == 'R' {
+                *origins.entry(&file.before).or_insert(0) += 1;
+            }
+        }
+        // A pinned snapshot can temporarily omit paths from the branch diff.
+        let mut next = if review.pins.exact() {
+            self.assignments.clone()
+        } else {
+            BTreeMap::new()
+        };
+        for f in &review.files {
+            let path = path_key(&f.path);
+            let mut owner = self.assignments.get(&path);
+            if f.status == 'R' && !paths.contains(&f.before) && origins.get(&f.before) == Some(&1) {
+                let old = path_key(&f.before);
+                owner = owner.or_else(|| self.assignments.get(&old));
+                // A retained alias could restore a removed assignment on the next refresh.
+                next.remove(&old);
+            }
+            if let Some(&id) = owner {
+                next.insert(path, id);
+            }
+        }
+        if self.assignments == next {
+            return false;
+        }
+        self.assignments = next;
+        true
+    }
+
+    pub fn membership(&self, review: &Review) -> Vec<usize> {
+        if self.named.is_empty() {
+            return Vec::new();
+        }
+        if self.assignments.is_empty() {
+            return vec![UNASSIGNED; review.files.len()];
+        }
+        review
+            .files
+            .iter()
+            .map(|f| {
+                self.assignments
+                    .get(&path_key(&f.path))
+                    .copied()
+                    .unwrap_or(UNASSIGNED)
+            })
+            .collect()
+    }
+}
+
+pub(crate) struct Assignment<'a> {
+    pub files: &'a [usize],
+    pub to: usize,
+}
+
+pub(crate) struct Removal<'a> {
+    pub files: &'a [usize],
+    pub from: usize,
+}
+
+// JSON accepts exact Git paths or the opaque file indices returned by the
+// matching review. Indices also work for paths that are not UTF-8.
+#[derive(Deserialize, Debug)]
+#[serde(untagged)]
+enum FileRef {
+    Id(usize),
+    Path(String),
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct GroupPlan {
+    groups: Vec<Allocation>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct Allocation {
+    name: Option<String>,
+    id: Option<usize>,
+    files: Vec<FileRef>,
+}
+
+impl GroupPlan {
+    pub(crate) fn apply(self, review: &Review, existing: &Groups) -> Result<Groups> {
+        ensure!(!self.groups.is_empty(), "Expected a nonempty groups array");
+        let lookup: HashMap<_, _> = review
+            .files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, file)| Some((file.path.to_str()?, i)))
+            .collect();
+        let mut next = existing.clone();
+        let mut seen = HashSet::new();
+        let mut destinations = HashSet::new();
+        for group in self.groups {
+            let to = match (group.name, group.id) {
+                (Some(name), None) => next.create(&name)?,
+                (None, Some(id)) if existing.named.iter().any(|g| g.id == id) => id,
+                _ => anyhow::bail!("Specify a new group name or an existing group ID"),
+            };
+            ensure!(destinations.insert(to), "Duplicate destination group");
+            let mut files = Vec::new();
+            for file in group.files {
+                let i = match file {
+                    FileRef::Id(i) => i,
+                    FileRef::Path(path) => *lookup
+                        .get(path.as_str())
+                        .with_context(|| format!("Unknown file {path}"))?,
+                };
+                ensure!(seen.insert(i), "File {i} appears more than once");
+                files.push(i);
+            }
+            next.assign(review, Assignment { files: &files, to })?;
+        }
+        Ok(next)
+    }
+}

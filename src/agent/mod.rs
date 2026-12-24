@@ -3,7 +3,7 @@ mod cli;
 mod ipc;
 
 use crate::integration::{Position, ReviewProvider};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
@@ -56,6 +56,15 @@ pub enum Intent {
         target: String,
         source_rev: Option<String>,
         target_rev: Option<String>,
+    },
+    GroupList {
+        review: String,
+        cursor: Option<String>,
+    },
+    GroupApply {
+        review: String,
+        version: u64,
+        plan: crate::groups::GroupPlan,
     },
     AddNote {
         review: String,
@@ -135,6 +144,43 @@ const CORE: &[Action] = &[
         inputs: &[],
         result: "review",
         parse: |_| Ok(Intent::Status),
+    },
+    Action {
+        name: "group list",
+        description: "List all changed files and their review groups, including filtered files",
+        inputs: &[
+            Input::required("review", "review ID from status"),
+            Input::optional("cursor", "next_cursor from the previous page"),
+        ],
+        result: "groups, files with group_id (null for Unassigned), version, next_cursor",
+        parse: |args| {
+            Ok(Intent::GroupList {
+                review: args["review"].clone(),
+                cursor: args.get("cursor").cloned(),
+            })
+        },
+    },
+    Action {
+        name: "group apply",
+        description: "Create groups and move only listed files in one saved update",
+        inputs: &[
+            Input::required("review", "review ID from status"),
+            Input::required("if-version", "version from group list"),
+            Input::required(
+                "plan",
+                r#"JSON or - for stdin. Example {"groups":[{"name":"API","files":["src/api.ts"]},{"id":1,"files":[2]}]}. Use name for new groups, id for existing groups, and paths or file IDs from group list."#,
+            ),
+        ],
+        result: "saved with review, version, group_count and assigned_count",
+        parse: |args| {
+            Ok(Intent::GroupApply {
+                review: args["review"].clone(),
+                version: args["if-version"]
+                    .parse()
+                    .context("Expected numeric --if-version from group list")?,
+                plan: serde_json::from_str(&args["plan"]).context("Expected a JSON group plan")?,
+            })
+        },
     },
     Action {
         name: "note add",

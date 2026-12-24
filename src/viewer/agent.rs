@@ -126,8 +126,104 @@ impl Viewer {
         json!({"status":"saved","review":id})
     }
 
+    fn group_request_error(&self, review: &str) -> Option<Value> {
+        if self.pending.is_some() || self.review_load.is_some() {
+            return Some(error("busy", "A comparison is loading"));
+        }
+        if self.review.head.is_empty() || self.agent_id() != review {
+            return Some(error(
+                "stale_review",
+                "The comparison changed. Inspect ziff status before retrying.",
+            ));
+        }
+        None
+    }
+
+    fn agent_group_list(&self, review: &str, cursor: Option<&str>) -> Value {
+        if let Some(err) = self.group_request_error(review) {
+            return err;
+        }
+        let version = self.groups.version;
+        let groups = &self.groups.data.named;
+        let files = &self.review.files;
+        let count = groups.len().max(files.len());
+        let mut start = 0;
+        if let Some(cursor) = cursor {
+            let Some((v, offset)) = cursor
+                .split_once(':')
+                .and_then(|(v, i)| Some((v.parse::<u64>().ok()?, i.parse::<usize>().ok()?)))
+            else {
+                return error("invalid_cursor", "Use next_cursor from group list");
+            };
+            if v != version {
+                return error("stale_groups", "Groups changed. Restart group list.");
+            }
+            if offset >= count {
+                return error("invalid_cursor", "Cursor past last page");
+            }
+            start = offset;
+        }
+        // Bound both arrays, including when there are more groups than files.
+        let end = (start + 128).min(count);
+        let listed: Vec<_> = files
+            .iter()
+            .enumerate()
+            .take(end)
+            .skip(start)
+            .map(|(id, file)| {
+                let group = self.groups.owner(id);
+                json!({
+                    "id": id,
+                    "path": file.path.to_string_lossy(),
+                    "status": file.status,
+                    "group_id": (group != crate::groups::UNASSIGNED).then_some(group)
+                })
+            })
+            .collect();
+        json!({
+            "status": "ready", "review": review, "version": version, "files": listed,
+            "groups": &groups[start.min(groups.len())..end.min(groups.len())],
+            "next_cursor": (end < count).then(|| format!("{version}:{end}"))
+        })
+    }
+
+    fn agent_group_apply(
+        &mut self,
+        review: &str,
+        version: u64,
+        plan: crate::groups::GroupPlan,
+        cx: &mut Context<Self>,
+    ) -> Value {
+        if let Some(err) = self.group_request_error(review) {
+            return err;
+        }
+        if version != self.groups.version {
+            return error(
+                "stale_groups",
+                "Groups changed. Inspect ziff group list before retrying.",
+            );
+        }
+        if self.group_dialog.is_some() {
+            return error("busy", "A group dialog is open");
+        }
+        let next = match plan.apply(&self.review, &self.groups.data) {
+            Ok(next) => next,
+            Err(e) => return error("invalid_group_plan", e),
+        };
+        if let Err(e) = self.save_groups(next, cx) {
+            return error("save_failed", e);
+        }
+        json!({
+            "status": "saved", "review": review, "version": self.groups.version,
+            "group_count": self.groups.data.named.len(),
+            "assigned_count": self.groups.assigned_count()
+        })
+    }
+
     fn switch_conflict(&self) -> Option<Value> {
-        if self.draft.is_some() {
+        if self.group_dialog.is_some() {
+            Some(error("busy", "A group dialog is open"))
+        } else if self.draft.is_some() {
             Some(error(
                 "draft_open",
                 "Save or cancel the current note before changing reviews",
@@ -160,6 +256,16 @@ impl Viewer {
                     self.agent_status()
                 };
                 let _ = reply.send(status);
+            }
+            Intent::GroupList { review, cursor } => {
+                let _ = reply.send(self.agent_group_list(&review, cursor.as_deref()));
+            }
+            Intent::GroupApply {
+                review,
+                version,
+                plan,
+            } => {
+                let _ = reply.send(self.agent_group_apply(&review, version, plan, cx));
             }
             Intent::AddNote {
                 review,
