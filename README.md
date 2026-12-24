@@ -93,7 +93,11 @@ Start with `ziff --help` for a complete review workflow. Use `ziff group --help`
 
 Run `ziff actions --json` for the installed edition’s commands. Each built-in action includes its inputs, prerequisites, example, guidance and a JSON Schema for successful replies in `result_schema`. The catalog also provides a shared `error_schema` for failures. Use `ziff note add --help --json` to request just one action.
 
-Check `ziff --version` for the build, edition and protocol. In JSON, `cli_version` identifies the build and the catalog’s `version` identifies the protocol. If help opens a window or prints nothing, check `command -v ziff`. Install the updated package to replace `/usr/local/bin/ziff`. For a developer install, run `sh scripts/bundle.sh` followed by `sh scripts/install.sh` to update both the app and launcher. You can also try `cargo run --locked -- --help` without installing.
+Check `ziff --version` for the build, edition and protocol. In JSON, `cli_version` identifies the build and the catalog’s `version` identifies the protocol.
+
+If you replaced only `/Applications/Ziff.app` and still have the pre-1.5 system launcher, open the app and choose **Update CLI**. Approve the administrator prompt to update `/usr/local/bin/ziff` for all users. If you choose **Not Now**, the same option remains in Settings. The installer already updates both files. Ziff skips custom scripts, symlinks and paths writable by other users.
+
+If help opens a window or prints nothing, check `command -v ziff` for a different launcher earlier on your PATH. You can also run `/Applications/Ziff.app/Contents/MacOS/Ziff --cli --help` directly. For a developer install, run `sh scripts/bundle.sh` followed by `sh scripts/install.sh` to update both the app and launcher.
 
 ```sh
 ziff -C "$repo" compare --source topic --target main --source-rev worktree --json

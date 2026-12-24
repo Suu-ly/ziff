@@ -9,12 +9,30 @@ pub use crate::agent::{
 pub use crate::interface::{button_body, button_frame, column, control, label, row, spinner};
 use crate::{git::RevisionPins, viewer::Viewer};
 pub use crate::{icons::Symbol, operation::Operation, store::Side, theme::Palette, zoom::dp};
-use gpui::{App, Div, Stateful, WeakEntity};
+use gpui::{App, Div, Stateful, WeakEntity, Window};
 use gpui_component::input::Input;
 pub(crate) use notes::{ImportId, Origin, import_notes};
 use serde::{Deserialize, Serialize};
 pub(crate) use snapshot::matching_remote;
 use std::{path::PathBuf, sync::Arc};
+
+#[cfg(feature = "test-support")]
+pub use crate::launcher::test_migrated_launcher;
+
+/// Schedule a startup hook once the viewer window is ready. Hooks run in
+/// registration order, before any asynchronous installation prompts.
+pub fn on_first_frame(cx: &mut App, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
+    // The window is still being constructed when the integration attaches.
+    cx.defer(move |cx| {
+        if let Some(window) = cx.windows().first().copied() {
+            let _ = window.update(cx, |_, window, _| {
+                window.on_next_frame(callback);
+                // Deferred startup runs outside rendering, with no current view to animate.
+                window.refresh();
+            });
+        }
+    });
+}
 
 pub struct Integration {
     pub provider: Arc<dyn ReviewProvider>,

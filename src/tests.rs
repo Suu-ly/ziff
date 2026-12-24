@@ -5989,3 +5989,63 @@ fn symbol_hover_follows_the_pointer_and_revision(cx: &mut gpui::TestAppContext) 
     move_to(cx, Side::Source);
     expect_card(cx, "current");
 }
+
+#[gpui::test]
+fn launcher_offer_is_once_with_retry_from_settings(cx: &mut gpui::TestAppContext) {
+    use crate::launcher::State;
+    use std::time::Duration;
+
+    let data = tempfile::tempdir().unwrap();
+    let (view, w) = open_profile(data.path(), None, cx);
+    let check = |w: &mut gpui::VisualTestContext, legacy| {
+        w.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.launcher.needs_update = if legacy { || true } else { || false };
+                v.launcher.migrate = || panic!("unexpected launcher migration");
+                v.check_launcher(window.window_handle(), data.path().to_owned(), cx);
+            });
+        });
+        w.run_until_parked();
+    };
+    check(w, false);
+    assert!(!w.has_pending_prompt());
+    check(w, true);
+    assert!(
+        w.pending_prompt()
+            .unwrap()
+            .1
+            .contains("/usr/local/bin/ziff")
+    );
+    w.simulate_prompt_answer("Not Now");
+    w.run_until_parked();
+    check(w, true);
+    assert!(!w.has_pending_prompt());
+    w.simulate_keystrokes("cmd-,");
+    w.executor().advance_clock(Duration::from_millis(300));
+    w.update(|window, _| window.refresh());
+    w.run_until_parked();
+    for success in [false, true] {
+        let button = w.debug_bounds("Update CLI").unwrap();
+        assert!(button.bottom() < w.debug_bounds("Repository row").unwrap().top());
+        w.update(|_, cx| {
+            view.update(cx, |u, _| {
+                u.launcher.migrate = if success { || true } else { || false };
+            })
+        });
+        w.simulate_click(button.center(), Default::default());
+        w.run_until_parked();
+        w.simulate_prompt_answer("Update CLI");
+        w.run_until_parked();
+        w.update(|_, cx| {
+            let u = view.read(cx);
+            assert_eq!(
+                u.launcher.state,
+                if success {
+                    State::Updated
+                } else {
+                    State::Available
+                }
+            );
+        });
+    }
+}

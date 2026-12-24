@@ -185,6 +185,7 @@ pub struct Viewer {
     preparing_file: std::sync::Weak<()>,
     pub(crate) server_notices: server_notices::ServerNotices,
     pub(crate) warnings: server_notices::Warnings,
+    pub(crate) launcher: crate::launcher::Launcher,
     pub(crate) editor_warning: Option<(crate::editor::Mismatch, usize)>,
     pub(crate) editor_request: usize,
     pub(crate) language_servers:
@@ -591,6 +592,7 @@ impl Viewer {
         let mut this = Self {
             server_notices: Default::default(),
             warnings: Default::default(),
+            launcher: crate::launcher::Launcher::installed(),
             editor_warning: None,
             editor_request: 0,
             language_servers,

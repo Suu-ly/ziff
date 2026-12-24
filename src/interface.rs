@@ -2853,10 +2853,15 @@ impl Viewer {
             .px_4()
             .pb_4()
             .gap_4()
+            .children(
+                self.integration
+                    .as_ref()
+                    .and_then(|i| i.ui.settings_header(p, cx)),
+            )
+            .children(self.launcher_row(p, cx))
             .when_some(self.integration.as_ref(), |s, i| {
                 let (title, content) = i.ui.settings(p, cx);
-                s.children(i.ui.settings_header(p, cx))
-                    .child(group(title, content))
+                s.child(group(title, content))
             })
             .child(group("Repository", column().child(repo)))
             .child(group(

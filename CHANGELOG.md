@@ -1,5 +1,10 @@
 # Ziff changelog
 
+## 1.5.1 — 2026-12-24
+
+- If you replaced only `/Applications/Ziff.app`, Ziff offers to update the original system launcher once. Choose **Update CLI** and approve the macOS administrator prompt, or return to Settings later. The package already installs both files.
+- The CLI reports the version of the installed edition. Integrations can start the viewer directly with their own launch arguments.
+
 ## 1.5.0 — 2026-12-24
 
 - Both commit pickers now show added and removed lines next to **Uncommitted changes**. The counts compare each checkout with its own HEAD and refresh when you reopen the picker.

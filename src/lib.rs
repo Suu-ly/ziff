@@ -14,6 +14,7 @@ mod icons;
 mod image_preview;
 pub mod integration;
 mod interface;
+mod launcher;
 mod lsp;
 mod menus;
 mod motion;
@@ -124,6 +125,15 @@ pub fn run_gui(config: AppConfig) {
             )
             .expect("open Ziff window");
         let owner = owner.unwrap();
+        // Integration startup hooks register during mount, before this check.
+        if launcher::installed_app() {
+            let viewer = owner.downgrade();
+            integration::on_first_frame(cx, move |window, cx| {
+                let _ = viewer.update(cx, |v, cx| {
+                    v.check_launcher(window.window_handle(), store::support(), cx);
+                });
+            });
+        }
         match agent::listen(registry) {
             Ok(commands) => {
                 let viewer = owner.clone();
