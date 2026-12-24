@@ -274,18 +274,17 @@ impl Entrance {
         panel: impl Styled + IntoElement + 'static,
         placement: Placement,
     ) -> impl IntoElement {
-        self.place(panel, move |_, _| Some(placement))
+        self.place(move |_, _| Some((panel, placement)))
     }
 
-    pub fn place(
+    pub fn place<T: Styled + IntoElement + 'static>(
         self,
-        panel: impl Styled + IntoElement + 'static,
-        placement: impl FnOnce(&mut Window, &mut App) -> Option<Placement> + 'static,
+        resolve: impl FnOnce(&mut Window, &mut App) -> Option<(T, Placement)> + 'static,
     ) -> impl IntoElement {
-        let mut panel = panel.opacity(self.opacity).into_any_element();
         canvas(
             move |viewport, w, cx| {
-                let placement = placement(w, cx)?;
+                let (panel, placement) = resolve(w, cx)?;
+                let mut panel = panel.opacity(self.opacity).into_any_element();
                 let rem = w.rem_size();
                 let scaled = rem * self.scale;
                 // Use the same geometry for layout, hit testing, text and paint.

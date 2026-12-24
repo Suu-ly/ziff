@@ -17,6 +17,56 @@ pub const THEMES: &[&str] = &[
     "Solarized Light",
 ];
 
+/// Store the control positions, since RGB loses hue on gray and saturation on black or white.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct Swatch {
+    pub hue: u8,
+    pub lightness: u8,
+    pub saturation: u8,
+}
+
+impl Swatch {
+    pub const HUES: u8 = 10;
+    pub const MAX: u8 = 10;
+
+    pub(crate) fn hue_label(hue: u8) -> String {
+        format!("Hue {}°", u16::from(hue) * 360 / u16::from(Self::HUES))
+    }
+
+    pub fn nearest(rgb: u32) -> Self {
+        let color = gpui::Hsla::from(gpui::rgb(rgb));
+        Self {
+            hue: (color.h * Self::HUES as f32).round() as u8 % Self::HUES,
+            lightness: (color.l * Self::MAX as f32).round() as u8,
+            saturation: (color.s * Self::MAX as f32).round() as u8,
+        }
+    }
+
+    pub fn normalized(self) -> Self {
+        Self {
+            hue: self.hue % Self::HUES,
+            lightness: self.lightness.min(Self::MAX),
+            saturation: self.saturation.min(Self::MAX),
+        }
+    }
+
+    pub fn rgb(self) -> u32 {
+        let value = self.normalized();
+        color_rgb(gpui::hsla(
+            value.hue as f32 / Self::HUES as f32,
+            value.saturation as f32 / Self::MAX as f32,
+            value.lightness as f32 / Self::MAX as f32,
+            1.,
+        ))
+    }
+}
+
+pub(crate) fn color_rgb(color: gpui::Hsla) -> u32 {
+    let c = color.to_rgb();
+    let byte = |channel: f32| (channel * 255.).round() as u32;
+    (byte(c.r) << 16) | (byte(c.g) << 8) | byte(c.b)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum ColorChoice {
     #[default]
@@ -26,15 +76,11 @@ pub enum ColorChoice {
     Rose,
     Lilac,
     Custom(u32),
+    Hsl(Swatch),
 }
 impl ColorChoice {
     #[cfg(test)]
     pub const PRESETS: [Self; 5] = [Self::Theme, Self::Blue, Self::Teal, Self::Rose, Self::Lilac];
-    pub fn from_color(color: gpui::Hsla) -> Self {
-        let c = color.to_rgb();
-        let byte = |channel: f32| (channel * 255.).round() as u32;
-        Self::Custom((byte(c.r) << 16) | (byte(c.g) << 8) | byte(c.b))
-    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Theme => "Follow code theme",
@@ -67,6 +113,7 @@ impl ColorChoice {
                 }
             }
             Self::Custom(rgb) => rgb & 0xffffff,
+            Self::Hsl(swatch) => swatch.rgb(),
         }
     }
 }
@@ -146,7 +193,7 @@ pub(crate) fn contrast(left: u32, right: u32) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-fn contrasting_ink(surface: u32) -> u32 {
+pub(crate) fn contrasting_ink(surface: u32) -> u32 {
     if contrast(surface, 0) >= contrast(surface, 0xffffff) {
         0
     } else {
@@ -491,7 +538,10 @@ impl Palette {
     }
 
     pub(crate) fn for_tabs(self) -> Self {
-        self.with_readable_labels(self.tab_hover(true))
+        Self {
+            dim: self.for_row(false).dim,
+            ..self.with_readable_labels(self.tab_hover(true))
+        }
     }
 
     pub(crate) fn tab_hover(&self, active: bool) -> u32 {
@@ -823,15 +873,18 @@ mod tests {
                             "{name} {background:?} dialog button"
                         );
                         let tabs = p.for_tabs();
+                        assert_eq!(tabs.layer, p.layer);
+                        assert_eq!(tabs.dim, p.for_row(false).dim);
+                        assert_ne!(tabs.border, tabs.layer);
                         for active in [false, true] {
                             let hover = tabs.tab_hover(active);
                             let resting = if active { tabs.layer } else { tabs.panel };
+                            let ink = if active { tabs.text } else { tabs.dim };
                             assert_eq!(hover, mix(resting, tabs.text, 8));
                             assert_ne!(hover, resting);
-                            assert_ne!(tabs.border, tabs.layer);
                             assert_ne!(hover, tabs.tab_hover(!active));
                             assert!(
-                                contrast(tabs.text, hover) >= 4.5,
+                                contrast(ink, resting) >= 4.5 && contrast(ink, hover) >= 4.5,
                                 "{name} {background:?} {accent:?} tab {hover:x}"
                             );
                         }

@@ -180,6 +180,7 @@ impl Viewer {
                                             v.open_definition(target.clone(), w, cx);
                                         }
                                     }))
+                                    .map(|button| scroll_button(button, &scroll))
                             })),
                     ),
             )
@@ -500,7 +501,8 @@ impl Viewer {
                 },
             )
             .when(removing, |b| b.text_color(rgb(p.minus)))
-            .debug_selector(|| selector("Language server action")),
+            .debug_selector(|| selector("Language server action"))
+            .map(|button| scroll_button(button, &self.settings_scroll)),
         );
         let error = if let Status::Failed(e) = &install.status {
             Some(e)
@@ -579,7 +581,7 @@ mod tests {
                     let background = Some(gpui::rgb(dialog.panel).into());
                     assert_eq!(v.floating_find(w, cx).style().background, background);
                     assert_eq!(
-                        v.swatches(crate::theme::ColorSetting::Background, cx)
+                        v.swatches(crate::theme::ColorSetting::Background, w, cx)
                             .style()
                             .background,
                         background

@@ -3,6 +3,10 @@ use gpui::{prelude::*, *};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+#[derive(gpui::Action, Clone, PartialEq, Eq)]
+#[action(namespace = review, no_json)]
+pub(crate) struct ColorPickerTab(pub TabDirection);
+
 #[derive(gpui::Action, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[action(namespace = review, no_json)]
 pub enum FileTabCommand {
@@ -286,6 +290,32 @@ impl Bindings {
             }
         }
         cx.bind_keys(bindings);
+        cx.bind_keys([
+            KeyBinding::new(
+                "tab",
+                ColorPickerTab(TabDirection::Forward),
+                Some("ColorPicker"),
+            ),
+            KeyBinding::new(
+                "shift-tab",
+                ColorPickerTab(TabDirection::Backward),
+                Some("ColorPicker"),
+            ),
+        ]);
+        for context in ["FileView > TabStrip", "GroupTabs > TabStrip"] {
+            cx.bind_keys([
+                KeyBinding::new(
+                    "left",
+                    FileTabCommand::Adjacent(TabDirection::Backward),
+                    Some(context),
+                ),
+                KeyBinding::new(
+                    "right",
+                    FileTabCommand::Adjacent(TabDirection::Forward),
+                    Some(context),
+                ),
+            ]);
+        }
         cx.bind_keys(
             FileTabCommand::KEYS
                 .iter()
@@ -330,7 +360,7 @@ impl Viewer {
             return;
         }
         self.dismiss_picker(w, cx);
-        if let Some(setting) = self.open_swatches.take() {
+        if let Some(setting) = self.commit_swatches() {
             w.focus(&self.color_pickers[setting as usize].focus);
         }
         let return_focus = w.focused(cx);

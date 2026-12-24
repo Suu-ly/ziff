@@ -141,7 +141,7 @@ impl Viewer {
                 self.group_name_panel(error.as_deref(), w, cx, entrance.scale),
                 Placement::TopCenter,
             ),
-            GroupDialog::Close(_) => {
+            GroupDialog::Close { .. } => {
                 let zoom = self.state.zoom;
                 let width = zoom.px(380.).min(w.viewport_size().width - zoom.px(16.));
                 (

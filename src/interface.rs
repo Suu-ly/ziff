@@ -3,6 +3,7 @@ use crate::navigation::{PickerKind, RefSide};
 use crate::selection::{SelectionDrag, SelectionUnit};
 use crate::shortcuts::Command as Shortcut;
 use crate::zoom::dp;
+mod color_picker;
 pub(crate) mod context_ui;
 use context_ui::DiffLocation;
 pub(crate) mod file_tabs;
@@ -12,6 +13,8 @@ mod group_ui;
 mod hover_docs;
 mod hover_ui;
 mod image_ui;
+pub(crate) mod keyboard;
+use keyboard::{list_button, reveal_focus, scroll_button};
 mod navigation_ui;
 mod notes_ui;
 mod picker_text;
@@ -102,6 +105,12 @@ enum ViewSelector {
     DiffLayout,
 }
 
+pub(crate) const EDITORS: [(&str, &str); 3] = [
+    ("Cursor", "editors/cursor.svg"),
+    ("VS Code", "editors/vscode.svg"),
+    ("Antigravity", "editors/antigravity.svg"),
+];
+
 const TAB_HEIGHT: f32 = 30.;
 const VIEW_SELECTOR_INSET: f32 = 3.;
 const SEARCH_ROW_HEIGHT: f32 = 48.;
@@ -146,8 +155,10 @@ fn popup_backdrop(id: &'static str) -> Stateful<Div> {
         .items_start()
 }
 
+const SETTINGS_OPTION_GAP: f32 = 2.;
+
 fn settings_options() -> Div {
-    column().w_full().min_w_0().gap(dp(2.))
+    column().w_full().min_w_0().gap(dp(SETTINGS_OPTION_GAP))
 }
 pub fn label(text: impl Into<SharedString>, color: u32) -> Div {
     div()
@@ -978,7 +989,10 @@ impl Viewer {
                     .min_h_0()
                     .flex_1()
                     .when(active, |s| {
-                        s.when_some(self.tree_for(mode).take_reveal_row(), |s, row| {
+                        s.when(!self.tree_for(mode).rows().is_empty(), |s| {
+                            s.child(self.tree_tab_stop(cx))
+                        })
+                        .when_some(self.tree_for(mode).take_reveal_row(), |s, row| {
                             s.child(self.tree_reveal(row))
                         })
                     })
@@ -1057,6 +1071,14 @@ impl Viewer {
         let p = self.colors;
         let pattern_field = |title: &'static str, field: &Entity<InputState>, hint| {
             column()
+                .id(title)
+                .relative()
+                .when(!self.files.enabled, |s| {
+                    s.child(reveal_focus(
+                        &field.read(cx).focus_handle(cx),
+                        &self.filter_scroll,
+                    ))
+                })
                 .gap(dp(8.))
                 .child(label(title, p.dim))
                 .child(if self.files.enabled {
@@ -1123,7 +1145,11 @@ impl Viewer {
                 .tooltip({
                     move |w, cx| gpui_component::tooltip::Tooltip::new(patterns).build(w, cx)
                 });
-            visibility = visibility.child(toggle);
+            visibility = if self.files.enabled {
+                visibility.child(toggle)
+            } else {
+                visibility.child(scroll_button(toggle, &self.filter_scroll))
+            };
         }
         column()
             .w_full()
@@ -1203,7 +1229,7 @@ impl Viewer {
                 )
             })
     }
-    fn view_selector(&self, kind: ViewSelector, cx: &Context<Self>) -> Div {
+    fn view_selector(&self, kind: ViewSelector, w: &Window, cx: &Context<Self>) -> Div {
         let p = self.colors;
         let group = row().gap_1().bg(rgb(p.panel));
         let (id, options, second_selected, group) = match kind {
@@ -1260,13 +1286,19 @@ impl Viewer {
                         ViewSelector::Workspace => segment
                             .h(dp(TAB_HEIGHT - 2. * VIEW_SELECTOR_INSET))
                             .debug_selector(move || format!("{name} view")),
-                        ViewSelector::DiffLayout => segment.flex_1(),
+                        ViewSelector::DiffLayout => {
+                            self.layout_focus.bind(w, &self.settings_scroll)(
+                                segment.flex_1(),
+                                index,
+                                second_selected == second,
+                            )
+                        }
                     }
                 }),
         )
     }
 
-    fn toolbar(&self, _w: &Window, cx: &Context<Self>) -> Div {
+    fn toolbar(&self, w: &Window, cx: &Context<Self>) -> Div {
         let p = self.colors;
         let switching = self.is_loading(LoadTrigger::Repository);
         let document = self.document_target(WorkspaceMode::Diff);
@@ -1278,7 +1310,7 @@ impl Viewer {
             .px(dp(PANE_GAP))
             .w_full()
             .justify_end()
-            .child(self.view_selector(ViewSelector::Workspace, cx))
+            .child(self.view_selector(ViewSelector::Workspace, w, cx))
             .when(switching, |bar| bar.child(div().flex_1()))
             .when(
                 (self.files.enabled || self.groups.visible()) && !switching,
@@ -1871,10 +1903,13 @@ impl Viewer {
                             move |v, _| v.toggle_file(fi),
                         ),
                     )
-                    .child(self.review_checkbox(fi, cx).tab_stop(!self.files.enabled))
+                    .child(list_button(
+                        self.review_checkbox(fi, cx),
+                        !self.files.enabled,
+                    ))
                     .when_some(self.previews.pair(fi).filter(|_| !closed), |r, pair| {
                         if pair.svg() && !f.binary {
-                            r.child(self.svg_toggle(fi, cx).tab_stop(!self.files.enabled))
+                            r.child(list_button(self.svg_toggle(fi, cx), !self.files.enabled))
                         } else {
                             self.playback_button(
                                 r,
@@ -1888,8 +1923,8 @@ impl Viewer {
                         self.editor_button(("open", fi), location, cx, move |v, cx| {
                             v.open_file(fi, cx)
                         })
-                        .tab_stop(!self.files.enabled)
-                        .debug_selector(move || format!("open-file-{fi}")),
+                        .debug_selector(move || format!("open-file-{fi}"))
+                        .map(|button| list_button(button, !self.files.enabled)),
                     ),
             )
     }
@@ -1989,7 +2024,7 @@ impl Viewer {
                             }
                         },
                     )
-                    .tab_stop(!self.files.enabled)
+                    .map(|button| list_button(button, !self.files.enabled))
                 };
                 row()
                     .w_full()
@@ -2457,100 +2492,16 @@ impl Viewer {
         )
     }
     // The root paints after Settings, so the trigger and scroll clip are from this frame.
-    fn swatch_popup(
-        &self,
-        setting: ColorSetting,
-        w: &mut Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let anchor = self.color_pickers[setting as usize].bounds.clone();
-        let view = cx.entity();
-        let entrance = self.entrance(("color-entry", setting as usize), w, cx);
-        entrance.place(self.swatches(setting, cx), move |w, cx| {
-            if let Some(trigger) = anchor.get() {
-                return Some(Placement::Control(trigger));
-            }
-            w.defer(cx, move |_, cx| {
-                view.update(cx, |v, cx| {
-                    if v.open_swatches == Some(setting) {
-                        v.open_swatches = None;
-                        cx.notify();
-                    }
-                })
-            });
-            None
-        })
-    }
-    fn swatches(&self, setting: ColorSetting, cx: &Context<Self>) -> Stateful<Div> {
-        use gpui_component::ColorName::*;
-        let p = self.colors.for_dialog();
-        let scales = [950, 900, 800, 700, 600, 500, 400, 300, 200, 100, 50];
-        column()
-            .id("shade-grid")
-            .debug_selector(|| "Shade grid".into())
-            .w(dp(312.))
-            .occlude()
-            .shadow(Elevation::Menu.shadows(self.state.zoom))
-            .on_mouse_down_out(cx.listener(move |v, event: &MouseDownEvent, _, cx| {
-                if !v.color_pickers[setting as usize]
-                    .bounds
-                    .get()
-                    .is_some_and(|row| row.contains(&event.position))
-                {
-                    v.open_swatches = None;
-                    cx.notify();
-                }
-            }))
-            .gap_1()
-            .p_2()
-            .rounded(dp(16.))
-            .bg(rgb(p.panel))
-            .children(
-                [Gray, Red, Orange, Yellow, Green, Cyan, Blue, Purple, Pink].map(|family| {
-                    row().w_full().gap_1().children(scales.map(|scale| {
-                        let color = family.scale(scale);
-                        let choice = ColorChoice::from_color(color);
-                        let name = format!("{family} {scale}");
-                        let selected = self.state.interface_colors[setting] == choice;
-                        button_shape(SharedString::from(format!("swatch-{name}")))
-                            .debug_selector(|| name.clone())
-                            .h(dp(22.))
-                            .min_w_0()
-                            .flex_1()
-                            .rounded(dp(5.))
-                            .bg(color)
-                            .border_1()
-                            .border_color(transparent_black())
-                            .hover(move |s| s.border_color(rgb(p.text)))
-                            .focus(move |s| s.border_color(rgb(p.accent)))
-                            .when(selected, |r| {
-                                r.child(Symbol::Check.icon(if color.l > 0.5 {
-                                    0
-                                } else {
-                                    0xffffff
-                                }))
-                            })
-                            .tooltip(move |w, cx| {
-                                gpui_component::tooltip::Tooltip::new(name.clone()).build(w, cx)
-                            })
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                v.open_swatches = None;
-                                v.select_color(setting, choice, w, cx);
-                                w.focus(&v.color_pickers[setting as usize].focus);
-                            }))
-                    }))
-                }),
-            )
-    }
     fn color_options(&self, setting: ColorSetting, cx: &Context<Self>) -> Div {
         let p = self.colors;
         let picker = &self.color_pickers[setting as usize];
-        let current = self.state.interface_colors[setting];
-        let preview = |choice: ColorChoice| match (setting, choice) {
-            (ColorSetting::Background, ColorChoice::Theme) => p.theme_sidebar,
-            _ => choice.seed(&self.state.theme, p.dark),
+        let current = self.preview_colors()[setting];
+        let preview = |choice| self.color_preview(setting, choice);
+        let custom = match current {
+            ColorChoice::Theme => self.state.remembered_colors[setting],
+            _ => current,
         };
-        let choices = [ColorChoice::Theme, ColorChoice::Custom(preview(current))];
+        let choices = [ColorChoice::Theme, ColorChoice::Custom(preview(custom))];
         settings_options().children(choices.into_iter().enumerate().map(|(i, choice)| {
             let name = choice.label();
             let selected = current.label() == name;
@@ -2570,15 +2521,10 @@ impl Viewer {
                 p,
             )
             .debug_selector(|| format!("{} {name}", setting.title()))
-            .when(matches!(choice, ColorChoice::Custom(_)), |r| {
-                r.track_focus(&picker.focus)
-            })
-            .on_click(cx.listener(move |v, _, w, cx| {
+            .on_click(cx.listener(move |v, event, w, cx| {
                 if matches!(choice, ColorChoice::Custom(_)) {
-                    v.open_swatches = (v.open_swatches != Some(setting)).then_some(setting);
-                    cx.notify();
+                    v.toggle_swatches(setting, event, w, cx);
                 } else {
-                    v.open_swatches = None;
                     v.select_color(setting, choice, w, cx);
                 }
             }));
@@ -2587,7 +2533,11 @@ impl Viewer {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .child(option)
+                    .child(
+                        option
+                            .track_focus(&picker.focus)
+                            .child(reveal_focus(&picker.focus, &self.settings_scroll)),
+                    )
                     .on_children_prepainted(move |bounds, w, _| {
                         let clip = w.content_mask().bounds;
                         anchor.set(
@@ -2599,7 +2549,7 @@ impl Viewer {
                     })
                     .into_any_element()
             } else {
-                option.into_any_element()
+                scroll_button(option, &self.settings_scroll).into_any_element()
             }
         }))
     }
@@ -2617,6 +2567,7 @@ impl Viewer {
             .hovered_font
             .or_else(|| {
                 self.font_focus
+                    .handles
                     .iter()
                     .position(|handle| handle.is_focused(w))
                     .map(|i| self.code_fonts[i])
@@ -2650,6 +2601,7 @@ impl Viewer {
                     )),
                 )
             }));
+        let bind_font = self.font_focus.bind(w, &self.settings_scroll);
         let font_rows = self.code_fonts.iter().enumerate().map(|(i, &family)| {
             choice_row(
                 family,
@@ -2660,7 +2612,7 @@ impl Viewer {
                 &self.choices,
                 p,
             )
-            .track_focus(&self.font_focus[i])
+            .map(|row| bind_font(row, i, self.state.code_font == family))
             .on_hover(cx.listener(move |v, over, _, cx| {
                 if *over {
                     v.hovered_font = Some(family);
@@ -2671,6 +2623,7 @@ impl Viewer {
             }))
             .on_click(cx.listener(move |v, _, _, cx| v.select_font(family, cx)))
         });
+        let bind_theme = self.theme_focus.bind(w, &self.settings_scroll);
         let theme_rows = THEMES.iter().enumerate().map(|(i, &name)| {
             let c = Palette::new(name, p.dark);
             let swatch = row()
@@ -2691,6 +2644,7 @@ impl Viewer {
                 &self.choices,
                 p,
             )
+            .map(|row| bind_theme(row, i, self.state.theme == name))
             .on_click(cx.listener(move |v, _, w, cx| {
                 v.choices.select(&v.state.theme, name);
                 v.state.theme = name.into();
@@ -2698,12 +2652,8 @@ impl Viewer {
                 v.save();
             }))
         });
-        let editors = [
-            ("Cursor", "editors/cursor.svg"),
-            ("VS Code", "editors/vscode.svg"),
-            ("Antigravity", "editors/antigravity.svg"),
-        ];
-        let editor_rows = editors.into_iter().enumerate().map(|(i, (name, asset))| {
+        let bind_editor = self.editor_focus.bind(w, &self.settings_scroll);
+        let editor_rows = EDITORS.into_iter().enumerate().map(|(i, (name, asset))| {
             let logo = svg()
                 .path(asset)
                 .size(dp(14.))
@@ -2713,10 +2663,11 @@ impl Viewer {
                 name,
                 self.state.editor == name,
                 logo,
-                (i, editors.len()),
+                (i, EDITORS.len()),
                 &self.choices,
                 p,
             )
+            .map(|row| bind_editor(row, i, self.state.editor == name))
             .on_click(cx.listener(move |v, _, _, cx| {
                 v.choices.select(&v.state.editor, name);
                 v.state.editor = name.into();
@@ -2725,6 +2676,7 @@ impl Viewer {
             }))
         });
         let faces = InterfaceFont::ALL;
+        let bind_face = self.face_focus.bind(w, &self.settings_scroll);
         let face_rows = faces.into_iter().enumerate().map(|(i, face)| {
             choice_row(
                 face.label(),
@@ -2743,6 +2695,7 @@ impl Viewer {
                 &self.choices,
                 p,
             )
+            .map(|row| bind_face(row, i, self.state.interface_font == face))
             .on_click(cx.listener(move |v, _, _, cx| v.select_interface_font(face, cx)))
         });
         let display_switch = |id: &'static str, title: &'static str, slide, position| {
@@ -2766,7 +2719,7 @@ impl Viewer {
                 .child(div().flex_1())
                 .child(animated_switch(slide, p))
         };
-        let layouts = self.view_selector(ViewSelector::DiffLayout, cx);
+        let layouts = self.view_selector(ViewSelector::DiffLayout, w, cx);
         let whitespace = display_switch(
             "show-whitespace",
             "Show whitespace changes",
@@ -2844,9 +2797,10 @@ impl Viewer {
                         gpui_component::tooltip::Tooltip::new(path.clone()).build(w, cx)
                     }),
             )
-            .child(button("pick", "Change", false, p, cx, |v, _, cx| {
-                v.pick_repo(cx)
-            }));
+            .child(scroll_button(
+                button("pick", "Change", false, p, cx, |v, _, cx| v.pick_repo(cx)),
+                &self.settings_scroll,
+            ));
         let content = column()
             .debug_selector(|| "Settings content".into())
             .flex_shrink_0()
@@ -2872,12 +2826,20 @@ impl Viewer {
                 "Diff display",
                 settings_options()
                     .child(layouts)
-                    .child(whitespace)
-                    .child(diff_signs)
-                    .child(folder_counts),
+                    .child(scroll_button(whitespace, &self.settings_scroll))
+                    .child(scroll_button(diff_signs, &self.settings_scroll))
+                    .child(scroll_button(folder_counts, &self.settings_scroll)),
             ))
-            .child(group("File tabs", settings_options().child(recent_tabs)))
-            .child(group("Animations", settings_options().children(animations)))
+            .child(group(
+                "File tabs",
+                settings_options().child(scroll_button(recent_tabs, &self.settings_scroll)),
+            ))
+            .child(group(
+                "Animations",
+                settings_options().children(
+                    animations.map(|button| scroll_button(button, &self.settings_scroll)),
+                ),
+            ))
             .child(group(
                 "Language servers",
                 self.language_server_settings(w, cx),
@@ -3011,14 +2973,25 @@ impl Viewer {
                     .gap_2()
                     .id(("note-form-actions", self.note_revision))
                     .debug_selector(|| "Note editor actions".into())
-                    .child(save)
+                    .child(if input_cap.is_none() && editable {
+                        scroll_button(save, &self.notes_scroll).into_any_element()
+                    } else {
+                        save.into_any_element()
+                    })
                     .child(
                         button("cancel", "Cancel", false, p, cx, move |v, w, cx| {
                             if target.editing(v) {
                                 v.cancel_note(w, cx)
                             }
                         })
-                        .tab_stop(outgoing.is_none()),
+                        .tab_stop(outgoing.is_none())
+                        .map(|button| {
+                            if input_cap.is_none() {
+                                scroll_button(button, &self.notes_scroll).into_any_element()
+                            } else {
+                                button.into_any_element()
+                            }
+                        }),
                     ),
             )
     }
@@ -3249,6 +3222,7 @@ impl Viewer {
 
 impl Render for Viewer {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_tree_focus(w);
         self.dismiss_stale_menu(w);
         if self.group_dialog.is_some() && !self.groups_ready() {
             self.dismiss_group_dialog(w, cx);
@@ -3306,7 +3280,7 @@ impl Render for Viewer {
                     || self
                         .color_pickers
                         .iter()
-                        .any(|picker| picker.motion.moving())))
+                        .any(|picker| picker.motion.moving() || picker.hue_motion.moving())))
         {
             w.request_animation_frame();
         }
@@ -3423,9 +3397,8 @@ impl Render for Viewer {
                     v.dismiss_picker(w, cx);
                     return;
                 }
-                if let Some(setting) = v.open_swatches.take() {
-                    w.focus(&v.color_pickers[setting as usize].focus);
-                    cx.notify();
+                if v.open_swatches.is_some() {
+                    v.cancel_swatches(w, cx);
                     return;
                 }
                 if v.dismiss_find(w, cx) {
@@ -3529,8 +3502,8 @@ impl Render for Viewer {
                     )
                 },
             )
-            .when_some(self.open_swatches, |root, setting| {
-                root.child(self.swatch_popup(setting, w, cx))
+            .when_some(self.open_swatches, |root, edit| {
+                root.child(self.swatch_popup(edit.setting, w, cx))
             })
             .when(self.picker.is_some(), |root| {
                 root.child(self.quick_picker(w, cx))

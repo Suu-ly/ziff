@@ -75,7 +75,10 @@ impl Viewer {
                     v.previews.toggle(location, cx.background_executor().now());
                 }
             })
-            .tab_stop(matches!(location, Location::Tab(_)) == self.files.enabled),
+            .map(|button| match location {
+                Location::Diff(_) => list_button(button, !self.files.enabled),
+                Location::Tab(_) => button.tab_stop(self.files.enabled).into_any_element(),
+            }),
         )
     }
 

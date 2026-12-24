@@ -1,9 +1,11 @@
 mod automation;
+mod color_picker;
 mod context;
 mod files;
 mod groups;
 mod integration;
 mod interactions;
+mod keyboard;
 mod notes;
 mod panels;
 mod performance;
@@ -2209,10 +2211,11 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     );
     assert!(cx.update(|_, cx| view.read(cx).settings_edge.scrolled()));
     let assert_grid_position = |cx: &mut VisualTestContext, name| {
-        let grid = cx.debug_bounds("Shade grid").unwrap();
+        let grid = cx.debug_bounds("Color picker").unwrap();
         let trigger = cx.debug_bounds(name).unwrap();
         let height = cx.update(|w, _| w.viewport_size().height);
         assert_eq!(grid.left(), trigger.left());
+        assert_eq!(grid.right(), trigger.right());
         if trigger.bottom() + px(4.) + grid.size.height <= height - px(8.) {
             assert_eq!(grid.top(), trigger.bottom() + px(4.));
         } else {
@@ -2236,7 +2239,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
             })
         });
         cx.run_until_parked();
-        if cx.update(|_, cx| view.read(cx).open_swatches) != Some(setting) {
+        if cx.update(|_, cx| view.read(cx).open_swatches.map(|e| e.setting)) != Some(setting) {
             click(cx, name);
         }
         advance_animation(cx, 150);
@@ -2247,7 +2250,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         cx.run_until_parked();
         open_swatch_row(cx, ColorSetting::Accent);
     }
-    let before_scroll = cx.debug_bounds("Shade grid").unwrap();
+    let before_scroll = cx.debug_bounds("Color picker").unwrap();
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             let handle = &v.settings_scroll;
@@ -2258,7 +2261,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     assert_grid_position(cx, "Accent color Choose a swatch");
     assert_eq!(
-        cx.debug_bounds("Shade grid").unwrap().top(),
+        cx.debug_bounds("Color picker").unwrap().top(),
         before_scroll.top() + px(20.)
     );
     cx.update(|_, cx| {
@@ -2270,20 +2273,34 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).open_swatches.is_none()));
     open_swatch_row(cx, ColorSetting::Accent);
-    click(cx, "Blue 500");
+    click(cx, "Hue 216°");
+    click(cx, "Lightness slider");
+    click(cx, "Saturation slider");
+    click(cx, "Accent color Choose a swatch");
     open_swatch_row(cx, ColorSetting::Background);
-    click(cx, "Purple 700");
+    click(cx, "Hue 288°");
+    click(cx, "Lightness slider");
+    click(cx, "Saturation slider");
+    click(cx, "Background color Choose a swatch");
     let saved = State::load(data.path()).unwrap();
     assert!(saved.show_line_signs);
     assert!(!saved.show_folder_line_counts);
     assert!(saved.cycle_recent_tabs);
     assert_eq!(
         saved.interface_colors.accent,
-        ColorChoice::from_color(gpui_component::ColorName::Blue.scale(500))
+        ColorChoice::Hsl(crate::theme::Swatch {
+            hue: 6,
+            lightness: 5,
+            saturation: 5
+        })
     );
     assert_eq!(
         saved.interface_colors.background,
-        ColorChoice::from_color(gpui_component::ColorName::Purple.scale(700))
+        ColorChoice::Hsl(crate::theme::Swatch {
+            hue: 8,
+            lightness: 5,
+            saturation: 5
+        })
     );
     assert_eq!(saved.theme, "Monokai");
     assert_eq!(saved.code_font, "JetBrains Mono");

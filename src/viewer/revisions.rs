@@ -281,7 +281,7 @@ impl Viewer {
         if closing {
             return;
         }
-        self.open_swatches = None;
+        self.commit_swatches();
         let mut picker = self.new_picker(Some(self.segment_focus[segment].clone()));
         picker.kind = kind;
         let field = match kind {

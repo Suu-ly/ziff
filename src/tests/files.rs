@@ -778,11 +778,13 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
     };
     draw_tab_geometry(cx);
     let tab_bounds = cx.debug_bounds("tab-a/same.rs").unwrap();
-    assert_eq!(
-        cx.debug_bounds("tab-close-glyph-a/same.rs").unwrap().size,
-        size(px(10.), px(10.))
-    );
+    let glyph = cx.debug_bounds("tab-close-glyph-a/same.rs").unwrap();
     let close = cx.debug_bounds("close-a/same.rs").unwrap();
+    assert_eq!(glyph.size, size(px(10.), px(10.)));
+    assert_eq!(glyph.center(), close.center());
+    assert_eq!(tab_bounds.right() - close.right(), px(6.));
+    assert_eq!(close.top() - tab_bounds.top(), px(6.));
+    assert_eq!(tab_bounds.bottom() - close.bottom(), px(6.));
     assert_eq!(
         close.left() - cx.debug_bounds("tab-label-a/same.rs").unwrap().right(),
         px(4.)
@@ -794,6 +796,7 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
         let text = cx.debug_bounds("tab-label-a/same.rs").unwrap();
         let icon = cx.debug_bounds("tab-icon-a/same.rs").unwrap();
         let close = cx.debug_bounds("close-a/same.rs").unwrap();
+        assert_eq!(text.left() - icon.right(), px(8.));
         assert_eq!(text.size.height, px(16.));
         assert!((text.center().y - icon.center().y).abs() <= px(1.));
         assert!((text.center().y - close.center().y).abs() <= px(1.));

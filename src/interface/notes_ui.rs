@@ -330,12 +330,24 @@ impl Viewer {
                         let selected = resolved && matches!(action, NoteAction::Resolve);
                         let disabled = !target.current(self) || !action.enabled(self, i);
                         Some(if interactive && !disabled {
-                            icon_button((id, i), title, glyph, selected, p, cx, move |v, w, cx| {
-                                if target.live(v, i, resolved) && action.enabled(v, i) {
-                                    action.activate(v, i, inline, w, cx)
-                                }
-                            })
-                            .into_any_element()
+                            let button = icon_button(
+                                (id, i),
+                                title,
+                                glyph,
+                                selected,
+                                p,
+                                cx,
+                                move |v, w, cx| {
+                                    if target.live(v, i, resolved) && action.enabled(v, i) {
+                                        action.activate(v, i, inline, w, cx)
+                                    }
+                                },
+                            );
+                            if inline {
+                                list_button(button, !self.files.enabled)
+                            } else {
+                                scroll_button(button, &self.notes_scroll).into_any_element()
+                            }
                         } else {
                             // Keep spacing without adding a tab stop. A disabled action
                             // must also prevent the parent card from navigating.
@@ -497,11 +509,15 @@ impl Viewer {
         let has_resolved = resolved_count > 0 || section_progress > 0.;
         let open = cards(false);
         let count = open.len();
-        let body =
-            body.child(inset(copy.into_any_element()))
-                .children(open.into_iter().enumerate().map(|(index, item)| {
-                    inset(item).when(!has_resolved && index + 1 == count, |s| s.pb_4())
-                }));
+        let body = body
+            .child(inset(if can_copy {
+                scroll_button(copy, &self.notes_scroll).into_any_element()
+            } else {
+                copy.into_any_element()
+            }))
+            .children(open.into_iter().enumerate().map(|(index, item)| {
+                inset(item).when(!has_resolved && index + 1 == count, |s| s.pb_4())
+            }));
         if !has_resolved {
             return body;
         }
@@ -538,7 +554,17 @@ impl Viewer {
             .flex_shrink_0()
             .overflow_hidden()
             .h(dp(48. * section_progress))
-            .child(div().absolute().bottom_0().w_full().child(toggle));
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .w_full()
+                    .child(if target.current(self) {
+                        scroll_button(toggle, &self.notes_scroll).into_any_element()
+                    } else {
+                        toggle.into_any_element()
+                    }),
+            );
         let section = inset(disclosure.into_any_element())
             .pb_4()
             .when(progress > 0., |body| {
@@ -664,7 +690,7 @@ impl Viewer {
             )
     }
 
-    fn note_card(&self, item: PanelNote<'_>, resolved: bool, cx: &Context<Self>) -> Stateful<Div> {
+    fn note_card(&self, item: PanelNote<'_>, resolved: bool, cx: &Context<Self>) -> AnyElement {
         let i = item.index;
         let n = item.note;
         let p = self.colors;
@@ -690,7 +716,7 @@ impl Viewer {
                 .is_some_and(|(index, _)| *index == Some(i));
         let linked = interactive && loc.is_some() && !editing;
         let disabled = linked && !target.can_navigate(self);
-        column()
+        let card = column()
             .id(("review-note", i))
             .when(interactive, |card| {
                 card.debug_selector(move || format!("review-note-{i}"))
@@ -763,6 +789,11 @@ impl Viewer {
                     Some(resolved),
                     cx,
                 ))
-            })
+            });
+        if linked && !disabled {
+            scroll_button(card, &self.notes_scroll).into_any_element()
+        } else {
+            card.into_any_element()
+        }
     }
 }

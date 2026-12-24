@@ -113,7 +113,10 @@ pub(crate) enum GroupDialog {
         subject: Subject,
         error: Option<String>,
     },
-    Close(usize),
+    Close {
+        id: usize,
+        return_focus: Option<FocusHandle>,
+    },
 }
 
 impl Viewer {
@@ -226,7 +229,7 @@ impl Viewer {
         self.dismiss_diff_menu(w, cx);
         self.hover.reset();
         self.cancel_definition();
-        self.open_swatches = None;
+        self.commit_swatches();
         if matches!(dialog, GroupDialog::Create { .. }) {
             self.set_field(self.ui.quick.clone(), "", w, cx);
             self.ui.quick.update(cx, |input, cx| input.focus(w, cx));
@@ -238,8 +241,23 @@ impl Viewer {
     }
 
     pub(crate) fn dismiss_group_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.group_dialog.take().is_some() {
-            w.focus(&self.focus);
+        if let Some(dialog) = self.group_dialog.take() {
+            let target = match dialog.as_ref() {
+                GroupDialog::Close {
+                    id,
+                    return_focus: Some(button),
+                } if *id == self.groups.active() => button,
+                GroupDialog::Close {
+                    return_focus: Some(_),
+                    ..
+                } => self
+                    .group_tabs
+                    .read(cx)
+                    .active_focus()
+                    .unwrap_or(&self.focus),
+                _ => &self.focus,
+            };
+            w.focus(target);
             cx.notify();
         }
     }
@@ -266,7 +284,7 @@ impl Viewer {
                     },
                 )?;
             }
-            GroupDialog::Close(id) => next.close(*id),
+            GroupDialog::Close { id, .. } => next.close(*id),
         }
         Ok(next)
     }
@@ -331,8 +349,16 @@ impl Viewer {
                 self.select_group(id.0, cx);
                 w.focus(&self.focus);
             }
-            TabAction::Close(id) if id.0 != UNASSIGNED => {
-                self.open_group_dialog(GroupDialog::Close(id.0), w, cx)
+            TabAction::Close { id, keyboard } if id.0 != UNASSIGNED => {
+                let return_focus = if keyboard { w.focused(cx) } else { None };
+                self.open_group_dialog(
+                    GroupDialog::Close {
+                        id: id.0,
+                        return_focus,
+                    },
+                    w,
+                    cx,
+                )
             }
             _ => {}
         }
@@ -345,10 +371,10 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         use FileTabCommand::*;
-        w.focus(&self.focus);
+        let focus_tab = self.group_tabs.read(cx).focus.contains_focused(w, cx);
         let count = self.groups.data.named.len() + 1;
         let index = self.groups.index();
-        let next = match *cmd {
+        let id = match *cmd {
             Cycle(dir) if self.state.cycle_recent_tabs => {
                 let order = &self.groups.recent;
                 let Some(i) = order.iter().position(|id| *id == self.groups.active()) else {
@@ -356,18 +382,27 @@ impl Viewer {
                 };
                 let id = order[dir.step(i, order.len())];
                 self.groups.cycling = true;
-                self.select_group(id, cx);
-                return;
+                id
             }
-            Adjacent(dir) | Cycle(dir) => dir.step(index, count),
-            Last => count - 1,
-            Position(i) if i < count => i,
-            _ => return,
+            command => {
+                let next = match command {
+                    Adjacent(dir) | Cycle(dir) => dir.step(index, count),
+                    Last => count - 1,
+                    Position(i) if i < count => i,
+                    _ => return,
+                };
+                let Some(id) = self.groups.data.ids().nth(next) else {
+                    return;
+                };
+                self.groups.visit(id);
+                id
+            }
         };
-        let Some(id) = self.groups.data.ids().nth(next) else {
-            return;
-        };
-        self.groups.visit(id);
         self.select_group(id, cx);
+        if focus_tab && let Some(tab) = self.group_tabs.read(cx).active_focus() {
+            w.focus(tab);
+        } else {
+            w.focus(&self.focus);
+        }
     }
 }

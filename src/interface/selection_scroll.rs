@@ -208,7 +208,7 @@ impl Viewer {
     }
 }
 
-/// The press starts on text, but movement and release can occur anywhere in
+/// The press starts on a control, but movement and release can occur anywhere in
 /// the window. Subscriptions live only as long as the field or popover.
 pub(super) struct DragCapture {
     active: Rc<Cell<bool>>,
@@ -237,12 +237,16 @@ impl DragCapture {
         self.active.set(true);
     }
 
-    pub fn listen(&self, w: &mut Window, on_drag: impl Fn(Point<Pixels>, &mut App) + 'static) {
+    pub fn listen(
+        &self,
+        w: &mut Window,
+        on_drag: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) {
         let moving = self.active.clone();
-        w.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+        w.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
             if phase.capture() && moving.get() {
                 if e.pressed_button == Some(MouseButton::Left) {
-                    on_drag(e.position, cx);
+                    on_drag(e.position, w, cx);
                 } else {
                     moving.set(false);
                 }
@@ -424,7 +428,7 @@ impl RenderOnce for ScrollableInput {
                     move |_, _, w, cx| {
                         viewport.update(cx, |s, cx| s.follow_cursor(&field, w, cx));
                         let view = w.current_view();
-                        viewport.read(cx).capture.listen(w, move |position, cx| {
+                        viewport.read(cx).capture.listen(w, move |position, _, cx| {
                             let delta = drag_scroll(scroll.bounds(), position.y, line_height);
                             if scroll_by(&scroll, delta) {
                                 cx.notify(view);

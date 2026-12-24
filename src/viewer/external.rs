@@ -179,7 +179,7 @@ impl Viewer {
             self.cancel_definition();
             self.dismiss_diff_menu(w, cx);
             self.dismiss_picker(w, cx);
-            self.open_swatches = None;
+            self.commit_swatches();
             self.review_load = None;
             let mut picker = self.new_picker(w.focused(cx));
             picker.kind = PickerKind::External;

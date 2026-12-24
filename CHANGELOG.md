@@ -1,5 +1,11 @@
 # Ziff changelog
 
+## 1.5.2 — 2026-12-24
+
+- Preview accent and background colors in Settings. Pick a hue, adjust lightness and saturation, and press Enter to save or Escape to cancel. Ziff remembers each custom color when you switch back to the code theme.
+- Use the arrow keys to browse the file tree and press Enter to open a file. In File view, Shift+Enter keeps it open in a permanent tab.
+- Use Left and Right to switch between focused file or review group tabs. Settings and review controls scroll into view as you tab through them.
+
 ## 1.5.1 — 2026-12-24
 
 - If you replaced only `/Applications/Ziff.app`, Ziff offers to update the original system launcher once. Choose **Update CLI** and approve the macOS administrator prompt, or return to Settings later. The package already installs both files.

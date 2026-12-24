@@ -109,7 +109,9 @@ fn file_and_diff_menus_move_the_current_file_and_confirm_closure(cx: &mut gpui::
     click(cx, "tab-Payments");
     let payments = cx.debug_bounds("tab-Payments").unwrap();
     let close = cx.debug_bounds("close-Payments").unwrap();
-    assert_eq!(payments.right() - close.right(), px(8.));
+    let label = cx.debug_bounds("tab-label-Payments").unwrap();
+    assert_eq!(close.left() - label.right(), px(4.));
+    assert_eq!(payments.right() - close.right(), px(6.));
     assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [0, 2]);
     menu(cx, "sidebar-2");
     click(cx, "Context Remove from group");
@@ -722,7 +724,14 @@ fn stale_confirmation_and_interrupted_refresh_leave_groups_intact(cx: &mut gpui:
     let confirm = cx.debug_bounds("Close").unwrap().center();
     stale::before_click(&view, cx, confirm, |v, w, cx| {
         v.dismiss_group_dialog(w, cx);
-        v.open_group_dialog(crate::viewer::GroupDialog::Close(2), w, cx);
+        v.open_group_dialog(
+            crate::viewer::GroupDialog::Close {
+                id: 2,
+                return_focus: None,
+            },
+            w,
+            cx,
+        );
     });
     assert_eq!(owners(cx, &view), [1, 2]);
     cx.simulate_keystrokes("escape");
@@ -735,4 +744,70 @@ fn stale_confirmation_and_interrupted_refresh_leave_groups_intact(cx: &mut gpui:
     cx.run_until_parked();
     assert_eq!(send(cx, list(&review)), page);
     assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [0]);
+}
+
+#[gpui::test]
+fn keyboard_group_tabs_restore_focus_after_close(cx: &mut gpui::TestAppContext) {
+    use super::keyboard::{press, tab_to};
+    let repo = panels::comparison(3);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let send =
+        |cx: &mut VisualTestContext, intent| automation::request(cx, &view, repo.path(), intent);
+    let review = send(cx, Intent::Status);
+    let page = send(cx, list(&review));
+    send(
+        cx,
+        apply(
+            &page,
+            json!([{"name":"A","files":[0]},{"name":"B","files":[1]}]),
+        ),
+    );
+    let active = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            view.read(cx)
+                .group_tabs
+                .read(cx)
+                .active_focus()
+                .unwrap()
+                .clone()
+        })
+    };
+    let unassigned = active(cx);
+    tab_to(cx, &unassigned);
+    press(cx, "tab");
+    assert!(!cx.update(|w, cx| {
+        view.read(cx)
+            .group_tabs
+            .read(cx)
+            .focus
+            .contains_focused(w, cx)
+    }));
+    press(cx, "shift-tab");
+    assert!(cx.update(|w, _| unassigned.is_focused(w)));
+    press(cx, "left");
+    assert_eq!(cx.update(|_, cx| view.read(cx).groups.active()), 2);
+    let last = active(cx);
+    assert!(cx.update(|w, _| last.is_focused(w)));
+    press(cx, "right");
+    assert!(cx.update(|w, _| unassigned.is_focused(w)));
+    press(cx, "right");
+    press(cx, "tab");
+    let close = cx.update(|w, cx| w.focused(cx).unwrap());
+    press(cx, "enter");
+    assert!(cx.update(|_, cx| view.read(cx).group_dialog.is_some()));
+    press(cx, "escape");
+    assert!(cx.update(|w, _| close.is_focused(w)));
+    press(cx, "enter");
+    press(cx, "enter");
+    assert!(cx.update(|w, cx| {
+        let v = view.read(cx);
+        v.groups.active() == 0 && v.group_tabs.read(cx).active_focus().unwrap().is_focused(w)
+    }));
+    press(cx, "right");
+    press(cx, "tab");
+    press(cx, "enter");
+    press(cx, "enter");
+    assert!(
+        cx.update(|w, cx| !view.read(cx).groups.visible() && view.read(cx).focus.is_focused(w))
+    );
 }

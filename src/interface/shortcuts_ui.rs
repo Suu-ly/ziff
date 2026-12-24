@@ -142,6 +142,7 @@ impl Viewer {
                     .rounded(dp(8.))
                     .debug_selector(move || format!("Bind {}", name))
                     .track_focus(&panel.rows[i])
+                    .child(reveal_focus(&panel.rows[i], &panel.scroll))
                     .cursor_pointer()
                     .when(selected, |s| s.bg(rgb(p.tint)))
                     .hover(move |s| s.bg(rgb(p.row_hover(selected))))
@@ -156,7 +157,11 @@ impl Viewer {
                     }))
                     .child(div().flex_1().min_w_0().child(name))
                     .child(caps)
-                    .child(clear),
+                    .child(if bound {
+                        scroll_button(clear, &panel.scroll).into_any_element()
+                    } else {
+                        clear.into_any_element()
+                    }),
             )
             .when(recording && !panel.error.is_empty(), |s| {
                 s.child(error_message(panel.error.clone(), p).px_2())

@@ -20,10 +20,11 @@ use crate::{
     annotations::{Anchor, NoteIndex},
     git::{self, Kind, Review},
     interface::file_tabs::FileTabStrip,
+    interface::keyboard::ChoiceFocus,
     motion::Slide,
     navigation::{FilePicker, FileTree, PickerKind, RefSide},
     store::{Filter, Note, Pos, Side, State},
-    theme::{ColorChoice, ColorSetting, Palette},
+    theme::{ColorChoice, ColorSetting, InterfaceColors, Palette, Swatch},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -139,7 +140,17 @@ pub struct ComparisonRequest {
 pub struct ColorPickerUi {
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub focus: FocusHandle,
+    pub controls: [FocusHandle; 3],
+    pub scroll: ScrollHandle,
     pub motion: crate::motion::ChoiceMotion,
+    pub hue_motion: crate::motion::ChoiceMotion,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ColorEdit {
+    pub setting: ColorSetting,
+    pub choice: ColorChoice,
+    pub keyboard_focus: bool,
 }
 
 struct RangeProjection {
@@ -190,7 +201,7 @@ pub struct Viewer {
     pub(crate) editor_request: usize,
     pub(crate) language_servers:
         HashMap<crate::lsp::LanguageAdapter, Entity<crate::lsp::install::Installation>>,
-    pub open_swatches: Option<ColorSetting>,
+    pub(crate) open_swatches: Option<ColorEdit>,
     pub color_pickers: [ColorPickerUi; 2],
     pub sidebar_slide: Slide,
     pub animation_switches: [Slide; 3],
@@ -201,6 +212,7 @@ pub struct Viewer {
     pub folder_counts_slide: Slide,
     pub recent_tabs_slide: Slide,
     pub sidebar_focus: FocusHandle,
+    pub(crate) tree_focus: FocusHandle,
     pub notes_scroll: ScrollHandle,
     pub editing_card: ScrollAnchor,
     pub resolved_slide: Slide,
@@ -223,7 +235,11 @@ pub struct Viewer {
     pub panel_slide: Slide,
     pub panel_content: Page,
     pub code_fonts: Vec<&'static str>,
-    pub font_focus: Vec<FocusHandle>,
+    pub(crate) font_focus: ChoiceFocus,
+    pub(crate) face_focus: ChoiceFocus,
+    pub(crate) theme_focus: ChoiceFocus,
+    pub(crate) editor_focus: ChoiceFocus,
+    pub(crate) layout_focus: ChoiceFocus,
     pub hovered_font: Option<&'static str>,
     pub filter_content_height: Option<Pixels>,
     pub settings_scroll: ScrollHandle,
@@ -547,15 +563,7 @@ impl Viewer {
         subscriptions.push(
             cx.observe_window_appearance(window, |this: &mut Self, w, cx| this.set_theme(w, cx)),
         );
-        let font_focus = code_fonts
-            .iter()
-            .map(|_| {
-                let handle = cx.focus_handle().tab_stop(true);
-                subscriptions.push(cx.on_focus(&handle, window, |_, _, cx| cx.notify()));
-                subscriptions.push(cx.on_blur(&handle, window, |_, _, cx| cx.notify()));
-                handle
-            })
-            .collect();
+        let font_focus = ChoiceFocus::vertical(code_fonts.len(), cx);
         let dark = matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -625,11 +633,15 @@ impl Viewer {
             open_swatches: None,
             color_pickers: std::array::from_fn(|_| ColorPickerUi {
                 bounds: Default::default(),
-                focus: cx.focus_handle(),
+                focus: cx.focus_handle().tab_stop(true),
+                controls: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+                scroll: ScrollHandle::new(),
                 motion: Default::default(),
+                hue_motion: Default::default(),
             }),
             sidebar_slide: Slide::panel(true),
             sidebar_focus: cx.focus_handle(),
+            tree_focus: cx.focus_handle().tab_stop(true),
             notes_scroll: notes_scroll.clone(),
             editing_card: ScrollAnchor::for_handle(notes_scroll),
             resolved_slide: Slide::filters(),
@@ -653,6 +665,13 @@ impl Viewer {
             panel_content: Page::Notes,
             code_fonts,
             font_focus,
+            face_focus: ChoiceFocus::vertical(crate::fonts::InterfaceFont::ALL.len(), cx),
+            theme_focus: ChoiceFocus::vertical(crate::theme::THEMES.len(), cx),
+            editor_focus: ChoiceFocus::vertical(crate::interface::EDITORS.len(), cx),
+            layout_focus: ChoiceFocus::new(
+                vec![cx.focus_handle(), cx.focus_handle()],
+                Axis::Horizontal,
+            ),
             hovered_font: None,
             filter_content_height: None,
             settings_scroll: ScrollHandle::new(),
@@ -771,7 +790,7 @@ impl Viewer {
                 window.appearance(),
                 WindowAppearance::Dark | WindowAppearance::VibrantDark
             ),
-            self.state.interface_colors,
+            self.preview_colors(),
         );
         let p = self.colors;
         Theme::change(
@@ -809,6 +828,104 @@ impl Viewer {
             .update(cx, |tabs, cx| tabs.set_colors(p, cx));
         cx.notify();
     }
+    pub(crate) fn preview_colors(&self) -> InterfaceColors {
+        let mut colors = self.state.interface_colors;
+        if let Some(edit) = self.open_swatches {
+            colors[edit.setting] = edit.choice;
+        }
+        colors
+    }
+
+    pub(crate) fn color_preview(&self, setting: ColorSetting, choice: ColorChoice) -> u32 {
+        match (setting, choice) {
+            (ColorSetting::Background, ColorChoice::Theme) => self.colors.theme_sidebar,
+            _ => choice.seed(&self.state.theme, self.colors.dark),
+        }
+    }
+
+    pub(crate) fn picker_swatch(&self, setting: ColorSetting, choice: ColorChoice) -> Swatch {
+        match choice {
+            ColorChoice::Hsl(swatch) => swatch.normalized(),
+            _ => Swatch::nearest(self.color_preview(setting, choice)),
+        }
+    }
+
+    pub(crate) fn toggle_swatches(
+        &mut self,
+        setting: ColorSetting,
+        event: &ClickEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.commit_swatches() == Some(setting) {
+            w.focus(&self.color_pickers[setting as usize].focus);
+        } else {
+            let remembered = self.state.remembered_colors[setting];
+            if self.state.interface_colors[setting] == ColorChoice::Theme
+                && remembered != ColorChoice::Theme
+            {
+                self.select_color(setting, remembered, w, cx);
+            }
+            self.open_swatches = Some(ColorEdit {
+                setting,
+                choice: self.state.interface_colors[setting],
+                keyboard_focus: event.is_keyboard(),
+            });
+            let picker = &mut self.color_pickers[setting as usize];
+            picker.hue_motion = Default::default();
+            picker.scroll.set_offset(Point::default());
+            w.focus(&picker.controls[0]);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn preview_swatch(
+        &mut self,
+        swatch: Swatch,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self.open_swatches else {
+            return;
+        };
+        let choice = ColorChoice::Hsl(swatch);
+        if edit.choice != choice {
+            let previous = self.picker_swatch(edit.setting, edit.choice);
+            let picker = &mut self.color_pickers[edit.setting as usize];
+            picker.motion.select(edit.choice.label(), choice.label());
+            if previous.hue != swatch.hue {
+                picker.hue_motion.select(
+                    &Swatch::hue_label(previous.hue),
+                    &Swatch::hue_label(swatch.hue),
+                );
+            }
+            self.open_swatches = Some(ColorEdit { choice, ..edit });
+            self.set_theme(w, cx);
+        }
+    }
+
+    // Keep drafts out of State so unrelated saves during a drag cannot commit a preview.
+    pub(crate) fn commit_swatches(&mut self) -> Option<ColorSetting> {
+        let edit = self.open_swatches.take()?;
+        if self.state.interface_colors[edit.setting] != edit.choice {
+            self.state.interface_colors[edit.setting] = edit.choice;
+            self.save();
+        }
+        Some(edit.setting)
+    }
+
+    pub(crate) fn cancel_swatches(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(edit) = self.open_swatches.take() {
+            let picker = &mut self.color_pickers[edit.setting as usize];
+            picker.motion.select(
+                edit.choice.label(),
+                self.state.interface_colors[edit.setting].label(),
+            );
+            w.focus(&picker.focus);
+            self.set_theme(w, cx);
+        }
+    }
+
     pub fn select_color(
         &mut self,
         setting: ColorSetting,
@@ -816,7 +933,11 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_swatches();
         let previous = &mut self.state.interface_colors[setting];
+        if choice == ColorChoice::Theme && *previous != ColorChoice::Theme {
+            self.state.remembered_colors[setting] = *previous;
+        }
         self.color_pickers[setting as usize]
             .motion
             .select(previous.label(), choice.label());
@@ -1382,7 +1503,7 @@ impl Viewer {
         }
         self.cancel_definition();
         self.dismiss_diff_menu(w, cx);
-        self.open_swatches = None;
+        self.commit_swatches();
         if self
             .picker
             .as_ref()
@@ -1962,7 +2083,7 @@ impl Viewer {
             self.settings_scroll.set_offset(Point::default());
         }
         self.page = page;
-        self.open_swatches = None;
+        self.commit_swatches();
         self.panel_content = page;
         self.panel_slide
             .set_animated(true, self.state.animations.side);
@@ -1973,7 +2094,7 @@ impl Viewer {
         self.hovered_font = None;
         self.server_notices.reveal = None;
         self.page = Page::Review;
-        self.open_swatches = None;
+        self.commit_swatches();
         self.panel_slide
             .set_animated(false, self.state.animations.side);
         w.focus(self.return_focus.take().as_ref().unwrap_or(&self.focus));

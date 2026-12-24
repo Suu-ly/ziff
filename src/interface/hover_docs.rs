@@ -65,7 +65,7 @@ impl Viewer {
             code_font: self.state.code_font.clone(),
             theme: self.state.theme.clone(),
             dark: self.colors.dark,
-            colors: self.state.interface_colors,
+            colors: self.preview_colors(),
         };
         let key = ("hover-layout", self.hover.generation as usize);
         w.with_global_id(key.into(), |id, w| {
@@ -194,7 +194,7 @@ impl Viewer {
                 move |_, at, w, cx| {
                     layout.paint(at, scale, selected, p, w, cx);
                     let moving = selection.clone();
-                    selection.read(cx).capture.listen(w, move |pointer, cx| {
+                    selection.read(cx).capture.listen(w, move |pointer, _, cx| {
                         if !moving.read(cx).current(cx) {
                             return;
                         }

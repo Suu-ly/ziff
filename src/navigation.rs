@@ -106,6 +106,7 @@ impl PreparedTree {
 
 #[derive(Default)]
 pub struct FileTree {
+    pub(crate) keyboard_row: Option<usize>,
     pub show_whitespace: bool,
     zoom: crate::zoom::Zoom,
     pub row_sizes: Rc<Vec<Size<Pixels>>>,
@@ -162,6 +163,7 @@ impl FileTree {
         std::mem::take(&mut self.contents)
     }
     pub fn install(&mut self, contents: PreparedTree) {
+        self.keyboard_row = None;
         self.pending_reveal.set(None);
         self.initially_closed = true;
         self.matching_count = contents.matches.len();
@@ -169,6 +171,7 @@ impl FileTree {
         self.update_sizes();
     }
     fn flatten(&mut self) {
+        self.keyboard_row = None;
         self.contents
             .flatten(&self.toggled_folders, self.initially_closed);
         self.update_sizes();
@@ -193,6 +196,50 @@ impl FileTree {
 
     pub fn visible_row(&self, id: usize) -> Option<usize> {
         self.contents.visible_files.get(&id).copied()
+    }
+
+    pub(crate) fn move_keyboard_row(&mut self, key: &str) -> Option<usize> {
+        let index = self.keyboard_row?;
+        let rows = self.rows();
+        let row = rows.get(index)?;
+        let next = match (key, &row.entry) {
+            ("up", _) => index.saturating_sub(1),
+            ("down", _) => (index + 1).min(rows.len() - 1),
+            (
+                "right",
+                Entry::Directory {
+                    expanded: false,
+                    path,
+                    ..
+                },
+            )
+            | (
+                "left",
+                Entry::Directory {
+                    expanded: true,
+                    path,
+                    ..
+                },
+            )
+            | ("enter", Entry::Directory { path, .. }) => {
+                self.toggle(&path.clone());
+                index
+            }
+            ("right", Entry::Directory { .. })
+                if rows
+                    .get(index + 1)
+                    .is_some_and(|child| child.depth > row.depth) =>
+            {
+                index + 1
+            }
+            ("left", _) => rows[..index]
+                .iter()
+                .rposition(|r| r.depth < row.depth)
+                .unwrap_or(index),
+            _ => return None,
+        };
+        self.keyboard_row = Some(next);
+        Some(next)
     }
 
     // Resolve the row only once the tree is mounted. A later selection

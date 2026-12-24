@@ -102,6 +102,103 @@ fn indent_guides(ix: usize, depth: usize, color: u32) -> Div {
 }
 
 impl Viewer {
+    fn current_tree_mut(&mut self) -> &mut crate::navigation::FileTree {
+        if self.files.enabled {
+            &mut self.sidebar_snapshot_mut().tree
+        } else if let Some(next) = &mut self.incoming {
+            &mut next.tree
+        } else {
+            &mut self.tree
+        }
+    }
+
+    // Keep focus on the tree when the virtual list unmounts the focused row.
+    pub(super) fn sync_tree_focus(&mut self, w: &Window) {
+        if !self.tree_focus.is_focused(w) {
+            self.current_tree_mut().keyboard_row = None;
+            return;
+        }
+        let tree = self.tree_for(self.mode());
+        if tree.keyboard_row.is_some() || tree.rows().is_empty() {
+            return;
+        }
+        if self.files.enabled {
+            self.sidebar_snapshot_mut().reveal_active_file();
+        } else if let Some(id) = self
+            .incoming
+            .as_ref()
+            .map_or(self.active_file, |next| next.selected)
+            && let Some(file) = self.tree_review().files.get(id)
+        {
+            let path = file.path.clone();
+            self.current_tree_mut().reveal(id, &path);
+        }
+        let tree = self.current_tree_mut();
+        let row = tree.take_reveal_row().unwrap_or(0);
+        tree.keyboard_row = Some(row);
+        self.tree_scroll().scroll_to_item(row, ScrollStrategy::Top);
+    }
+
+    pub(super) fn tree_tab_stop(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let source = self.tree_source(self.mode());
+        // A separate stop leaves pointer clicks on files and folders unchanged.
+        div()
+            .id("tree-keyboard")
+            .absolute()
+            .size_0()
+            .track_focus(&self.tree_focus)
+            .on_key_down(cx.listener(move |v, e: &KeyDownEvent, w, cx| {
+                if !source.current(v) || !v.tree_focus.is_focused(w) || v.group_dialog.is_some() {
+                    return;
+                }
+                let stroke = &e.keystroke;
+                let shift = stroke.modifiers.shift;
+                if stroke.modifiers
+                    != (Modifiers {
+                        shift,
+                        ..Default::default()
+                    })
+                {
+                    return;
+                }
+                if v.tree_key(&stroke.key, shift, cx) {
+                    cx.notify();
+                    w.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+    }
+
+    fn tree_key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) -> bool {
+        let tree = self.tree_for(self.mode());
+        let Some(index) = tree.keyboard_row else {
+            return false;
+        };
+        if key == "enter"
+            && let Entry::File(file) = tree.rows()[index].entry
+        {
+            if self.files.enabled {
+                let path = self.sidebar_snapshot().entries()[file].path.clone();
+                let mode = if shift {
+                    crate::snapshot::OpenMode::Permanent
+                } else {
+                    crate::snapshot::OpenMode::Preview
+                };
+                self.open_snapshot_from(&path, mode, SelectionOrigin::TreeClick, cx);
+            } else if !shift {
+                self.select_tree_file(file, SelectionOrigin::TreeClick, cx);
+            } else {
+                return false;
+            }
+            return true;
+        }
+        if !shift && let Some(row) = self.current_tree_mut().move_keyboard_row(key) {
+            self.tree_scroll().scroll_to_item(row, ScrollStrategy::Top);
+            return true;
+        }
+        false
+    }
+
     // Run before the virtual list consumes its pending scroll request. Use
     // this frame's viewport (including Filters), excluding the final row gap.
     pub(super) fn tree_reveal(&self, row: usize) -> impl IntoElement {
@@ -341,6 +438,9 @@ impl Viewer {
             }
         };
         let p = self.colors.for_row(active);
+        let focused = mode == self.mode()
+            && self.tree_focus.is_focused(w)
+            && self.tree_for(mode).keyboard_row == Some(ix);
         let base = row()
             .group("tree-row")
             .w_full()
@@ -350,6 +450,17 @@ impl Viewer {
             .px(dp(10.))
             .gap_2()
             .when(active, |s| s.bg(rgb(p.tint)))
+            .when(focused, |s| {
+                s.relative().child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(dp(10.))
+                        .border_1()
+                        .border_color(rgb(p.accent))
+                        .debug_selector(|| "Tree focus".into()),
+                )
+            })
             .hover(move |s| s.bg(rgb(p.row_hover(active))))
             .cursor_pointer();
         // Only the name column clips. Counters are independent of depth and sidebar width.
@@ -427,13 +538,7 @@ impl Viewer {
                         if !source.directory_current(v, ix, &folder, was_expanded) {
                             return;
                         }
-                        if v.files.enabled {
-                            v.sidebar_snapshot_mut().tree.toggle(&folder);
-                        } else if let Some(next) = &mut v.incoming {
-                            next.tree.toggle(&folder);
-                        } else {
-                            v.tree.toggle(&folder);
-                        }
+                        v.current_tree_mut().toggle(&folder);
                         cx.notify();
                     }))
                     .into_any_element()

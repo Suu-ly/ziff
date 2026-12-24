@@ -168,6 +168,7 @@ pub struct State {
     pub shortcuts: crate::shortcuts::Bindings,
     #[serde(flatten)]
     pub interface_colors: crate::theme::InterfaceColors,
+    pub remembered_colors: crate::theme::InterfaceColors,
     pub animations: Animations,
     pub show_line_signs: bool,
     pub show_folder_line_counts: bool,
@@ -198,6 +199,7 @@ impl Default for State {
             shortcuts: Default::default(),
             theme: crate::theme::THEMES[0].into(),
             interface_colors: Default::default(),
+            remembered_colors: Default::default(),
             animations: Default::default(),
             show_line_signs: false,
             show_folder_line_counts: true,

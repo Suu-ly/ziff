@@ -470,7 +470,7 @@ impl Viewer {
                     w.focus(&self.files.tabs[index].focus);
                 }
             }
-            TabAction::Close(id) => {
+            TabAction::Close { id, .. } => {
                 if let Some(index) = self.files.tab_index(id) {
                     self.close_file_tab(index, w, cx);
                 }

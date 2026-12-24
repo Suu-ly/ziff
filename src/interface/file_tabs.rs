@@ -15,7 +15,7 @@ pub(crate) struct TabEvent {
 pub(crate) enum TabAction {
     Activate(TabId),
     Promote(TabId),
-    Close(TabId),
+    Close { id: TabId, keyboard: bool },
 }
 
 enum TabIcon {
@@ -59,6 +59,7 @@ pub(crate) struct FileTabStrip {
     preview: Option<TabId>,
     colors: Palette,
     pub(crate) focus: FocusHandle,
+    last_focus: Option<FocusHandle>,
     pub(crate) scroll: ScrollHandle,
     pub(crate) edges: [ScrollEdge; 2],
     #[cfg(test)]
@@ -76,6 +77,7 @@ impl FileTabStrip {
             preview: None,
             colors: colors.for_tabs(),
             focus: cx.focus_handle(),
+            last_focus: None,
             scroll: ScrollHandle::new(),
             edges: Default::default(),
             #[cfg(test)]
@@ -135,6 +137,10 @@ impl FileTabStrip {
         self.activate((!self.tabs.is_empty()).then_some(index), cx);
     }
 
+    pub(crate) fn active_focus(&self) -> Option<&FocusHandle> {
+        self.active.map(|i| &self.tabs[i].focus)
+    }
+
     pub(crate) fn activate(&mut self, active: Option<usize>, cx: &mut Context<Self>) {
         self.active = active;
         if let Some(index) = active {
@@ -151,6 +157,16 @@ impl Render for FileTabStrip {
             self.render_count += 1;
         }
         let handle = &self.scroll;
+        // Entry from either direction can follow a manual scroll away from the active tab.
+        let focused = w.focused(cx).filter(|h| self.focus.contains(h, w));
+        if self.last_focus != focused {
+            if focused.is_some()
+                && let Some(index) = self.active
+            {
+                handle.scroll_to_item(index);
+            }
+            self.last_focus = focused;
+        }
         let edges = self.edges.clone();
         let scroll = handle.clone();
         let color = self.colors.border;
@@ -163,6 +179,7 @@ impl Render for FileTabStrip {
                 row()
                     .id(("file-tabs", self.activation))
                     .track_focus(&self.focus)
+                    .key_context("TabStrip")
                     .track_scroll(handle)
                     .w_full()
                     .overflow_x_scroll()
@@ -217,8 +234,13 @@ impl Render for FileTabStrip {
 }
 
 impl FileTabStrip {
-    fn tab_label(&self, tab: &TabHeader) -> Div {
-        label(tab.name.clone(), self.colors.text)
+    fn tab_label(&self, tab: &TabHeader, active: bool) -> Div {
+        let color = if active {
+            self.colors.text
+        } else {
+            self.colors.dim
+        };
+        label(tab.name.clone(), color)
             .when(self.preview == Some(tab.id), |l| l.italic())
             .debug_selector(|| format!("tab-label-{}", tab.hint))
             .ml_1()
@@ -229,7 +251,7 @@ impl FileTabStrip {
 
     #[cfg(test)]
     pub(crate) fn label_is_italic(&self, index: usize) -> bool {
-        self.tab_label(&self.tabs[index])
+        self.tab_label(&self.tabs[index], self.active == Some(index))
             .text_style()
             .as_ref()
             .and_then(|style| style.font_style)
@@ -248,6 +270,11 @@ impl FileTabStrip {
         let hint = tab.hint.clone();
         let p = self.colors;
         let focused = tab.focus.contains_focused(w, cx);
+        let outline = if tab.focus.is_focused(w) {
+            p.accent
+        } else {
+            p.border
+        };
         let icon = match &tab.icon {
             TabIcon::File { light, dark } => img(if p.dark { dark.clone() } else { light.clone() })
                 .size(dp(12.))
@@ -258,6 +285,7 @@ impl FileTabStrip {
         };
         let closable = !matches!(tab.icon, TabIcon::Group) || id.0 != crate::groups::UNASSIGNED;
         let close = control(("close-tab", id.0), false, p)
+            .tab_stop(active)
             .size(dp(18.))
             .when(!active && !focused, |s| s.invisible())
             .group_hover(tab.group.clone(), |s| s.visible())
@@ -268,36 +296,44 @@ impl FileTabStrip {
                     .debug_selector(|| format!("tab-close-glyph-{}", tab.hint)),
             )
             .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Close tab").build(w, cx))
-            .on_click(cx.listener(move |_, _, _, cx| {
+            .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 cx.emit(TabEvent {
                     activation,
-                    action: TabAction::Close(id),
+                    action: TabAction::Close {
+                        id,
+                        keyboard: matches!(event, ClickEvent::Keyboard(_)),
+                    },
                 });
             }));
         row()
             .id(("source-tab", id.0))
             .group(tab.group.clone())
-            .track_focus(&tab.focus)
+            .track_focus(&tab.focus.clone().tab_stop(active))
             .debug_selector(|| format!("tab-{}", tab.hint))
             .h(dp(TAB_HEIGHT))
-            .px_2()
-            .when(!closable, |r| r.pr_3())
+            .pl_2()
+            .pr(dp(if closable { 6. } else { 12. }))
             .gap_1()
             .rounded_full()
             .flex_shrink_0()
             // A neutral hover can be the same shade as the active fill.
             // Keep selection visible without changing the tab's measured width.
             .when(active, |s| {
-                s.relative().bg(rgb(p.layer)).child(pill_outline(p.border))
+                s.relative().bg(rgb(p.layer)).child(pill_outline(outline))
             })
             .hover(move |s| s.bg(rgb(p.tab_hover(active))))
             .cursor_pointer()
             .child(icon)
-            .child(self.tab_label(tab))
+            .child(self.tab_label(tab, active))
             .when(closable, |r| r.child(close))
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx))
             .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                // The confirmation dialog can restore focus between Enter down
+                // and up. The active header has nothing left to activate.
+                if active && matches!(event, ClickEvent::Keyboard(_)) {
+                    return;
+                }
                 let action = if event.click_count() > 1 {
                     TabAction::Promote(id)
                 } else {

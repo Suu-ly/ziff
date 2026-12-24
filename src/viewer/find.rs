@@ -208,7 +208,7 @@ impl Viewer {
     }
     pub fn show_find(&mut self, seed: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_picker(w, cx);
-        self.open_swatches = None;
+        self.commit_swatches();
         self.diff_menu = None;
         self.cancel_definition();
         self.find_open = true;
