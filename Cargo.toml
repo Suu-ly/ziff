@@ -1,6 +1,6 @@
 [package]
 name = "ziff"
-version = "1.5.2"
+version = "2.0.0"
 edition = "2024"
 publish = false
 
@@ -24,6 +24,7 @@ serde_yaml = "0.9"
 markdown = "1"
 regex = "1"
 rust-embed = "8"
+zstd = { version = "0.14", default-features = false }
 tree-sitter = "0.25"
 toml = "0.8"
 codebook-tree-sitter-latex = "0.6.1"
@@ -71,9 +72,18 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["block2
 debug = 0
 incremental = false
 
+[build-dependencies]
+zstd = { version = "0.14", default-features = false }
+
 [dev-dependencies]
 gpui = { version = "=0.2.2", features = ["test-support"] }
 
 [[test]]
 name = "macos_fonts"
 harness = false
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"

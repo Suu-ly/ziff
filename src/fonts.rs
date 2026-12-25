@@ -51,31 +51,18 @@ const CODE_FAMILIES: &[&str] = &[
     "Droid Sans Mono",
 ];
 
+const FACES: &[std::ops::Range<usize>] = &include!(concat!(env!("OUT_DIR"), "/font_ranges.rs"));
+static FONT_DATA: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    let compressed = include_bytes!(concat!(env!("OUT_DIR"), "/fonts.zst"));
+    zstd::bulk::decompress(compressed, FACES.last().unwrap().end).expect("Decode bundled fonts")
+});
+
 pub fn register(cx: &App) -> anyhow::Result<()> {
-    let faces: &[&'static [u8]] = &[
-        include_bytes!("../assets/fonts/googlesans-regular.ttf"),
-        include_bytes!("../assets/fonts/googlesans-medium.ttf"),
-        include_bytes!("../assets/fonts/googlesans-semibold.ttf"),
-        include_bytes!("../assets/fonts/manrope-regular.ttf"),
-        include_bytes!("../assets/fonts/manrope-medium.ttf"),
-        include_bytes!("../assets/fonts/manrope-semibold.ttf"),
-        include_bytes!("../assets/fonts/inter-regular.ttf"),
-        include_bytes!("../assets/fonts/inter-medium.ttf"),
-        include_bytes!("../assets/fonts/inter-semibold.ttf"),
-        include_bytes!("../assets/fonts/generalsans-regular.otf"),
-        include_bytes!("../assets/fonts/generalsans-medium.otf"),
-        include_bytes!("../assets/fonts/generalsans-semibold.otf"),
-        include_bytes!("../assets/fonts/hind-regular.ttf"),
-        include_bytes!("../assets/fonts/hind-medium.ttf"),
-        include_bytes!("../assets/fonts/hind-semibold.ttf"),
-        include_bytes!("../assets/fonts/hack.ttf"),
-        include_bytes!("../assets/fonts/robotomono.ttf"),
-        include_bytes!("../assets/fonts/jetbrainsmono.ttf"),
-        include_bytes!("../assets/fonts/firacode.ttf"),
-        include_bytes!("../assets/fonts/droidsansmono.ttf"),
-    ];
-    cx.text_system()
-        .add_fonts(faces.iter().copied().map(Cow::Borrowed).collect())
+    let faces = FACES
+        .iter()
+        .map(|range| Cow::Borrowed(&FONT_DATA[range.clone()]))
+        .collect();
+    cx.text_system().add_fonts(faces)
 }
 
 pub fn code_families(cx: &App) -> Vec<&'static str> {

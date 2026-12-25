@@ -1,5 +1,13 @@
 # Ziff changelog
 
+## 2.0.0 — 2026-12-25
+
+- Ziff imports your saved reviews into SQLite on first launch and leaves the original `review.json` untouched. Preferences are stored separately. Ziff can restore reviews from its latest verified snapshot if the database becomes unreadable.
+- Reviewed-file checkmarks expire after 60 days of inactivity. Imported checkmarks start with a full 60 days. Inactivity alone never removes notes or groups. After two checks confirm that a branch is gone, Ziff can remove review data specific to that branch. Open, pinned and merge request reviews are protected.
+- Large files show code before highlighting finishes. Ziff colors visible lines first and reuses highlighting when you switch between Diff and File.
+- Embedded code gets its own syntax colors, including TSX in Markdown and CSS inside TSX. Try Monokai Light in Settings.
+- Hover over a warning to keep it on screen while you read it.
+
 ## 1.5.2 — 2026-12-24
 
 - Preview accent and background colors in Settings. Pick a hue, adjust lightness and saturation, and press Enter to save or Escape to cancel. Ziff remembers each custom color when you switch back to the code theme.
