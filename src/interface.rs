@@ -1472,6 +1472,7 @@ impl Viewer {
                                 list(
                                     self.scroll.clone(),
                                     cx.processor(move |v, ix, w, cx| {
+                                        v.request_diff_page(ix, w, cx);
                                         v.diff_row(ix, w, cx)
                                             .when(
                                                 !matches!(
@@ -2267,7 +2268,7 @@ impl Viewer {
             .then(|| self.definition_underline(fi, li, side))
             .flatten();
         let tokens = if files {
-            self.files.tokens(li)
+            self.syntax.file_tokens(&self.files, li)
         } else {
             self.syntax.tokens(fi, side, line)
         };
@@ -3069,10 +3070,11 @@ fn styles(
             while tokens.peek().is_some_and(|(r, _)| r.end <= left) {
                 tokens.next();
             }
-            let color = tokens
+            let syntax = tokens
                 .peek()
                 .filter(|(r, _)| r.contains(&left))
-                .map(|(_, token)| rgb(p.token(*token)).into());
+                .map(|(_, token)| p.token_style(*token))
+                .unwrap_or_default();
             while matches.peek().is_some_and(|(range, _)| range.end <= left) {
                 matches.next();
             }
@@ -3107,17 +3109,19 @@ fn styles(
                     thickness: px(1.),
                     color: None,
                 });
-            (color.is_some() || bg.is_some() || underline.is_some() || strikethrough.is_some())
-                .then_some((
-                    left..right,
-                    HighlightStyle {
-                        color,
-                        underline,
-                        strikethrough,
-                        background_color: bg.map(|c| rgb(c).into()),
-                        ..Default::default()
-                    },
-                ))
+            (syntax.color.is_some()
+                || bg.is_some()
+                || underline.is_some()
+                || strikethrough.is_some())
+            .then_some((
+                left..right,
+                HighlightStyle {
+                    underline: underline.or(syntax.underline),
+                    strikethrough: strikethrough.or(syntax.strikethrough),
+                    background_color: bg.map(|c| rgb(c).into()),
+                    ..syntax
+                },
+            ))
         })
         .collect()
 }
@@ -3553,6 +3557,80 @@ mod control_tests {
 #[cfg(test)]
 mod decoration_tests {
     use super::{CodeDecorations, Palette, styles};
+
+    #[test]
+    fn monokai_light_matches_vscode_tsx_declarations_and_jsx() {
+        let source = r#"type Props = { name: string; onClick: () => void };
+export const Button = ({ name, count = 0, active: enabled }: Props) => (
+  <Card.Button title={`Hi ${name}`} disabled={!enabled}>
+    <span className="label">{props.name} &middot; {count}</span>
+  </Card.Button>
+);
+class App extends React.Component<Props> {}"#;
+        let lines = crate::syntax::highlight_snippet(source, "tsx");
+        let palette = Palette::new("Monokai Light", false);
+        let styled: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                styles(
+                    line,
+                    &line.tokens,
+                    palette,
+                    None,
+                    &[],
+                    &[],
+                    CodeDecorations::default(),
+                )
+            })
+            .collect();
+        let at = |row: usize, word: &str| {
+            let index = lines[row].text.find(word).unwrap();
+            styled[row]
+                .iter()
+                .find(|(r, _)| r.contains(&index))
+                .map(|(_, style)| *style)
+                .unwrap_or_default()
+        };
+        for (row, word, color, italic) in [
+            (0, "type", 0x28c6e4, true),
+            (0, "Props", 0x000000, false),
+            (0, "string", 0x28c6e4, true),
+            (0, "onClick", 0x6aaf19, false),
+            (0, "void", 0x28c6e4, true),
+            (1, "export", 0xf92672, false),
+            (1, "const", 0x28c6e4, true),
+            (1, "Button", 0x6aaf19, false),
+            (1, "name", 0xfd971f, true),
+            (1, "count", 0xfd971f, true),
+            (1, "enabled", 0xfd971f, true),
+            (1, "=>", 0x28c6e4, true),
+            (2, "Card", 0x28c6e4, true),
+            (2, "Button", 0x28c6e4, true),
+            (2, "title", 0x6aaf19, false),
+            (2, "Hi", 0xf25a00, false),
+            (2, "name", 0x000000, false),
+            (3, "span", 0xf92672, false),
+            (3, "className", 0x6aaf19, false),
+            (3, "name", 0x000000, false),
+            (3, "&middot;", 0xae81ff, false),
+            (4, "Button", 0x28c6e4, true),
+            (6, "Component", 0x6aaf19, true),
+        ] {
+            let style = at(row, word);
+            assert_eq!(
+                style.color,
+                Some(gpui::rgb(color).into()),
+                "{word} on row {row}"
+            );
+            assert_eq!(
+                style.font_style,
+                italic.then_some(gpui::FontStyle::Italic),
+                "{word} on row {row}"
+            );
+        }
+        assert!(at(6, "Component").underline.is_some());
+    }
+
     #[test]
     fn deprecation_preserves_overlapping_text_styles() {
         let source = "/** @deprecated */\nconst legacy = 123;";

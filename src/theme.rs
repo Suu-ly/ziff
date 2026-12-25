@@ -1,8 +1,11 @@
+mod language_styles;
+
 pub const THEMES: &[&str] = &[
     "GitHub · System",
     "GitHub Light",
     "GitHub Dark",
     "Monokai",
+    "Monokai Light",
     "VS Code Default Dark",
     "VS Code Default Light",
     "VS Code Dark+",
@@ -94,6 +97,7 @@ impl ColorChoice {
             Self::Theme if theme.starts_with("Solarized") => 0x2aa198,
             Self::Theme if theme == "Dracula" => 0xbd93f9,
             Self::Theme if theme == "Monokai" => 0xa6e22e,
+            Self::Theme if theme == "Monokai Light" => 0x2b91af,
             Self::Theme if theme.starts_with("VS Code") => 0x007acc,
             Self::Theme => {
                 if dark {
@@ -239,6 +243,8 @@ pub struct Palette {
     pub find: u32,
     pub dark: bool,
     syntax: [u32; 7],
+    monokai_light: bool,
+    language_styles: &'static [language_styles::Style],
 }
 pub(crate) fn mix(a: u32, b: u32, p: u32) -> u32 {
     mix_per_mille(a, b, p * 10)
@@ -388,6 +394,14 @@ impl Palette {
                 0x1e1f1c,
                 [
                     0x272822, 0xf8f8f2, 0x989683, 0xe6db74, 0xf92672, 0xa6e22e, 0x66d9ef, 0xae81ff,
+                    0xfd971f,
+                ],
+            ),
+            "Monokai Light" => (
+                false,
+                0xf3f3f3,
+                [
+                    0xffffff, 0x000000, 0x9f9f8f, 0xf25a00, 0xf92672, 0x6aaf19, 0x28c6e4, 0xae81ff,
                     0xfd971f,
                 ],
             ),
@@ -563,6 +577,8 @@ impl Palette {
                 if dark { 38 } else { 52 },
             ),
             dark,
+            monokai_light: name == "Monokai Light",
+            language_styles: language_styles::for_theme(name),
             syntax: [comment, string, keyword, function, ty, constant, property],
         };
         palette
@@ -679,21 +695,47 @@ impl Palette {
             _ => None,
         }
     }
+
+    fn language_style(&self, kind: usize) -> Option<language_styles::Style> {
+        self.language_styles
+            .get(kind.checked_sub(crate::syntax::CAPTURES.len())?)
+            .copied()
+    }
+
+    pub fn token_style(&self, kind: usize) -> gpui::HighlightStyle {
+        if let Some(style) = self.language_style(kind) {
+            return style.highlight(self.bg);
+        }
+        gpui::HighlightStyle {
+            color: Some(gpui::rgb(self.token(kind)).into()),
+            font_style: (self.monokai_light && matches!(kind, 25 | 26))
+                .then_some(gpui::FontStyle::Italic),
+            ..Default::default()
+        }
+    }
+
     pub fn token(&self, kind: usize) -> u32 {
         match kind {
             0 => self.syntax[0],
             1 | 2 => self.syntax[1],
             3 | 4 => self.syntax[2],
             5 | 6 => self.syntax[3],
-            7 | 8 => self.syntax[4],
+            7 | 8 | 25 => self.syntax[4],
             9..=11 => self.syntax[5],
+            12 | 15 | 16 if self.monokai_light => self.code_text,
+            13 if self.monokai_light => self.syntax[2],
+            14 if self.monokai_light => self.syntax[3],
+            26 if self.monokai_light => self.syntax[6],
+            26 => self.code_text,
             12..=15 => self.syntax[6],
             17 | 19 => self.syntax[4], // Markdown titles and strong emphasis
             18 => self.syntax[2],
             20 | 21 | 24 => self.syntax[6], // Links and labels
             22 => self.syntax[1],           // Literal code
             23 => self.syntax[5],           // Booleans
-            _ => self.code_dim,
+            _ => self
+                .language_style(kind)
+                .map_or(self.code_dim, |style| style.color(self.bg)),
         }
     }
 }
@@ -934,6 +976,21 @@ mod tests {
     }
 
     #[test]
+    fn monokai_light_keeps_its_light_palette_in_dark_mode() {
+        assert!(THEMES.contains(&"Monokai Light"));
+        let p = Palette::new("Monokai Light", true);
+        assert!(!p.dark);
+        assert_eq!(p.code_text, 0x000000);
+        assert_eq!(p.accent_fill, 0x2b91af);
+        assert_eq!(
+            p.syntax,
+            [
+                0x9f9f8f, 0xf25a00, 0xf92672, 0x6aaf19, 0x28c6e4, 0xae81ff, 0xfd971f
+            ]
+        );
+    }
+
+    #[test]
     fn follow_code_theme_uses_the_editor_and_sidebar_backgrounds() {
         for &name in THEMES {
             for system_dark in [false, true] {
@@ -945,7 +1002,7 @@ mod tests {
                     "VS Code Default Dark" => (0x121314, 0x191a1b),
                     "VS Code Default Light" => (0xffffff, 0xfafafd),
                     "VS Code Dark+" => (0x1e1e1e, 0x252526),
-                    "VS Code Light+" => (0xffffff, 0xf3f3f3),
+                    "Monokai Light" | "VS Code Light+" => (0xffffff, 0xf3f3f3),
                     "Material Default" => (0x263238, 0x263238),
                     "Material Ocean" => (0x0f111a, 0x0f111a),
                     "Ayu Dark" => (0x10141c, 0x0d1017),

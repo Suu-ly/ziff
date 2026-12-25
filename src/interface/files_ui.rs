@@ -256,7 +256,8 @@ impl Viewer {
                         .child(
                             list(
                                 tab.scroll.clone(),
-                                cx.processor(|v, line, _, cx| {
+                                cx.processor(|v, line, w, cx| {
+                                    v.request_file_page(line, w, cx);
                                     v.source_row(line, cx).into_any_element()
                                 }),
                             )

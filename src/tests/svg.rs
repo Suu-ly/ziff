@@ -49,7 +49,7 @@ fn preview_sides_follow_git_blobs_and_modes_belong_to_one_review() {
             .unwrap();
         assert_eq!(line.text, sample(color));
         assert!(line.tokens.iter().any(|(range, token)| {
-            crate::syntax::CAPTURES[*token] == "string" && &line.text[range.clone()] == color
+            crate::syntax::grammar::name(*token) == "string" && &line.text[range.clone()] == color
         }));
     }
     assert!(previews.show_text(0));
@@ -234,7 +234,7 @@ fn svg_files_toggle_preserves_git_source_and_per_tab_selection(cx: &mut gpui::Te
                 .files
                 .tokens(0)
                 .iter()
-                .map(|(_, i)| crate::syntax::CAPTURES[*i])
+                .map(|(_, i)| crate::syntax::grammar::name(*i))
                 .collect::<Vec<_>>();
             for token in ["tag", "attribute", "string", "punctuation"] {
                 assert!(names.contains(&token), "{names:?}");
@@ -499,7 +499,7 @@ fn svg_preview_retains_the_original_scroll_offset(cx: &mut gpui::TestAppContext)
                 v.files
                     .tokens(90)
                     .iter()
-                    .any(|(_, i)| crate::syntax::CAPTURES[*i] == "comment")
+                    .any(|(_, i)| crate::syntax::grammar::name(*i) == "comment")
             );
             v.document_scroll().scroll_to(gpui::ListOffset {
                 item_ix: 90,

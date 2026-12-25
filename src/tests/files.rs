@@ -1990,3 +1990,43 @@ fn visible_source_falls_back_and_debounces_scroll_changes(cx: &mut gpui::TestApp
     assert!(!records.contains("opened c.ts"));
     assert_eq!(records.matches("initialize\n").count(), 1);
 }
+
+#[gpui::test]
+fn large_source_loads_the_page_at_the_scrolled_position(cx: &mut gpui::TestAppContext) {
+    let repo = repository();
+    let path = Path::new("large.ts");
+    fs::write(repo.path().join(path), "old\n").unwrap();
+    commit(repo.path(), "base");
+    run(repo.path(), &["switch", "-qc", "topic"]);
+    fs::write(repo.path().join(path), "const answer = 42;\n".repeat(5000)).unwrap();
+    commit(repo.path(), "source");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.switch_view(true, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.open_snapshot_file(path, OpenMode::Permanent, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(!v.syntax.file_tokens(&v.files, 0).is_empty());
+            assert!(v.syntax.file_tokens(&v.files, 4200).is_empty());
+            v.files.tab().unwrap().scroll.scroll_to(ListOffset {
+                item_ix: 4200,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.syntax.file_tokens(&v.files, 4200).is_empty());
+    });
+}

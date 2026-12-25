@@ -937,3 +937,74 @@ fn file_refresh_relocates_text_and_keeps_inactive_tabs(cx: &mut gpui::TestAppCon
         assert_eq!(v.document_scroll().logical_scroll_top().item_ix, 235);
     });
 }
+
+#[gpui::test]
+fn folded_dense_hunks_settle_with_both_revisions_highlighted(cx: &mut gpui::TestAppContext) {
+    // Each change straddles two pages on both sides. The 16 full pages
+    // exceed the token budget, but their visible rows fit comfortably.
+    let repo = repository();
+    let path = repo.path().join("dense.json");
+    let changes = [96, 288, 480, 672];
+    let document = |value| {
+        let mut text = String::from("[\n");
+        let prefix = "0,".repeat(130);
+        for row in 1..768 {
+            let n = if changes.contains(&row) { value } else { 0 };
+            text.push_str(&format!("[{prefix}{row},{n}],\n"));
+        }
+        text.push_str("[]]\n");
+        text
+    };
+    fs::write(&path, document(1)).unwrap();
+    commit(repo.path(), "base");
+    run(repo.path(), &["switch", "-qc", "feature"]);
+    fs::write(&path, document(2)).unwrap();
+    commit(repo.path(), "source");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(5200.), px(1600.)));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        for side in [Side::Base, Side::Source] {
+            for n in changes.into_iter().flat_map(|row| [row, row + 1]) {
+                let line = v.review.files[0]
+                    .lines
+                    .iter()
+                    .find(|l| side.number(l) == Some(n))
+                    .unwrap();
+                assert!(!v.syntax.tokens(0, side, line).is_empty(), "{side:?} {n}");
+            }
+        }
+    });
+}
+
+#[gpui::test]
+fn large_diff_highlights_both_revisions_at_the_changed_hunk(cx: &mut gpui::TestAppContext) {
+    let repo = repository();
+    let path = repo.path().join("source.ts");
+    let prefix = "export const line = 0;\n".repeat(4000);
+    fs::write(&path, format!("{prefix}const result = 1;\n")).unwrap();
+    commit(repo.path(), "base");
+    run(repo.path(), &["switch", "-qc", "feature"]);
+    fs::write(&path, format!("{prefix}const result = 2;\n")).unwrap();
+    commit(repo.path(), "changed");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        for side in [Side::Base, Side::Source] {
+            let line = v.review.files[0]
+                .lines
+                .iter()
+                .find(|l| side.number(l) == Some(4001))
+                .unwrap();
+            let spans = v.syntax.tokens(0, side, line);
+            assert!(
+                spans
+                    .iter()
+                    .any(|(_, id)| crate::syntax::grammar::name(*id) == "number"),
+                "{side:?}"
+            );
+        }
+    });
+}

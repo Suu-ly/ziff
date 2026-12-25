@@ -294,7 +294,9 @@ const later = 5;
         assert!(std::sync::Arc::ptr_eq(&table, &lookup("moved.mts")));
         assert!(lookup("api.md").declarations.0.is_empty());
         let long = crate::search::Block::source(&format!("{source}{}", "x".repeat(32769)));
-        assert!(highlight_block(std::path::Path::new("big.ts"), &long, None, &cache).is_none());
+        let paged = highlight_block(std::path::Path::new("big.ts"), &long, None, &cache).unwrap();
+        assert!(paged.paged.is_some());
+        assert!(paged.script.is_none() && paged.declarations.0.is_empty());
     }
 
     #[test]

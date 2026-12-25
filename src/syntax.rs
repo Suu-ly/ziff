@@ -1,14 +1,16 @@
 pub(crate) mod deprecated;
+pub(crate) mod typescript;
 #[cfg(test)]
 use crate::git::File;
 use crate::git::{Kind, Line, Tokens};
 use crate::store::Side;
 use std::path::Path;
-use std::{
-    collections::HashMap,
-    sync::{Arc, LazyLock},
-};
-use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
+use std::sync::{Arc, LazyLock};
+mod embedded;
+mod engine;
+pub(crate) mod grammar;
+pub(crate) mod pages;
+use grammar::{GRAMMARS, Grammar, Grammars};
 
 pub const CAPTURES: &[&str] = &[
     "comment",
@@ -36,133 +38,20 @@ pub const CAPTURES: &[&str] = &[
     "text.literal",
     "boolean",
     "label",
+    "type.builtin",
+    "variable.parameter",
+    "text.strikethrough",
+    "keyword.control",
+    "namespace",
+    "function.macro",
+    "function.builtin",
+    "variable",
 ];
-// The block parser gives punctuation inside inline spans its own child nodes.
-// Pass those delimiters to the inline parser so it can recognize emphasis and links.
-const MARKDOWN_INJECTIONS: &str = r#"
-((inline) @injection.content
- (#set! injection.language "markdown_inline")
- (#set! injection.include-children))
-(fenced_code_block
- (info_string (language) @injection.language)
- (code_fence_content) @injection.content)
-((html_block) @injection.content (#set! injection.language "html"))
-((minus_metadata) @injection.content (#set! injection.language "yaml"))
-"#;
 
-type Grammars = HashMap<&'static str, Arc<HighlightConfiguration>>;
-static GRAMMARS: LazyLock<Grammars> = LazyLock::new(|| {
-    let mut map = HashMap::new();
-    let ts = format!(
-        "{}\n{}",
-        tree_sitter_javascript::HIGHLIGHT_QUERY,
-        tree_sitter_typescript::HIGHLIGHTS_QUERY
-    );
-    let jsx = format!(
-        "{}\n{}",
-        tree_sitter_javascript::HIGHLIGHT_QUERY,
-        tree_sitter_javascript::JSX_HIGHLIGHT_QUERY
-    );
-    let tsx = format!("{ts}\n{}", tree_sitter_javascript::JSX_HIGHLIGHT_QUERY);
-    for (extensions, language, query) in [
-        (
-            &["ts", "mts", "cts"][..],
-            tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
-            ts.as_str(),
-        ),
-        (
-            &["tsx"][..],
-            tree_sitter_typescript::LANGUAGE_TSX,
-            tsx.as_str(),
-        ),
-        (
-            &["js", "mjs", "cjs", "jsx"][..],
-            tree_sitter_javascript::LANGUAGE,
-            jsx.as_str(),
-        ),
-        (
-            &["css", "scss", "less"][..],
-            tree_sitter_css::LANGUAGE,
-            tree_sitter_css::HIGHLIGHTS_QUERY,
-        ),
-        (
-            &["py", "pyi", "python"][..],
-            tree_sitter_python::LANGUAGE,
-            tree_sitter_python::HIGHLIGHTS_QUERY,
-        ),
-        (
-            &["md", "markdown"][..],
-            tree_sitter_md::LANGUAGE,
-            tree_sitter_md::HIGHLIGHT_QUERY_BLOCK,
-        ),
-        (
-            &["markdown_inline"][..],
-            tree_sitter_md::INLINE_LANGUAGE,
-            tree_sitter_md::HIGHLIGHT_QUERY_INLINE,
-        ),
-        (
-            &["swift"][..],
-            tree_sitter_swift::LANGUAGE,
-            tree_sitter_swift::HIGHLIGHTS_QUERY,
-        ),
-        (
-            &["go"][..],
-            tree_sitter_go::LANGUAGE,
-            tree_sitter_go::HIGHLIGHTS_QUERY,
-        ),
-        (
-            &["kt", "kts", "kotlin"][..],
-            tree_sitter_kotlin_ng::LANGUAGE,
-            include_str!("../assets/queries/kotlin.scm"),
-        ),
-        (
-            &["rs"][..],
-            tree_sitter_rust::LANGUAGE,
-            tree_sitter_rust::HIGHLIGHTS_QUERY,
-        ),
-        (
-            &["json", "jsonc"][..],
-            tree_sitter_json::LANGUAGE,
-            tree_sitter_json::HIGHLIGHTS_QUERY,
-        ),
-        (
-            &["html", "htm", "svg"][..],
-            tree_sitter_html::LANGUAGE,
-            tree_sitter_html::HIGHLIGHTS_QUERY,
-        ),
-        (
-            &["yaml", "yml"][..],
-            tree_sitter_yaml::LANGUAGE,
-            tree_sitter_yaml::HIGHLIGHTS_QUERY,
-        ),
-        (
-            &["sh", "bash", "zsh"][..],
-            tree_sitter_bash::LANGUAGE,
-            tree_sitter_bash::HIGHLIGHT_QUERY,
-        ),
-    ] {
-        let injections = match extensions[0] {
-            "md" => MARKDOWN_INJECTIONS,
-            "markdown_inline" => tree_sitter_md::INJECTION_QUERY_INLINE,
-            _ => "",
-        };
-        let mut config =
-            HighlightConfiguration::new(language.into(), extensions[0], query, injections, "")
-                .unwrap_or_else(|e| {
-                    panic!("Invalid bundled {} highlight query: {e}", extensions[0])
-                });
-        config.configure(CAPTURES);
-        let config = Arc::new(config);
-        for ext in extensions {
-            map.insert(*ext, config.clone());
-        }
-    }
-    map
-});
 fn language<'a>(
     path: &Path,
     lines: impl Iterator<Item = &'a str> + Clone,
-) -> Option<&'static Arc<HighlightConfiguration>> {
+) -> Option<&'static Arc<Grammar>> {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let key = match name {
         ".prettierrc" => {
@@ -172,7 +61,9 @@ fn language<'a>(
                 "yaml"
             }
         }
-        ".babelrc" | ".swcrc" | ".eslintrc" | ".stylelintrc" | "deno.lock" | "flake.lock" => "json",
+        ".babelrc" | ".swcrc" | ".eslintrc" | ".stylelintrc" | "tsconfig.json"
+        | "jsconfig.json" => "jsonc",
+        "deno.lock" | "flake.lock" => "json",
         name if name.ends_with(".json.dist") => "json",
         ".bashrc" | ".bash_profile" | ".bash_login" | ".bash_logout" | ".bash_aliases"
         | ".profile" => "bash",
@@ -325,7 +216,7 @@ fn script_language(first_line: Option<&str>) -> Option<&'static str> {
     matches!(interpreter.as_str(), "sh" | "bash").then_some("bash")
 }
 
-const MAX_SYNTAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_AUXILIARY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 32 * 1024;
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -333,8 +224,9 @@ pub(crate) type TokenTable = Arc<HighlightTable>;
 #[derive(Default)]
 pub(crate) struct HighlightTable {
     pub tokens: Vec<Tokens>,
+    pub paged: Option<Arc<pages::Source>>,
     pub declarations: deprecated::Marks,
-    pub script: Option<&'static HighlightConfiguration>,
+    pub script: Option<&'static Grammar>,
 }
 #[derive(Default)]
 pub struct Cache {
@@ -411,10 +303,14 @@ impl DiffJob {
     }
 }
 
-fn grammar(path: &Path, block: &crate::search::Block) -> Option<&'static HighlightConfiguration> {
-    if block.text.len() > MAX_SYNTAX_BYTES || block.lines().any(|line| line.len() > MAX_LINE_BYTES)
-    {
-        return None;
+fn grammar(path: &Path, block: &crate::search::Block) -> Option<&'static Grammar> {
+    // Avoid full JSON/YAML content detection on an unrecognized, very large file.
+    if block.text.len() > MAX_AUXILIARY_BYTES {
+        return language(
+            path,
+            block.lines().take(1).filter(|s| s.len() <= MAX_LINE_BYTES),
+        )
+        .map(AsRef::as_ref);
     }
     language(path, block.lines()).map(AsRef::as_ref)
 }
@@ -426,15 +322,25 @@ pub(crate) fn highlight_block(
     cache: &SharedCache,
 ) -> Option<TokenTable> {
     let config = grammar(path, block)?;
-    let key = oid.map(|id| (id.to_owned(), config.language_name.clone()));
+    let key = oid.map(|id| (id.to_owned(), config.language_name.to_owned()));
     if let Some(k) = &key
         && let Some(table) = cache.lock().unwrap().get(k)
     {
         return Some(table);
     }
-    let script = matches!(config.language_name.as_str(), "js" | "ts" | "tsx").then_some(config);
+    let oversized =
+        block.text.len() > MAX_AUXILIARY_BYTES || block.lines().any(|l| l.len() > MAX_LINE_BYTES);
+    let paged = oversized || block.text.len() > 64 * 1024 || block.rows.len() > 2048;
+    // Keep the separate diagnostics pass within its existing limits.
+    let script = (!oversized && matches!(config.language_name, "js" | "jsx" | "ts" | "tsx"))
+        .then_some(config);
     let table = Arc::new(HighlightTable {
-        tokens: tokenize(block, config),
+        tokens: if paged {
+            Vec::new()
+        } else {
+            tokenize(block, config)
+        },
+        paged: paged.then(|| pages::Source::new(config)),
         declarations: script
             .map(|config| deprecated::declarations(&block.text, &config.language))
             .unwrap_or_default(),
@@ -508,7 +414,7 @@ pub fn highlight_snippet(snippet: &str, language: &str) -> Vec<Line> {
         })
         .collect();
     if let Some(config) = injected_language(&GRAMMARS, language)
-        && snippet.len() <= MAX_SYNTAX_BYTES
+        && snippet.len() <= MAX_AUXILIARY_BYTES
         && !lines.iter().any(|l| l.text.len() > MAX_LINE_BYTES)
     {
         let mut offset = 0;
@@ -537,11 +443,13 @@ pub fn highlight_snippet(snippet: &str, language: &str) -> Vec<Line> {
     lines
 }
 
-fn injected_language<'a>(grammars: &'a Grammars, name: &str) -> Option<&'a HighlightConfiguration> {
-    let lower = name.to_ascii_lowercase();
+fn injected_language<'a>(grammars: &'a Grammars, name: &str) -> Option<&'a Grammar> {
+    let lower = name.rsplit('.').next()?.to_ascii_lowercase();
     let key = match lower.as_str() {
         "javascript" => "js",
         "javascriptreact" => "jsx",
+        "markdown-inline" => "markdown_inline",
+        "shell-session" => "bash",
         "typescriptreact" => "tsx",
         "typescript" => "ts",
         "shell" | "shellscript" | "posix" => "sh",
@@ -551,44 +459,8 @@ fn injected_language<'a>(grammars: &'a Grammars, name: &str) -> Option<&'a Highl
     grammars.get(key).map(AsRef::as_ref)
 }
 
-fn tokenize(block: &crate::search::Block, config: &HighlightConfiguration) -> Vec<Tokens> {
-    let mut engine = Highlighter::new();
-    let source = &block.text;
-    let offsets = &block.rows;
-    let mut tokens = vec![Tokens::new(); offsets.len()];
-    if let Ok(events) = engine.highlight(config, source.as_bytes(), None, |name| {
-        injected_language(&GRAMMARS, name)
-    }) {
-        let mut stack = Vec::new();
-        let mut at = 0;
-        for event in events.flatten() {
-            match event {
-                HighlightEvent::HighlightStart(h) => stack.push(h.0),
-                HighlightEvent::HighlightEnd => {
-                    stack.pop();
-                }
-                HighlightEvent::Source { start: a, end: b } => {
-                    while at + 1 < offsets.len() && offsets[at + 1].0 <= a {
-                        at += 1
-                    }
-                    if let Some(&token) = stack.last() {
-                        for (index, &(offset, _)) in offsets.iter().enumerate().skip(at) {
-                            if offset >= b {
-                                break;
-                            }
-
-                            let left = a.saturating_sub(offset);
-                            let right = (b - offset).min(block.range(index).len());
-                            if left < right {
-                                tokens[index].push((left..right, token));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    tokens
+fn tokenize(block: &crate::search::Block, config: &Grammar) -> Vec<Tokens> {
+    engine::highlight(block, config)
 }
 
 #[cfg(test)]
@@ -603,11 +475,11 @@ fn preview_highlights_tsx_syntax() {
         line.tokens
             .iter()
             .find(|(range, _)| range.contains(&at))
-            .map(|(_, id)| CAPTURES[*id])
+            .map(|(_, id)| typescript::name(*id))
     };
     for (line, text, expected) in [
-        ("type Review", "type", "keyword"),
-        ("return <", "<", "punctuation"),
+        ("type Review", "type", "keyword.declaration"),
+        ("return <", "<", "punctuation.tag"),
         ("return <", "output", "tag"),
         ("</output", "output", "tag"),
         ("return <", "aria-live", "attribute"),
@@ -661,7 +533,45 @@ mod coverage {
         tokens
             .iter()
             .find(|(r, _)| r.contains(&at))
-            .map(|(_, i)| CAPTURES[*i])
+            .map(|(_, i)| grammar::name(*i))
+    }
+
+    #[test]
+    fn typescript_captures_survive_injection_and_keep_utf8_boundaries() {
+        let snippet = r#"export default function Show<T>(props: T) {
+  const info = { active: true, label: "🎉" };
+  const pattern = /^[a-z]+λ$/i;
+  return <span title={`Hi ${info.label}`}>🎉 &amp; {props}</span>;
+}"#;
+        let source = sample("show.tsx", snippet);
+        let fence = sample("show.md", &format!("```tsx\n{snippet}\n```"));
+        for (index, line) in source.lines.iter().enumerate() {
+            assert_eq!(fence.lines[index + 1].tokens, line.tokens);
+            let mut end = 0;
+            for (range, _) in &line.tokens {
+                assert!(range.start >= end && !range.is_empty());
+                assert!(line.text.get(range.clone()).is_some());
+                end = range.end;
+            }
+        }
+        for (index, word, name) in [
+            (0, "export", "keyword"),
+            (0, "<", "punctuation.export"),
+            (1, "active", "property.key"),
+            (1, "true", "boolean"),
+            (1, "🎉", "string"),
+            (2, "a-z", "regex.range"),
+            (2, "+", "regex.quantifier"),
+            (3, ".", "punctuation.interpolation"),
+            (3, "amp", "constant.entity"),
+            (3, "&", "punctuation.entity"),
+        ] {
+            assert_eq!(
+                token_at(&source.lines[index], word, Side::Source),
+                Some(name),
+                "{word}"
+            );
+        }
     }
 
     #[test]
@@ -722,7 +632,7 @@ mod coverage {
             let file = sample(name, r#"{"semi": true}"#);
             assert_eq!(
                 token_at(&file.lines[0], "true", Side::Source),
-                Some("constant.builtin"),
+                Some("boolean"),
                 "{name}"
             );
         }
@@ -730,13 +640,13 @@ mod coverage {
             (".prettierrc", "semi: true", "semi", "property"),
             (".prettierrc", "{semi: true}", "true", "boolean"),
             (".prettierrc.yml", "semi: true", "true", "boolean"),
-            (".prettierrc.js", "const semi = true", "const", "keyword"),
             (
-                ".prettierrc.json",
-                r#"{"semi": true}"#,
-                "true",
-                "constant.builtin",
+                ".prettierrc.js",
+                "const semi = true",
+                "const",
+                "keyword.declaration",
             ),
+            (".prettierrc.json", r#"{"semi": true}"#, "true", "boolean"),
         ] {
             let file = sample(name, text);
             assert_eq!(
@@ -760,10 +670,7 @@ mod coverage {
                 .iter()
                 .find(|line| line.text.contains("true"))
                 .unwrap();
-            assert_eq!(
-                token_at(line, "true", Side::Source),
-                Some("constant.builtin")
-            );
+            assert_eq!(token_at(line, "true", Side::Source), Some("boolean"));
         }
         for text in [
             "",
@@ -836,7 +743,7 @@ mod coverage {
         assert_eq!(token_at(&file.lines[0], "true", Side::Base), None);
         assert_eq!(
             token_at(&file.lines[0], "true", Side::Source),
-            Some("constant.builtin")
+            Some("boolean")
         );
     }
 
@@ -913,7 +820,7 @@ mod coverage {
 
 #[cfg(test)]
 #[test]
-fn syntax_cache_keys_include_language_and_large_sources_stay_plain() {
+fn syntax_cache_keys_include_language_and_large_sources_use_pages() {
     use crate::search::Block;
     let cache = SharedCache::default();
     let source = Block::source("const value = 42;\n");
@@ -923,20 +830,14 @@ fn syntax_cache_keys_include_language_and_large_sources_stay_plain() {
     assert!(!first.tokens[0].is_empty());
     assert!(Arc::ptr_eq(&first, &for_path("renamed.ts")));
     assert!(!Arc::ptr_eq(&first, &for_path("renamed.rs")));
-    assert!(
-        grammar(
-            Path::new("long.ts"),
-            &Block::source(&"a".repeat(MAX_LINE_BYTES + 1))
-        )
-        .is_none()
-    );
-    assert!(
-        grammar(
-            Path::new("large.ts"),
-            &Block::source(&("x".repeat(2048) + "\n").repeat(1024))
-        )
-        .is_none()
-    );
+    for source in [
+        "a".repeat(MAX_LINE_BYTES + 1),
+        ("x".repeat(2048) + "\n").repeat(1024),
+    ] {
+        let table =
+            highlight_block(Path::new("large.ts"), &Block::source(&source), None, &cache).unwrap();
+        assert!(table.tokens.is_empty() && table.paged.is_some());
+    }
     let mut entries = cache.lock().unwrap();
     for i in 0..520 {
         entries.insert((i.to_string(), "test".into()), first.clone());
@@ -944,3 +845,8 @@ fn syntax_cache_keys_include_language_and_large_sources_stay_plain() {
     assert!(entries.bytes <= CACHE_BYTES && entries.items.len() <= 512);
     assert!(entries.get(&("0".into(), "test".into())).is_none());
 }
+
+#[cfg(test)]
+mod benchmark;
+#[cfg(test)]
+mod tests;

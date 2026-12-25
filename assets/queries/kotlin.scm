@@ -15,3 +15,11 @@
 ((identifier) @constant.builtin (#any-of? @constant.builtin "true" "false" "null"))
 ["+" "-" "*" "/" "=" "==" "!=" "&&" "||" "?:" "->"] @operator
 ["(" ")" "[" "]" "{" "}" "," "." ":"] @punctuation
+(parameter (identifier) @variable.parameter)
+(class_parameter (identifier) @variable.parameter)
+(navigation_expression (identifier) @property .)
+(call_expression (navigation_expression (identifier) @function.method .))
+((identifier) @variable.builtin (#any-of? @variable.builtin "it" "field"))
+((identifier) @boolean (#any-of? @boolean "true" "false"))
+((user_type (identifier) @type.builtin) (#match? @type.builtin "^(String|Char|Boolean|U?(Byte|Int|Long|Short)|Float|Double|Unit|Any|Nothing)$"))
+["if" "else" "return" "when" "for" "while" "throw" "try" "catch"] @keyword.control

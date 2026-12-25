@@ -52,7 +52,7 @@ enum Measure {
     Box(AnyElement, Rc<Cell<Option<LayoutId>>>),
     Text {
         text: SharedString,
-        tokens: Vec<(Range<usize>, Hsla)>,
+        tokens: Vec<(Range<usize>, HighlightStyle)>,
         offset: Option<usize>,
         output: Rc<RefCell<MeasuredLine>>,
     },
@@ -73,7 +73,7 @@ impl Document {
         let tokens = line
             .tokens
             .iter()
-            .map(|(r, t)| (r.clone(), rgb(p.token(*t)).into()))
+            .map(|(r, t)| (r.clone(), p.token_style(*t)))
             .collect();
         self.line(line.text.clone().into(), None, tokens)
     }
@@ -90,7 +90,7 @@ impl Document {
         &mut self,
         text: SharedString,
         offset: Option<usize>,
-        tokens: Vec<(Range<usize>, Hsla)>,
+        tokens: Vec<(Range<usize>, HighlightStyle)>,
     ) -> AnyElement {
         let output = Rc::default();
         self.lines.push(Rc::clone(&output));
@@ -244,16 +244,18 @@ impl Element for Measure {
     }
 }
 
-fn text_runs(style: &TextStyle, len: usize, tokens: &[(Range<usize>, Hsla)]) -> Vec<TextRun> {
+fn text_runs(
+    style: &TextStyle,
+    len: usize,
+    tokens: &[(Range<usize>, HighlightStyle)],
+) -> Vec<TextRun> {
     let mut runs = Vec::new();
     let mut start = 0;
-    for (range, color) in tokens {
+    for (range, highlight) in tokens {
         if start < range.start {
             runs.push(style.to_run(range.start - start));
         }
-        let mut run = style.to_run(range.len());
-        run.color = *color;
-        runs.push(run);
+        runs.push(style.clone().highlight(*highlight).to_run(range.len()));
         start = range.end;
     }
     if start < len {
