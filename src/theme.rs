@@ -222,6 +222,7 @@ pub struct Palette {
     pub code_text: u32,
     pub code_dim: u32,
     pub border: u32,
+    pub sidebar_border: u32,
     // Accent ink is contrast-adjusted for labels, icons and focus rings.
     pub accent: u32,
     pub accent_fill: u32,
@@ -240,13 +241,85 @@ pub struct Palette {
     syntax: [u32; 7],
 }
 pub(crate) fn mix(a: u32, b: u32, p: u32) -> u32 {
-    let c = |shift: u32| (((a >> shift) & 255) * (100 - p) + ((b >> shift) & 255) * p) / 100;
+    mix_per_mille(a, b, p * 10)
+}
+
+fn mix_per_mille(a: u32, b: u32, p: u32) -> u32 {
+    let c = |shift: u32| (((a >> shift) & 255) * (1000 - p) + ((b >> shift) & 255) * p) / 1000;
     (c(16) << 16) | (c(8) << 8) | c(0)
+}
+
+enum Surface {
+    Layer,
+    SidePanel,
+    Menu,
+    Dialog,
+    Header,
+    HiddenLines,
+}
+
+impl Surface {
+    fn color(self, source: u32, dark: bool) -> u32 {
+        // Tenths of a percent of white in dark themes and black in light themes.
+        let (white, black) = match self {
+            Self::Layer => (60, 60),
+            Self::SidePanel | Self::Menu => (36, 36),
+            Self::Dialog => (48, 0),
+            Self::Header => (48, 60),
+            Self::HiddenLines => (32, 32),
+        };
+        let blend = if dark {
+            mix_per_mille(source, 0xffffff, white)
+        } else {
+            mix_per_mille(source, 0, black)
+        };
+        recover_saturation(source, blend)
+    }
+}
+
+fn channel_range(rgb: u32) -> (f64, f64) {
+    let [r, g, b] = [16, 8, 0].map(|shift| f64::from((rgb >> shift) & 255u32));
+    (r.min(g).min(b), r.max(g).max(b))
+}
+
+fn saturation((low, high): (f64, f64)) -> f64 {
+    if low == high {
+        return 0.;
+    }
+    (high - low) / (high + low).min(510. - high - low)
+}
+
+// Keep HSL lightness in byte units until the final rounding step. Converting
+// through f32 can round half-channel values down for near-white sources.
+fn recover_saturation(source: u32, blend: u32) -> u32 {
+    let (low, high) = channel_range(source);
+    if low == high || source == blend {
+        return blend;
+    }
+    let range = channel_range(blend);
+    let lightness = (range.0 + range.1) / 2.;
+    let blended = saturation(range);
+    let restored = blended + (saturation((low, high)) - blended) * 0.25;
+    let half_chroma = lightness.min(255. - lightness) * restored;
+
+    // Retain hue by preserving each channel's position in the source's range.
+    let channel = |shift: u32| {
+        let value = f64::from((source >> shift) & 255);
+        let position = 2. * (value - low) / (high - low) - 1.;
+        (lightness + half_chroma * position).round() as u32
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
 // Material 3 uses the control's foreground as an 8% hover state layer.
 const HOVER_PERCENT: u32 = 8;
 pub(crate) const HOVER_OPACITY: f32 = HOVER_PERCENT as f32 / 100.;
+
+#[derive(Clone, Copy)]
+pub(crate) enum FilledSurface {
+    Panel,
+    Dialog,
+}
 
 fn hover(background: u32, foreground: u32) -> u32 {
     mix(background, foreground, HOVER_PERCENT)
@@ -262,19 +335,13 @@ fn selection_tint(background: u32, fill: u32) -> u32 {
 }
 
 impl Palette {
-    // Lift the tinted layer itself so custom backgrounds keep their hue.
-    // Light themes already distinguish their floating surfaces with shadow.
     pub fn for_menu(mut self) -> Self {
-        if self.dark {
-            self.layer = mix(self.layer, 0xffffff, 3);
-        }
+        self.layer = Surface::Menu.color(self.bg, self.dark);
         self.with_readable_labels(self.layer)
     }
 
     pub fn for_dialog(mut self) -> Self {
-        if self.dark {
-            self.panel = mix(self.layer, 0xffffff, 7);
-        }
+        self.panel = Surface::Dialog.color(self.bg, self.dark);
         self.with_controls_on(self.panel)
     }
 
@@ -448,9 +515,8 @@ impl Palette {
         };
         let bg = tint_surface(bg);
         let panel = tint_surface(theme_sidebar);
-        let raised = |base| mix(base, if dark { 0xffffff } else { 0 }, 6);
-        let layer = raised(panel);
-        let header = raised(bg);
+        let layer = Surface::Layer.color(panel, dark);
+        let header = Surface::Header.color(bg, dark);
         let seed = interface.accent.seed(name, dark);
         let accent_fill = if dark {
             readable_ink(seed, dark, |ink| mix(bg, ink, 20))
@@ -467,7 +533,7 @@ impl Palette {
         let minus = if dark { 0xff9299 } else { 0xb63b4d };
         let add_bg = mix(bg, plus, 11);
         let del_bg = mix(bg, minus, 11);
-        Self {
+        let palette = Self {
             bg,
             theme_sidebar,
             panel,
@@ -478,6 +544,7 @@ impl Palette {
             code_text: readable_ink(text, dark, |_| bg),
             code_dim: readable_ink(code_dim, dark, |_| bg),
             border: mix(bg, text, 19),
+            sidebar_border: mix(panel, text, 19),
             accent,
             accent_fill,
             on_accent: contrasting_ink(accent_fill),
@@ -497,13 +564,15 @@ impl Palette {
             ),
             dark,
             syntax: [comment, string, keyword, function, ty, constant, property],
-        }
-        .with_controls_on(layer)
-        .with_controls_on(header)
+        };
+        palette
+            .with_controls_on(layer)
+            .with_controls_on(header)
+            .with_controls_on(palette.side_panel())
     }
 
     pub(crate) fn side_panel(&self) -> u32 {
-        mix(self.panel, if self.dark { 0xffffff } else { 0 }, 5)
+        Surface::SidePanel.color(self.panel, self.dark)
     }
 
     pub(crate) fn accent_outline(&self, surface: u32) -> Option<u32> {
@@ -538,10 +607,9 @@ impl Palette {
     }
 
     pub(crate) fn for_tabs(self) -> Self {
-        Self {
-            dim: self.for_row(false).dim,
-            ..self.with_readable_labels(self.tab_hover(true))
-        }
+        let mut tabs = self.with_readable_labels(self.tab_hover(true));
+        tabs.dim = readable_ink(self.dim, self.dark, |_| tabs.tab_hover(false));
+        tabs
     }
 
     pub(crate) fn tab_hover(&self, active: bool) -> u32 {
@@ -552,6 +620,36 @@ impl Palette {
         hover(surface, self.text)
     }
 
+    pub(crate) fn filled_hover(&self, surface: FilledSurface) -> u32 {
+        // Light dialogs darken the control fill. Dark dialogs lighten the dialog itself.
+        self.neutral_hover(match surface {
+            FilledSurface::Dialog if self.dark => self.panel,
+            _ => self.layer,
+        })
+    }
+
+    pub(crate) fn shortcut_background(&self, selected: bool) -> u32 {
+        if self.dark {
+            self.bg
+        } else if selected {
+            hover(self.tint, 0)
+        } else {
+            self.header
+        }
+    }
+
+    pub(crate) fn row_badge_colors(&self, selected: bool) -> (Option<u32>, u32) {
+        if self.dark {
+            return (None, self.text);
+        }
+        // Derive the badge from the hovered row so selection never stacks two overlays.
+        let fill = hover(self.row_hover(selected), 0);
+        // GPUI shapes labels before hover styles apply. Use one ink that
+        // stays readable on the resting fill and the darker hovered fill.
+        let ink = readable_ink(self.text, self.dark, |_| fill);
+        (Some(fill), ink)
+    }
+
     pub fn note_bg(&self) -> u32 {
         mix(
             self.bg,
@@ -560,10 +658,10 @@ impl Palette {
         )
     }
     pub fn tree_guide(&self) -> u32 {
-        mix(self.panel, self.border, 46)
+        mix(self.panel, self.sidebar_border, 46)
     }
     pub fn gap_surface(&self) -> u32 {
-        mix(self.bg, self.header, 60)
+        Surface::HiddenLines.color(self.bg, self.dark)
     }
 
     pub fn action_colors(&self, pressed: bool) -> (u32, u32) {
@@ -613,6 +711,62 @@ mod tests {
         )
     }
 
+    // Pin the pre-refactor formulas independently of the shared hover rules.
+    // RGB fills truncate per channel. A translucent overlay is checked separately.
+    #[test]
+    fn hover_colors_match_the_original_surfaces() {
+        for &name in THEMES {
+            for system_dark in [false, true] {
+                for background in choices() {
+                    for accent in choices() {
+                        let p = Palette::with_colors(
+                            name,
+                            system_dark,
+                            InterfaceColors { background, accent },
+                        );
+                        check_hover_surfaces(p);
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_hover_surfaces(p: Palette) {
+        let dialog = p.for_dialog();
+        let tabs = p.for_tabs();
+        assert_eq!(
+            p.filled_hover(FilledSurface::Panel),
+            mix(p.layer, p.text, 8)
+        );
+        let base = if p.dark { dialog.panel } else { p.layer };
+        assert_eq!(
+            dialog.filled_hover(FilledSurface::Dialog),
+            mix(base, dialog.text, 8)
+        );
+        assert_eq!(tabs.tab_hover(false), mix(tabs.panel, tabs.text, 8));
+        assert_eq!(tabs.tab_hover(true), mix(tabs.layer, tabs.text, 8));
+        let action = mix(p.accent_fill, p.on_accent, 8);
+        assert_eq!(p.action_colors(false), (action, contrasting_ink(action)));
+        for selected in [false, true] {
+            for surface in [p, dialog] {
+                let row = surface.for_row(selected);
+                let expected = if selected {
+                    mix(p.tint, p.accent, 8)
+                } else {
+                    mix(surface.panel, surface.code_text, 8)
+                };
+                assert_eq!(row.row_hover(selected), expected);
+                let badge = if p.dark {
+                    (None, row.text)
+                } else {
+                    let fill = mix(expected, 0, 8);
+                    (Some(fill), readable_ink(row.text, false, |_| fill))
+                };
+                assert_eq!(row.row_badge_colors(selected), badge);
+            }
+        }
+    }
+
     #[test]
     fn light_accents_use_the_original_swatch_for_fills_and_tints() {
         let ayu = Palette::new("Ayu Light", false);
@@ -637,15 +791,146 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_and_editor_surfaces_use_their_own_blends() {
+        // Layer, side panel, menu, dialog, file header and hidden lines. Solarized makes
+        // the saturation correction visible in both modes.
+        for (name, expected) in [
+            (
+                "GitHub Dark",
+                [0x0d121a, 0x080c13, 0x141920, 0x171c23, 0x171c23, 0x14181e],
+            ),
+            (
+                "GitHub Light",
+                [0xe6e9ec, 0xeceff2, 0xf5f5f5, 0xffffff, 0xefefef, 0xf6f6f6],
+            ),
+            (
+                "Solarized Dark",
+                [0x0b303b, 0x072a34, 0x07343f, 0x093642, 0x093642, 0x06333e],
+            ),
+            (
+                "Solarized Light",
+                [0xe1dac6, 0xe6e0cc, 0xf5edd8, 0xfdf6e3, 0xf1e8d2, 0xf6eed9],
+            ),
+        ] {
+            let p = Palette::new(name, false);
+            assert_eq!(
+                [
+                    p.layer,
+                    p.side_panel(),
+                    p.for_menu().layer,
+                    p.for_dialog().panel,
+                    p.header,
+                    p.gap_surface()
+                ],
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn neutral_borders_follow_their_backgrounds() {
+        for (name, background, expected) in [
+            ("GitHub Light", ColorChoice::Theme, (0xd4d5d6, 0xcdcfd2)),
+            ("GitHub Dark", ColorChoice::Theme, (0x363a40, 0x2c3035)),
+            (
+                "GitHub Light",
+                ColorChoice::Custom(0x1d4ed8),
+                (0xc5c9d2, 0xbec4cf),
+            ),
+            ("Material Default", ColorChoice::Theme, (0x4c585d, 0x4c585d)),
+        ] {
+            let p = Palette::with_colors(
+                name,
+                false,
+                InterfaceColors {
+                    background,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                (p.border, p.sidebar_border),
+                expected,
+                "{name} {background:?}"
+            );
+            assert_eq!(p.tree_guide(), mix(p.panel, p.sidebar_border, 46));
+        }
+    }
+
+    #[test]
+    fn menu_rounds_half_channels_up_after_tinting_the_editor() {
+        let p = Palette::with_colors(
+            "GitHub Light",
+            false,
+            InterfaceColors {
+                background: ColorChoice::Custom(0xfffdf7),
+                ..Default::default()
+            },
+        );
+        assert_eq!(p.bg, 0xfffefe);
+        assert_eq!(p.for_menu().layer, 0xf8f2f2);
+    }
+
+    #[test]
     fn github_dark_keeps_editor_contrast_separate_from_floating_surfaces() {
         let p = Palette::new("GitHub Dark", false);
-        assert_eq!(p.side_panel(), 0x0d1015);
-        assert_eq!(p.header, 0x1b1f24);
-        assert_eq!(p.gap_surface(), 0x15191e);
-        assert_eq!(p.for_menu().layer, 0x171a1d);
-        let dialog = p.for_dialog();
-        assert_eq!(dialog.panel, 0x202327);
-        assert_eq!(dialog.for_row(false).row_hover(false), 0x2f3337);
+        assert_eq!(p.for_dialog().for_row(false).row_hover(false), 0x272c33);
+    }
+
+    #[test]
+    fn floating_controls_stand_out_from_their_surroundings() {
+        // The 8% black overlay gives at least 1.17:1 against the tested light rows.
+        const MIN_BADGE_CONTRAST: f64 = 1.17;
+        let light = Palette::new("GitHub Light", false).for_dialog();
+        let dark = Palette::new("GitHub Dark", false).for_dialog();
+        assert_eq!(light.filled_hover(FilledSurface::Dialog), 0xd6d9dc);
+        assert_eq!(dark.filled_hover(FilledSurface::Dialog), 0x272c33);
+        for (selected, resting, hovered) in
+            [(false, 0xefefef, 0xdadada), (true, 0xbccfe3, 0xadc4df)]
+        {
+            let row = light.for_row(selected);
+            assert_eq!(row.shortcut_background(selected), resting);
+            assert_eq!(row.row_badge_colors(selected).0, Some(hovered));
+        }
+
+        for &name in THEMES {
+            for background in choices() {
+                for accent in choices() {
+                    let dialog =
+                        Palette::with_colors(name, false, InterfaceColors { background, accent })
+                            .for_dialog();
+                    let option = dialog.filled_hover(FilledSurface::Dialog);
+                    for surface in [dialog.panel, dialog.layer] {
+                        assert_eq!(luminance(option) > luminance(surface), dialog.dark);
+                        assert_ne!(option, surface);
+                    }
+                    assert!(contrast(dialog.text, option) >= 4.5, "{name} Find option");
+                    for selected in [false, true] {
+                        let row = dialog.for_row(selected);
+                        let highlight = row.row_hover(selected);
+                        let eraser = row.neutral_hover(highlight);
+                        assert_ne!(eraser, highlight);
+                        assert!(contrast(row.dim, eraser) >= 3., "{name} eraser");
+                        let (hover, ink) = row.row_badge_colors(selected);
+                        if let Some(key) = hover {
+                            assert_eq!(key, mix(highlight, 0, 8));
+                            assert!(contrast(key, highlight) >= MIN_BADGE_CONTRAST);
+                            assert!(contrast(ink, key) >= 4.5, "{name} key {ink:x} on {key:x}");
+                        }
+                        let fill = row.shortcut_background(selected);
+                        if row.dark {
+                            assert_eq!(fill, row.bg);
+                        } else if selected {
+                            assert_eq!(fill, mix(row.tint, 0, 8));
+                            assert!(contrast(fill, row.tint) >= MIN_BADGE_CONTRAST);
+                        } else {
+                            assert_eq!(fill, row.header);
+                        }
+                        assert!(contrast(ink, fill) >= 4.5, "{name} resting key");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -674,11 +959,7 @@ mod tests {
                 let palette = Palette::new(name, system_dark);
                 assert_eq!(palette.bg, editor, "{name}");
                 assert_eq!(palette.panel, sidebar, "{name}");
-                let end = if palette.dark { 0xffffff } else { 0 };
-                assert_eq!(palette.layer, mix(sidebar, end, 6), "{name}");
-                let header = mix(editor, end, 6);
-                assert_eq!(palette.header, header, "{name}");
-                assert_eq!(palette.gap_surface(), mix(editor, header, 60), "{name}");
+                assert_eq!(palette.theme_sidebar, sidebar, "{name}");
             }
         }
     }
@@ -698,13 +979,10 @@ mod tests {
                     );
                     let menu = p.for_menu();
                     let dialog = p.for_dialog();
-                    if p.dark {
-                        assert!(luminance(p.layer) < luminance(menu.layer));
-                        assert!(luminance(menu.layer) < luminance(dialog.panel));
-                    } else {
-                        assert_eq!(menu.layer, p.layer);
-                        assert_eq!(dialog.panel, p.panel);
-                    }
+                    assert_ne!(p.gap_surface(), p.layer, "{name} {background:?}");
+                    assert_eq!(dialog.panel, if p.dark { p.header } else { p.bg });
+                    assert_eq!(menu.layer, Surface::Menu.color(p.bg, p.dark));
+                    assert!(luminance(menu.layer) < luminance(dialog.panel));
                     for (palette, surface) in [(menu, menu.layer), (dialog, dialog.panel)] {
                         assert_eq!(palette.accent, p.accent);
                         for ink in [palette.text, palette.dim, palette.warning(), palette.minus] {
@@ -804,18 +1082,19 @@ mod tests {
                         ColorChoice::Theme => color,
                         choice => mix(color, choice.seed(name, theme.dark), 8),
                     };
-                    let end = if theme.dark { 0xffffff } else { 0 };
                     let editor = tinted(theme.bg);
                     let panel = tinted(theme.panel);
-                    let header = mix(editor, end, 6);
                     for accent in choices() {
                         let p = palette_for(accent, background);
                         assert_eq!(p.theme_sidebar, theme.panel);
                         assert_eq!((p.bg, p.panel), (editor, panel));
-                        assert_eq!(p.layer, mix(panel, end, 6));
-                        assert_eq!(p.side_panel(), mix(panel, end, 5));
-                        assert_eq!(p.header, header);
-                        assert_eq!(p.gap_surface(), mix(editor, header, 60));
+                        assert_eq!(p.layer, Surface::Layer.color(panel, theme.dark));
+                        assert_eq!(p.side_panel(), Surface::SidePanel.color(panel, theme.dark));
+                        assert_eq!(p.header, Surface::Header.color(editor, theme.dark));
+                        assert_eq!(
+                            p.gap_surface(),
+                            Surface::HiddenLines.color(editor, theme.dark)
+                        );
                         if contrast(theme.code_text, editor) >= 4.5 {
                             assert_eq!(p.code_text, theme.code_text);
                         }
@@ -874,8 +1153,11 @@ mod tests {
                         );
                         let tabs = p.for_tabs();
                         assert_eq!(tabs.layer, p.layer);
-                        assert_eq!(tabs.dim, p.for_row(false).dim);
-                        assert_ne!(tabs.border, tabs.layer);
+                        assert_eq!(
+                            tabs.dim,
+                            readable_ink(p.dim, p.dark, |_| tabs.tab_hover(false))
+                        );
+                        assert_ne!(tabs.sidebar_border, tabs.layer);
                         for active in [false, true] {
                             let hover = tabs.tab_hover(active);
                             let resting = if active { tabs.layer } else { tabs.panel };

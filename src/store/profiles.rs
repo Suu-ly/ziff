@@ -5,7 +5,7 @@ use serde_json::Value;
 pub(crate) fn load_profile(
     root: &Path,
     provider: Option<&dyn ReviewProvider>,
-) -> (PathBuf, Result<State>) {
+) -> (PathBuf, Result<State, LoadFailure>) {
     let name = provider.map_or("standard", ReviewProvider::id);
     assert!(
         !name.is_empty()
@@ -20,30 +20,43 @@ pub(crate) fn load_profile(
     (dir, result)
 }
 
-fn initialize(root: &Path, dir: &Path, provider: Option<&dyn ReviewProvider>) -> Result<()> {
-    if dir.join("review.json").try_exists()? {
+fn initialize(
+    root: &Path,
+    dir: &Path,
+    provider: Option<&dyn ReviewProvider>,
+) -> Result<(), LoadFailure> {
+    let saved = dir.join("review.json");
+    if saved
+        .try_exists()
+        .map_err(|e| LoadFailure::access(&saved, e.into()))?
+    {
         return Ok(());
     }
-    for path in [
+    for previous in [
         root.to_owned(),
         root.with_file_name("Diffuse"),
         root.with_file_name("Wallet Diff Viewer"),
     ] {
-        let bytes = match fs::read(path.join("review.json")) {
+        let path = previous.join("review.json");
+        let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(LoadFailure::access(&path, e.into())),
         };
-        let data = migrate(serde_json::from_slice(&bytes)?, provider)?;
         // Validate before publishing. The original file remains the rollback copy.
-        let state: State = serde_json::from_value(data)?;
-        let bytes = serde_json::to_vec(&state)?;
-        return import_review(std::io::Cursor::new(bytes), dir);
+        let state: State = serde_json::from_slice(&bytes)
+            .map(|data| migrate(data, provider))
+            .and_then(serde_json::from_value)
+            .map_err(|e| LoadFailure::invalid(path, bytes, e.into()))?;
+        let bytes =
+            serde_json::to_vec(&state).map_err(|e| LoadFailure::access(&saved, e.into()))?;
+        return import_review(std::io::Cursor::new(bytes), dir)
+            .map_err(|e| LoadFailure::access(&saved, e));
     }
     Ok(())
 }
 
-fn migrate(mut data: Value, provider: Option<&dyn ReviewProvider>) -> Result<Value> {
+pub(super) fn migrate(mut data: Value, provider: Option<&dyn ReviewProvider>) -> Value {
     if let Some(keys) = data.get_mut("shortcuts").and_then(Value::as_object_mut) {
         let legacy = keys.remove("MergeRequest");
         if provider.is_none() {
@@ -56,9 +69,17 @@ fn migrate(mut data: Value, provider: Option<&dyn ReviewProvider>) -> Result<Val
         notes.retain(|note| note["origin"].is_null() || provider.is_some());
         if let Some(p) = provider {
             for note in notes {
-                if let Some(origin) = note.get_mut("origin").filter(|o| !o.is_null()) {
-                    let target = namespace(&mut origin["id"], p.id())?;
-                    origin["label"] = Value::String(p.label(&target));
+                if let Some(origin) = note.get_mut("origin").and_then(Value::as_object_mut) {
+                    if let Some(target) = origin
+                        .get_mut("id")
+                        .and_then(|id| namespace(id, p.id()).ok())
+                    {
+                        origin.insert("label".into(), Value::String(p.label(&target)));
+                    } else {
+                        // Keep an invalid slot for strict validation and the repair preview.
+                        // Never convert an unowned import into a local note.
+                        *note = Value::Null;
+                    }
                 }
             }
         }
@@ -69,13 +90,15 @@ fn migrate(mut data: Value, provider: Option<&dyn ReviewProvider>) -> Result<Val
             .and_then(Value::as_array_mut)
         {
             for id in ids {
-                namespace(id, p.id())?;
+                if namespace(id, p.id()).is_err() {
+                    *id = Value::Null;
+                }
             }
         }
     } else if let Some(state) = data.as_object_mut() {
         state.remove("deleted_imports");
     }
-    Ok(data)
+    data
 }
 
 fn namespace(id: &mut Value, provider: &str) -> Result<Target> {

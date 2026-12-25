@@ -136,6 +136,7 @@ impl Viewer {
         layout: &WorkspaceLayout,
         mode: WorkspaceMode,
         skeleton: Option<Hsla>,
+        toasts: Option<&ToastLayout>,
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -167,8 +168,8 @@ impl Viewer {
                 .child(div().w(dp(RESIZE_HANDLE)).flex_shrink_0())
         });
         let document = match mode {
-            WorkspaceMode::File if skeleton.is_none() => self.file_document(w, cx),
-            _ => self.diff_document(skeleton, w, cx),
+            WorkspaceMode::File if skeleton.is_none() => self.file_document(toasts, w, cx),
+            _ => self.diff_document(skeleton, toasts, w, cx),
         };
         div()
             .flex()

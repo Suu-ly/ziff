@@ -20,7 +20,7 @@ use std::{
 };
 
 pub const TREE_ROW_HEIGHT: f32 = 32.;
-pub const TREE_BOTTOM_GAP: f32 = 8.;
+pub const TREE_BOTTOM_GAP: f32 = crate::viewer::PANE_GAP;
 pub const PICKER_ROW_HEIGHT: f32 = 44.;
 
 pub fn displayed_files(filtered: &[usize], note_file: Option<usize>) -> Cow<'_, [usize]> {
@@ -180,6 +180,7 @@ impl FileTree {
         if self.row_sizes.len() != self.rows().len() {
             let mut sizes = vec![size(px(0.), self.zoom.px(TREE_ROW_HEIGHT)); self.rows().len()];
             if let Some(last) = sizes.last_mut() {
+                // Keep the gap in the scrollable content so rows can reach the window edge.
                 last.height += self.zoom.px(TREE_BOTTOM_GAP);
             }
             self.row_sizes = Rc::new(sizes);
@@ -473,20 +474,20 @@ pub struct PickerLayout {
     /// Height of any message scrolling above the rows, including its own padding.
     pub notice_height: Pixels,
     pub row_height: Pixels,
-    pub gap: Pixels,
+    pub bottom_padding: Pixels,
     pub viewport: Pixels,
 }
 
 impl PickerLayout {
     pub fn row_top(self, index: usize) -> Pixels {
-        self.notice_height + self.gap + self.row_height * index
+        self.notice_height + self.row_height * index
     }
 
     pub fn content_height(self, count: usize) -> Pixels {
         if count == 0 {
             self.notice_height
         } else {
-            self.row_top(count) + self.gap
+            self.row_top(count) + self.bottom_padding
         }
     }
 
@@ -502,14 +503,10 @@ impl PickerLayout {
 
     fn reveal(self, index: usize, offset: Pixels, target: Reveal) -> Pixels {
         let top = self.row_top(index);
-        let at_top = top - self.gap;
-        let at_bottom = top + self.row_height + self.gap - self.viewport;
-        if matches!(target, Reveal::Nearest) && at_bottom <= offset && offset <= at_top {
-            return offset;
-        }
+        let at_bottom = top + self.row_height + self.bottom_padding - self.viewport;
         match target {
             Reveal::Center => top + (self.row_height - self.viewport) / 2.,
-            Reveal::Nearest => offset.max(at_bottom).min(at_top),
+            Reveal::Nearest => offset.max(at_bottom).min(top),
         }
     }
 }

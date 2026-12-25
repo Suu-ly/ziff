@@ -1,4 +1,4 @@
-use super::picker_text::{MessageStyle, PickerText};
+use super::picker_text::PickerText;
 use super::*;
 use crate::navigation::{Entry, PickerLayout, TREE_ROW_HEIGHT};
 
@@ -461,7 +461,7 @@ impl Viewer {
                         .debug_selector(|| "Tree focus".into()),
                 )
             })
-            .hover(move |s| s.bg(rgb(p.row_hover(active))))
+            .hover(hover_style::row(active, p))
             .cursor_pointer();
         // Only the name column clips. Counters are independent of depth and sidebar width.
         let name_column = div().flex_1().min_w_0().h_full().overflow_hidden();
@@ -875,7 +875,7 @@ impl Viewer {
                 .rounded(dp(10.))
                 .cursor_pointer()
                 .when(highlighted, |s| s.bg(rgb(p.tint)))
-                .hover(move |s| s.bg(rgb(p.row_hover(highlighted))))
+                .hover(hover_style::row(highlighted, p))
                 .child(contents)
                 .when_some(tooltip, |row, (name, selector)| {
                     row.tooltip(move |w, cx| {
@@ -911,7 +911,7 @@ impl Viewer {
         let picker = self.picker.as_ref().expect("open picker");
         let version = picker.version;
         let visible = picker.prepare_viewport(layout);
-        // The end gaps scroll with the rows. Position each visible row from
+        // Bottom padding scrolls with the rows. Position each visible row from
         // the same origin to avoid cumulative rounding during scale-in.
         let content = div()
             .relative()
@@ -945,7 +945,11 @@ impl Viewer {
                     .track_scroll(&picker.scroll)
                     .child(content.id(("picker-page", version.results))),
             )
-            .child(scrollbar::area("picker-bar", &picker.scroll, self.colors))
+            .child(TrackStyle::RoundedBottom(POPUP_RADIUS).scrollbar(
+                "picker-bar",
+                &picker.scroll,
+                self.colors.for_dialog(),
+            ))
     }
 
     fn picker_input(&self, field: &Entity<InputState>, w: &Window, cx: &App) -> Input {
@@ -1005,7 +1009,7 @@ impl Viewer {
                 .max(self.state.zoom.px(0.));
         let zoom = self.state.zoom;
         let row_height = (zoom.px(kind.row_height()) * w.scale_factor()).round() / w.scale_factor();
-        let gap = zoom.px(8.);
+        let bottom_padding = zoom.px(8.);
         let text = PickerText::new(self, entrance.scale, w);
         let (field, hint) = match kind {
             PickerKind::Branch(_) => (&self.ui.branches, "Find a branch"),
@@ -1019,26 +1023,20 @@ impl Viewer {
             .is_empty()
             .then(|| text.placeholder(hint, p.dim, width - zoom.px(button_width), w));
         let message = if let Some(error) = &picker.review_error {
-            Some(text.message(error, MessageStyle::InlineError, width, p, w))
+            Some(text.message(error, Some(Severity::Error), width, p, w))
         } else if picker.loading_history || external.is_some() {
             None
         } else if let Some(message) = picker.history_message.as_ref() {
-            let style = if picker.commits.is_empty() {
-                MessageStyle::Notice(Severity::Error)
+            let severity = if picker.commits.is_empty() {
+                Some(Severity::Error)
             } else if self.review.default_branch.is_none() {
-                MessageStyle::Notice(Severity::Warning)
+                Some(Severity::Warning)
             } else {
-                MessageStyle::Plain
+                None
             };
-            Some(text.message(message, style, width, p, w))
+            Some(text.message(message, severity, width, p, w))
         } else if let Some(message) = &picker.branch_warning {
-            Some(text.message(
-                message,
-                MessageStyle::Notice(Severity::Warning),
-                width,
-                p,
-                w,
-            ))
+            Some(text.message(message, Some(Severity::Warning), width, p, w))
         } else if picker.results.is_empty() {
             let message = match kind {
                 PickerKind::Branch(_) if picker.show_discovery_spinner() => {
@@ -1053,7 +1051,7 @@ impl Viewer {
                 PickerKind::Files => "No matching changed files",
                 PickerKind::External => unreachable!(),
             };
-            Some(text.message(message, MessageStyle::Plain, width, p, w))
+            Some(text.message(message, None, width, p, w))
         } else {
             None
         };
@@ -1069,10 +1067,10 @@ impl Viewer {
         let rows_height = if picker.results.is_empty() {
             px(0.)
         } else {
-            row_height * picker.results.len() + gap * 2.
+            row_height * picker.results.len() + bottom_padding
         };
         let list_height = (notice_height + rows_height)
-            .min(row_height * 8 + gap * 2.)
+            .min(row_height * 8 + bottom_padding)
             .min((available - fixed_height).max(px(0.)));
         let height = if picker.loading_history {
             zoom.px(360.).min(available + zoom.px(36.))
@@ -1085,7 +1083,7 @@ impl Viewer {
         let layout = PickerLayout {
             notice_height: notice_height * entrance.scale,
             row_height: row_height * entrance.scale,
-            gap: gap * entrance.scale,
+            bottom_padding: bottom_padding * entrance.scale,
             viewport: list_height * entrance.scale,
         };
         let title = external.map_or("", |ui| ui.command().label);
@@ -1165,7 +1163,7 @@ impl Viewer {
                 surface: popup,
                 input: self.picker_input(field, w, cx),
                 placeholder,
-                separator: scroll_separator(&picker.edge, picker.scroll.clone(), p)
+                separator: scroll_separator(&picker.edge, picker.scroll.clone(), p.border)
                     .bottom_0()
                     .into_any_element(),
                 results,
@@ -1199,7 +1197,10 @@ impl Viewer {
                                     .child(spinner(p.dim, 16)),
                             )
                         })
-                        .child(scroll_separator(&picker.edge, picker.scroll.clone(), p).bottom_0()),
+                        .child(
+                            scroll_separator(&picker.edge, picker.scroll.clone(), p.border)
+                                .bottom_0(),
+                        ),
                 )
                 .when(picker.loading_history, |s| {
                     s.child(

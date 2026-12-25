@@ -107,6 +107,7 @@ impl Viewer {
         });
         let state = selection.read(cx);
         let selected = state.range();
+        let inline_code = self.colors.gap_surface();
         let origin = Rc::new(Cell::new(Point::default()));
         let mut body = div()
             .relative()
@@ -152,7 +153,7 @@ impl Viewer {
                         let rect = rect
                             .debug_selector(move || format!("Hover fragment {start}"))
                             .when(*code, |s| {
-                                s.bg(rgb(self.colors.layer))
+                                s.bg(rgb(inline_code))
                                     .when(*left, |s| s.rounded_l(dp(3.)))
                                     .when(*right, |s| s.rounded_r(dp(3.)))
                             });
@@ -225,7 +226,7 @@ impl Viewer {
     }
 
     fn hover_blocks(&self, prose: &mut Document) -> Div {
-        let p = self.colors.for_dialog();
+        let p = self.colors;
         column()
             .w_full()
             .gap_2()

@@ -320,7 +320,7 @@ impl Viewer {
         cx: &Context<Self>,
     ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
         secondary_click(cx, move |viewer, position, w, cx| {
-            if !folder.current(viewer) || !viewer.groups_ready() {
+            if !folder.current(viewer) || !viewer.can_edit_groups() {
                 return;
             }
             let target = MenuTarget::source(&viewer.review, &folder.path, 1);
@@ -397,7 +397,7 @@ impl Viewer {
         if word.is_some() {
             items.push(Item::Definition);
         }
-        if !self.files.enabled && self.groups_ready() {
+        if !self.files.enabled && self.can_edit_groups() {
             if matches!(origin, MenuOrigin::Folder(_)) {
                 items.clear();
             }
@@ -620,7 +620,9 @@ impl Viewer {
                         r.child(Symbol::Disclosure.icon(p.dim))
                     })
                     .when(!enabled, |r| {
-                        let reason = if self.can_edit_notes() {
+                        let reason = if !self.can_save() {
+                            "Restore local saving in Settings to add a note"
+                        } else if self.can_edit_notes() {
                             "Select a range on one side to add a note"
                         } else {
                             "Wait for the refresh to finish to add a note"
@@ -682,7 +684,7 @@ impl Viewer {
 
 impl Viewer {
     fn valid_group_menu(&self, menu: &DiffMenu) -> bool {
-        self.groups_ready()
+        self.can_edit_groups()
             && !self.files.enabled
             && menu.group_version == self.groups.version
             && menu.origin.current(self)

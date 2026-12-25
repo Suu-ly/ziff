@@ -5,11 +5,11 @@ use selection_scroll::DragCapture;
 use std::rc::Rc;
 
 const HUE_SIZE: f32 = 28.;
-const HUE_INNER_RADIUS: f32 = 6.;
+const PICKER_RADIUS: f32 = 16.;
 
 fn hue_corners(hue: u8, progress: f32) -> (Rems, Rems) {
     let full = dp(HUE_SIZE / 2.);
-    let inner = dp(HUE_INNER_RADIUS + (HUE_SIZE / 2. - HUE_INNER_RADIUS) * progress);
+    let inner = group_corner(HUE_SIZE / 2., progress);
     (
         if hue == 0 { full } else { inner },
         if hue + 1 == Swatch::HUES { full } else { inner },
@@ -176,7 +176,7 @@ impl Viewer {
                     cx.notify();
                 }
             }))
-            .rounded(dp(16.))
+            .rounded(dp(PICKER_RADIUS))
             .bg(rgb(p.panel))
             .child(
                 column()
@@ -186,7 +186,11 @@ impl Viewer {
                     .track_scroll(&picker.scroll)
                     .child(content),
             )
-            .child(scrollbar::area("color-picker-bar", &picker.scroll, p))
+            .child(TrackStyle::Rounded(PICKER_RADIUS).scrollbar(
+                "color-picker-bar",
+                &picker.scroll,
+                p,
+            ))
     }
 }
 
@@ -507,7 +511,7 @@ mod tests {
     #[test]
     fn hue_selection_rounds_inner_corners_and_keeps_the_outer_ends_round() {
         let full = dp(14.);
-        for (progress, inner) in [(0., dp(6.)), (0.5, dp(10.)), (1., full)] {
+        for (progress, inner) in [(0., dp(8.)), (0.5, dp(11.)), (1., full)] {
             assert_eq!(hue_corners(0, progress), (full, inner));
             assert_eq!(hue_corners(1, progress), (inner, inner));
             assert_eq!(hue_corners(Swatch::HUES - 1, progress), (inner, full));

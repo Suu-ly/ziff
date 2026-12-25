@@ -5,11 +5,12 @@ mod external;
 mod files;
 mod find;
 mod groups;
-pub(crate) use groups::GroupDialog;
+pub(crate) use groups::{GroupDialog, GroupView};
 mod highlighting;
 mod hover;
 mod loading;
 mod notes;
+mod recovery;
 mod refresh;
 mod revisions;
 mod server_notices;
@@ -31,7 +32,7 @@ use gpui_component::{
     Theme, ThemeMode, VirtualListScrollHandle,
     input::{InputEvent, InputState},
 };
-pub(crate) use server_notices::{ServerMessage, ServerToast, WarningToast};
+pub(crate) use server_notices::{ServerMessage, ServerToast, ToastFrame, ToastKind};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -195,7 +196,7 @@ pub struct Viewer {
     definition_jump: Option<Task<()>>,
     preparing_file: std::sync::Weak<()>,
     pub(crate) server_notices: server_notices::ServerNotices,
-    pub(crate) warnings: server_notices::Warnings,
+    pub(crate) toasts: server_notices::Toasts,
     pub(crate) launcher: crate::launcher::Launcher,
     pub(crate) editor_warning: Option<(crate::editor::Mismatch, usize)>,
     pub(crate) editor_request: usize,
@@ -250,8 +251,6 @@ pub struct Viewer {
     pub reveal_line: Option<usize>,
     pub copied: HashMap<Option<usize>, u64>,
     copy_sequence: u64,
-    pub(crate) definition_notice: Option<definition::DefinitionNotice>,
-    status_timer: Option<Task<()>>,
     pub shown: Vec<usize>,
     pub reviewed: HashSet<usize>,
     pub(crate) check_started: HashMap<usize, Instant>,
@@ -332,21 +331,31 @@ pub struct Viewer {
     pub filter_error: String,
     pub(crate) hidden_indentation: bool,
     filter_save: Option<Task<()>>,
-    pub status: String,
     pub pending: Option<ComparisonRequest>,
     opened_at: Instant,
     data_dir: PathBuf,
     saved_repo: PathBuf,
     generation: usize,
     _subscriptions: Vec<Subscription>,
-    pub saved_ok: bool,
+    pub(crate) recovery: Option<crate::store::Recovery>,
+    recovery_prompt: bool,
+    profile_root: Option<PathBuf>,
 }
 pub(crate) struct Startup {
     data_dir: PathBuf,
-    tools_dir: PathBuf,
-    loaded: anyhow::Result<State>,
+    profile_root: Option<PathBuf>,
+    loaded: Result<State, crate::store::LoadFailure>,
     checkout: Option<PathBuf>,
     integration: Option<Integration>,
+}
+
+fn startup_filter(state: &mut State) -> String {
+    if let Err(e) = Filter::new(state) {
+        state.include.clear();
+        state.exclude.clear();
+        return e.to_string();
+    }
+    String::new()
 }
 
 impl Startup {
@@ -361,7 +370,7 @@ impl Startup {
         // Keep existing language server installations available across editions.
         Self {
             data_dir,
-            tools_dir: root,
+            profile_root: Some(root),
             loaded,
             checkout,
             integration,
@@ -372,7 +381,7 @@ impl Startup {
     pub(crate) fn temporary(data_dir: PathBuf, integration: Option<Integration>) -> Self {
         Self {
             loaded: State::load(&data_dir),
-            tools_dir: data_dir.clone(),
+            profile_root: None,
             data_dir,
             checkout: None,
             integration,
@@ -388,18 +397,12 @@ impl Viewer {
     pub fn for_checkout(startup: Startup, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let Startup {
             data_dir,
-            tools_dir,
+            profile_root,
             loaded,
             checkout,
             mut integration,
         } = startup;
-        let error = loaded
-            .as_ref()
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
-        let saved_ok = loaded.is_ok();
-        let mut state = loaded.unwrap_or_default();
+        let (mut state, recovery) = recovery::session(loaded, &data_dir, integration.as_ref());
         if let Some(i) = &mut integration {
             state.shortcuts.enable(i.ui.command());
             i.ui.attach(
@@ -443,14 +446,7 @@ impl Viewer {
                     .placeholder(Inputs::NOTE_HINT)
             }),
         };
-        let filter_error = Filter::new(&state)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
-        if !filter_error.is_empty() {
-            state.include.clear();
-            state.exclude.clear();
-        }
+        let filter_error = startup_filter(&mut state);
         let mut subscriptions = Vec::new();
         let mut field_edits = HashMap::new();
         for entity in [
@@ -564,11 +560,8 @@ impl Viewer {
             cx.observe_window_appearance(window, |this: &mut Self, w, cx| this.set_theme(w, cx)),
         );
         let font_focus = ChoiceFocus::vertical(code_fonts.len(), cx);
-        let dark = matches!(
-            window.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
-        let colors = Palette::with_colors(&state.theme, dark, state.interface_colors);
+        let system_dark = ThemeMode::from(window.appearance()).is_dark();
+        let colors = Palette::with_colors(&state.theme, system_dark, state.interface_colors);
         let group_tabs = cx.new(|cx| FileTabStrip::new(colors, cx));
         subscriptions.push(cx.subscribe_in(&group_tabs, window, Self::on_group_tab));
         let file_tabs = cx.new(|cx| FileTabStrip::new(colors, cx));
@@ -582,10 +575,11 @@ impl Viewer {
         let reviewed_slide = Slide::switch(state.show_reviewed);
         let preset_slides = state.presets.map(|hidden| Slide::switch(!hidden));
         let notes_scroll = ScrollHandle::new();
+        let tools_dir = profile_root.as_ref().unwrap_or(&data_dir);
         let language_servers = crate::lsp::LanguageAdapter::ALL
             .into_iter()
             .map(|adapter| {
-                let server = crate::lsp::install::Installation::shared(&tools_dir, adapter, cx);
+                let server = crate::lsp::install::Installation::shared(tools_dir, adapter, cx);
                 subscriptions.push(cx.observe(&server, move |v: &mut Self, _, cx| {
                     v.server_changed(adapter, cx)
                 }));
@@ -601,7 +595,7 @@ impl Viewer {
         }));
         let mut this = Self {
             server_notices: Default::default(),
-            warnings: Default::default(),
+            toasts: Default::default(),
             launcher: crate::launcher::Launcher::installed(),
             editor_warning: None,
             editor_request: 0,
@@ -682,8 +676,6 @@ impl Viewer {
             reveal_line: None,
             copied: HashMap::new(),
             copy_sequence: 0,
-            definition_notice: None,
-            status_timer: None,
             reviewed: HashSet::new(),
             check_started: HashMap::new(),
             blame_cache: Default::default(),
@@ -763,19 +755,21 @@ impl Viewer {
             anchors: vec![],
             note_index: NoteIndex::default(),
             inline_draft: None,
-            error,
+            error: String::new(),
             filter_error,
             hidden_indentation: false,
             filter_save: None,
-            status: String::new(),
             pending: None,
             opened_at: Instant::now(),
             data_dir,
             saved_repo,
             generation: 0,
             _subscriptions: subscriptions,
-            saved_ok,
+            recovery,
+            recovery_prompt: false,
+            profile_root,
         };
+        this.show_recovery();
         this.set_theme(window, cx);
         window.focus(&this.focus);
         if !this.state.repo.as_os_str().is_empty() {
@@ -786,10 +780,7 @@ impl Viewer {
     pub fn set_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.colors = Palette::with_colors(
             &self.state.theme,
-            matches!(
-                window.appearance(),
-                WindowAppearance::Dark | WindowAppearance::VibrantDark
-            ),
+            ThemeMode::from(window.appearance()).is_dark(),
             self.preview_colors(),
         );
         let p = self.colors;
@@ -820,9 +811,8 @@ impl Viewer {
         t.accent_foreground = rgb(p.accent).into();
         t.caret = rgb(p.accent).into();
         t.selection = rgb(p.tint).into();
-        let dialog = p.for_dialog();
-        t.popover = rgb(dialog.panel).into();
-        t.popover_foreground = rgb(dialog.text).into();
+        t.popover = rgb(p.bg).into();
+        t.popover_foreground = rgb(p.text).into();
         self.file_tabs.update(cx, |tabs, cx| tabs.set_colors(p, cx));
         self.group_tabs
             .update(cx, |tabs, cx| tabs.set_colors(p, cx));
@@ -945,23 +935,26 @@ impl Viewer {
         self.set_theme(w, cx);
         self.save();
     }
-    fn message(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
-        self.status = message.into();
-        self.status_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(4)).await;
-            let _ = this.update(cx, |v, cx| {
-                v.status.clear();
-                cx.notify();
-            });
-        }));
+    pub(crate) fn report_error(&mut self, message: String) {
+        self.toasts.error(&message);
+        self.error = message;
+    }
+
+    pub(crate) fn success(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.toasts.show(
+            ToastKind::Success,
+            message.into(),
+            cx.background_executor().now(),
+        );
         cx.notify();
     }
+
     pub(crate) fn prepare_restart(&mut self, cx: &mut Context<Self>) -> bool {
         if self.draft.is_some() {
             self.warn("Save or cancel your note before restarting.", cx);
             return false;
         }
-        if !self.saved_ok || self.state.save(&self.data_dir).is_err() {
+        if self.persist().is_err() {
             self.warn("Could not save your review. Restart cancelled.", cx);
             return false;
         }
@@ -969,16 +962,16 @@ impl Viewer {
         true
     }
     fn persist(&mut self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.saved_ok, "Saved review data is unavailable");
+        anyhow::ensure!(self.can_save(), "Saved review data is unavailable");
         self.state.save(&self.data_dir)?;
         self.saved_repo.clone_from(&self.state.repo);
         Ok(())
     }
     pub fn save(&mut self) {
-        if self.saved_ok
+        if self.can_save()
             && let Err(e) = self.persist()
         {
-            self.error = format!("Could not save review data: {e}");
+            self.report_error(format!("Could not save review data: {e}"));
         }
     }
     pub fn reload(&mut self, source: String, target: String, cx: &mut Context<Self>) {
@@ -1082,7 +1075,7 @@ impl Viewer {
             self.hover.cancel_preparation();
         }
         self.hover.reset();
-        self.definition_notice = None;
+        self.toasts.clear_definition();
         self.definition_jump = None;
     }
 
@@ -1097,10 +1090,7 @@ impl Viewer {
         let versions = self.comparison_generation.clone();
         let root = self.state.repo.clone();
         self.pending = Some(request.clone());
-        self.status.clear();
-        if self.saved_ok {
-            self.error.clear()
-        }
+        self.error.clear();
         let refresh = request.trigger == LoadTrigger::Refresh;
         let position = refresh.then(|| refresh::Refresh::capture(self));
         let loaded = refresh.then(|| {
@@ -1232,7 +1222,7 @@ impl Viewer {
                             this.refresh_file_picker(cx);
                         }
                         this.schedule_highlights(cx);
-                        this.error = format!("{e:#}");
+                        this.report_error(format!("{e:#}"));
                         if !this.review.root.as_os_str().is_empty()
                             && this.state.repo != this.review.root
                         {
@@ -1448,6 +1438,9 @@ impl Viewer {
         self.save();
     }
     pub fn toggle_reviewed(&mut self, file: usize, cx: &mut Context<Self>) {
+        if !self.can_save() {
+            return;
+        }
         let checked = self.reviewed.insert(file);
         if checked && self.state.show_reviewed {
             self.check_started
@@ -1977,6 +1970,11 @@ impl Viewer {
             return;
         }
         self.state.zoom = zoom;
+        self.apply_zoom(w, cx);
+        self.save();
+    }
+    fn apply_zoom(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let zoom = self.state.zoom;
         Theme::global_mut(cx).font_size = zoom.px(16.);
         w.set_rem_size(zoom.px(16.));
         self.tree.show_whitespace = self.state.show_whitespace;
@@ -1997,7 +1995,6 @@ impl Viewer {
         self.filter_content_height = None;
         self.selection_point.set(None);
         self.rebuild();
-        self.save();
         w.refresh();
         cx.notify();
     }
@@ -2236,7 +2233,7 @@ impl Viewer {
                     }
                 }
                 Ok(Err(e)) => {
-                    this.error = e.to_string();
+                    this.report_error(e.to_string());
                     cx.notify()
                 }
                 _ => {}
@@ -2245,6 +2242,9 @@ impl Viewer {
         .detach()
     }
     pub(crate) fn can_edit_notes(&self) -> bool {
+        self.can_save() && self.can_navigate_notes()
+    }
+    pub(crate) fn can_navigate_notes(&self) -> bool {
         !self.files.enabled
             && !self.is_loading(LoadTrigger::Refresh)
             && !self.is_loading(LoadTrigger::Repository)
@@ -2351,6 +2351,9 @@ impl Viewer {
         cx.notify();
     }
     pub fn resolve_note(&mut self, i: usize, cx: &mut Context<Self>) {
+        if !self.can_save() {
+            return;
+        }
         let was_resolved = self.state.notes[i].resolved;
         self.state.notes[i].resolved = !was_resolved;
         if let Some(origin) = &mut self.state.notes[i].origin {
@@ -2488,7 +2491,7 @@ impl Viewer {
                     Ok(crate::editor::Destination::Choose(choice)) => {
                         v.editor_warning = Some((choice, line))
                     }
-                    Err(e) => v.error = format!("Could not locate the reviewed file: {e:#}"),
+                    Err(e) => v.report_error(format!("Could not locate the reviewed file: {e:#}")),
                 }
                 cx.notify();
             });
@@ -2529,8 +2532,8 @@ impl Viewer {
             let result = pending.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(()) => this.message(format!("Opened in {label}"), cx),
-                    Err(e) => this.error = format!("Open in {label}: {e:#}"),
+                    Ok(()) => this.success(format!("Opened in {label}"), cx),
+                    Err(e) => this.report_error(format!("Open in {label}: {e:#}")),
                 }
                 cx.notify();
             });

@@ -99,7 +99,7 @@ impl GroupView {
         self.version += 1;
     }
 
-    fn index(&self) -> usize {
+    pub(crate) fn index(&self) -> usize {
         self.data
             .ids()
             .position(|id| id == self.active())
@@ -120,6 +120,10 @@ pub(crate) enum GroupDialog {
 }
 
 impl Viewer {
+    pub(crate) fn can_edit_groups(&self) -> bool {
+        self.can_save() && self.groups_ready()
+    }
+
     pub(crate) fn groups_ready(&self) -> bool {
         !self.review.head.is_empty()
             && self.pending.is_none()
@@ -131,7 +135,7 @@ impl Viewer {
         let scope = Scope::for_review(&self.review, self.session.as_ref());
         let mut data = self.state.groups.load(&scope);
         let changed = data.reconcile(&self.review);
-        if changed {
+        if changed && self.can_save() {
             self.state.groups.replace(&scope, data.clone());
         }
         self.groups.install(scope, data, &self.review);
@@ -141,18 +145,14 @@ impl Viewer {
 
     fn sync_group_tabs(&mut self, cx: &mut Context<Self>) {
         self.group_tabs.update(cx, |tabs, cx| {
-            tabs.set_groups(
-                &self.groups.data,
-                self.groups.index(),
-                self.groups.version,
-                cx,
-            )
+            tabs.set_groups(&self.groups, self.can_save(), cx)
         });
     }
 
     // The same transaction handles menus and agent batches. Only publish new
     // membership and advance the version after the profile is safely on disk.
     pub(super) fn save_groups(&mut self, next: Groups, cx: &mut Context<Self>) -> Result<()> {
+        ensure!(self.can_save(), "Local saving is disabled.");
         ensure!(
             self.groups_ready(),
             "Wait for the comparison to finish loading."
@@ -222,7 +222,7 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.groups_ready() || self.files.enabled {
+        if !self.can_edit_groups() || self.files.enabled {
             return;
         }
         self.dismiss_picker(w, cx);

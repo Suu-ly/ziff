@@ -316,7 +316,7 @@ fn long_review_errors_scroll_to_both_edges_beneath_the_input(cx: &mut gpui::Test
         let icon = cx.debug_bounds("Error icon").unwrap();
         assert_eq!(field.bottom(), body.top());
         assert!(body.bottom() <= px(370.) - zoom.px(12.) + px(1.));
-        assert!((error.top() - body.top() - zoom.px(8.)).abs() <= px(1.));
+        assert!((error.top() - body.top()).abs() <= px(1.));
         assert!((icon.left() - body.left() - zoom.px(16.)).abs() <= px(1.));
         assert!((error.left() - icon.right() - zoom.px(8.)).abs() <= px(1.));
         assert!(scroll.max_offset().height > px(0.) && !edge.scrolled());
@@ -672,7 +672,7 @@ fn external_resolution_only_discards_a_newly_hidden_panel_edit(cx: &mut gpui::Te
             assert_eq!(v.state.notes[0].resolved, !override_resolution);
             assert_eq!(v.state.notes[0].comment, "Example note");
             assert_eq!(v.draft.is_some(), override_resolution);
-            assert!(v.warnings.ids().is_empty());
+            assert!(v.toasts.ids().is_empty());
         });
     }
 }
@@ -804,7 +804,7 @@ fn external_refresh_timeout_and_cancellation_leave_editing_available(
             assert_eq!(v.ui.note.read(cx).value().as_str(), "unsaved");
             assert_eq!(v.state.notes[0].comment, "Example note");
             if timeout {
-                assert!(!v.warnings.ids().is_empty());
+                assert!(!v.toasts.ids().is_empty());
             }
         });
         assert_eq!(
@@ -1151,7 +1151,7 @@ fn review_opens_in_diff_with_chosen_checkout_and_refreshes_notes(cx: &mut gpui::
     cx.run_until_parked();
     cx.update(|_, cx| {
         let v = view.read(cx);
-        assert!(v.picker.is_none() && !v.files.enabled && v.warnings.ids().is_empty());
+        assert!(v.picker.is_none() && !v.files.enabled && v.toasts.ids().is_empty());
         assert_eq!(v.session.as_ref().unwrap().target.number, 20);
         assert_eq!(v.review.source, "company/remote-topic");
         assert_eq!(v.review.target, "company/main");
@@ -1574,7 +1574,7 @@ fn abandoning_a_review_load_discards_late_results(cx: &mut gpui::TestAppContext)
     cx.update(|_, cx| {
         let v = view.read(cx);
         assert!(v.session.is_none() && v.review_load.is_none() && v.picker.is_none());
-        assert!(v.warnings.ids().is_empty());
+        assert!(v.toasts.ids().is_empty());
     });
 }
 
@@ -1629,4 +1629,54 @@ fn external_submit_cannot_confirm_replacement_choices(cx: &mut gpui::TestAppCont
         assert_eq!(p.requests[0].target.number, 20);
         assert!(v.review_load.is_none() && v.session.is_none() && p.review_error.is_none());
     });
+}
+
+#[test]
+fn recovery_migrates_only_owned_imports_and_never_changes_legacy_data() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Ziff");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("review.json");
+    let provider = Fixture {
+        legacy_owner: true,
+        repo: root.clone(),
+    };
+    let id = json!({"mr":{"repo":"group/repo","number":20},"thread":"t","comment":"c","checkout":"/repo"});
+    let mut foreign = id.clone();
+    foreign["provider"] = json!("different");
+    let local = json!({"repo":"/repo","source":"topic","target":"main","rev":"a","path":"a.rs","side":"Source",
+        "first":1,"last":1,"start_col":0,"end_col":1,"excerpt":"a","full_lines":["a"],"comment":"local","resolved":false});
+    let mut imported = local.clone();
+    imported["origin"] = json!({"id":id,"author":"A","original":"incoming","local_resolution":true,"outdated":false});
+    let mut invalid = imported.clone();
+    invalid["origin"]["id"] = foreign.clone();
+    let mut deleted = id.clone();
+    deleted["comment"] = json!("deleted");
+    let legacy =
+        json!({"notes":[local,invalid,imported],"deleted_imports":[foreign,deleted]}).to_string();
+    fs::write(&path, &legacy).unwrap();
+    let (dir, loaded) = load_profile(&root, Some(&provider));
+    let (state, recovery) = loaded.err().unwrap().prepare(&dir, Some(&provider));
+    assert!(!dir.join("review.json").exists());
+    assert!(recovery.preview().contains("notes at positions 2"));
+    assert!(
+        recovery
+            .preview()
+            .contains("deleted comment IDs at positions 1")
+    );
+    let backup = recovery.publish(&state, &dir).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+    assert_eq!(fs::read_to_string(backup).unwrap(), legacy);
+    let saved = load_profile(&root, Some(&provider)).1.unwrap();
+    assert_eq!(saved.notes.len(), 2);
+    assert!(saved.notes[0].origin.is_none());
+    let origin = saved.notes[1].origin.as_ref().unwrap();
+    assert_eq!(origin.id.provider, provider.id());
+    assert_eq!(origin.label, provider.label(&origin.id.target));
+    assert_eq!(saved.deleted_imports.len(), 1);
+    assert_eq!(
+        saved.deleted_imports.iter().next().unwrap().provider,
+        provider.id()
+    );
 }

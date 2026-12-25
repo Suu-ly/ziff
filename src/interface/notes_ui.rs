@@ -73,7 +73,7 @@ impl NoteTarget {
     }
 
     fn can_navigate(self, viewer: &Viewer) -> bool {
-        self.document.current(viewer) && viewer.can_edit_notes()
+        self.document.current(viewer) && viewer.can_navigate_notes()
     }
 
     pub(super) fn editing(self, viewer: &Viewer) -> bool {
@@ -113,8 +113,9 @@ impl NoteAction {
             // Both operations discard an edit on the affected note. During
             // refresh only Cancel may dismiss the read-only draft.
             Self::Resolve | Self::Delete => {
-                viewer.can_edit_notes()
-                    || !matches!(&viewer.draft, Some((Some(i), _)) if *i == index)
+                viewer.can_save()
+                    && (viewer.can_navigate_notes()
+                        || !matches!(&viewer.draft, Some((Some(i), _)) if *i == index))
             }
         }
     }
@@ -181,7 +182,6 @@ impl Viewer {
         let p = self.colors;
         let document = self.document_target(WorkspaceMode::Diff);
         let selection = self.selection;
-        let (hover, hover_ink) = p.action_colors(false);
         let (pressed, pressed_ink) = p.action_colors(true);
         let button = button_shape(("annotate", self.document_layout))
             .debug_selector(|| "Add note".into())
@@ -194,7 +194,7 @@ impl Viewer {
             .bg(rgb(p.accent_fill))
             .when_some(p.accent_outline(p.bg), |s, ink| s.border_color(rgb(ink)))
             .text_color(rgb(p.on_accent))
-            .hover(move |s| s.bg(rgb(hover)).text_color(rgb(hover_ink)))
+            .hover(hover_style::primary(p))
             .active(move |s| s.bg(rgb(pressed)).text_color(rgb(pressed_ink)))
             .focus(move |s| s.border_color(rgb(p.text)))
             .child(Symbol::AddNote.icon(p.on_accent))
@@ -241,7 +241,7 @@ impl Viewer {
         column()
             .id(("inline-note-card", i))
             .debug_selector(|| format!("inline-note-card-{i}"))
-            .bg(rgb(p.layer))
+            .bg(rgb(p.panel))
             .rounded(dp(12.))
             .p(dp(12.))
             .gap_1()
@@ -348,17 +348,16 @@ impl Viewer {
                             } else {
                                 scroll_button(button, &self.notes_scroll).into_any_element()
                             }
-                        } else {
-                            // Keep spacing without adding a tab stop. A disabled action
-                            // must also prevent the parent card from navigating.
+                        } else if interactive {
                             row()
-                                .when(interactive && disabled, |r| {
-                                    r.opacity(0.5)
-                                        .cursor(CursorStyle::Arrow)
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                })
+                                .size(dp(ICON_BUTTON_SIZE))
+                                .justify_center()
+                                .map(disabled_style::block_parent)
+                                .child(disabled_style::icon(glyph, p))
+                                .into_any_element()
+                        } else {
+                            // Keep the original appearance during a transfer or exit.
+                            row()
                                 .size(dp(ICON_BUTTON_SIZE))
                                 .justify_center()
                                 .rounded_full()
@@ -409,12 +408,12 @@ impl Viewer {
             );
         }
 
+        const COPY_GROUP: &str = "copy-open-notes";
         let can_copy = target.current(self) && notes.clone().any(|card| card.interactive(false));
         let copied = can_copy && self.copied.contains_key(&None);
-        let (hover_surface, hover_ink) = (p.tint_hover, p.tint_hover_ink);
         let copy = row()
             .id("copy-all")
-            .group("copy-open-notes")
+            .group(COPY_GROUP)
             .debug_selector(move || {
                 if copied {
                     "Copied".into()
@@ -430,35 +429,33 @@ impl Viewer {
             .rounded_full()
             .border_1()
             .border_color(transparent_black())
-            .bg(rgb(if can_copy { p.tint } else { p.panel }))
+            .when(!can_copy, |r| {
+                r.map(disabled_style::filled(p))
+                    .child(disabled_style::icon(Symbol::Copy, p))
+                    .child(div().text_size(dp(12.)).child("Copy open notes"))
+            })
             .when(can_copy, |r| {
-                r.focusable()
+                r.bg(rgb(p.tint))
+                    .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
                     .focus(move |s| s.border_color(rgb(p.accent)))
-                    .hover(move |s| s.bg(rgb(hover_surface)))
+                    .hover(hover_style::tint_background(p))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if target.current(v) {
                             v.copy_notes(None, cx);
                         }
                     }))
-            })
-            .child(
-                if copied { Symbol::Check } else { Symbol::Copy }
-                    .icon(if can_copy { p.accent } else { p.dim })
-                    .when(can_copy, |icon| {
-                        icon.group_hover("copy-open-notes", move |s| s.text_color(rgb(hover_ink)))
-                    }),
-            )
-            .child(
-                label(
-                    if copied { "Copied" } else { "Copy open notes" },
-                    if can_copy { p.accent } else { p.dim },
-                )
-                .when(can_copy, |label| {
-                    label.group_hover("copy-open-notes", move |s| s.text_color(rgb(hover_ink)))
-                }),
-            );
+                    .child(
+                        if copied { Symbol::Check } else { Symbol::Copy }
+                            .icon(p.accent)
+                            .group_hover(COPY_GROUP, hover_style::tint_ink(p)),
+                    )
+                    .child(
+                        label(if copied { "Copied" } else { "Copy open notes" }, p.accent)
+                            .group_hover(COPY_GROUP, hover_style::tint_ink(p)),
+                    )
+            });
         let resolved_count = notes.clone().filter(|card| card.interactive(true)).count();
         let frame = cx.background_executor().now();
         let section_progress = notes
@@ -523,7 +520,8 @@ impl Viewer {
         }
         let expanded = self.resolved_slide.is_open();
         let progress = self.resolved_slide.value();
-        let toggle = if target.current(self) {
+        let enabled = target.current(self);
+        let toggle = if enabled {
             control("resolved-notes", false, p).on_click(cx.listener(move |v, _, _, cx| {
                 if target.current(v) {
                     v.resolved_slide.set(!expanded);
@@ -531,7 +529,12 @@ impl Viewer {
                 }
             }))
         } else {
-            button_frame("resolved-notes").opacity(0.5)
+            button_frame("resolved-notes").text_color(disabled_style::text(p))
+        };
+        let detail = if enabled {
+            Hsla::from(rgb(p.dim))
+        } else {
+            disabled_style::text(p)
         };
         let toggle = toggle
             .debug_selector(|| "Resolved notes".into())
@@ -543,28 +546,23 @@ impl Viewer {
             .child(
                 Symbol::Disclosure
                     .icon(p.dim)
+                    .text_color(detail)
                     .with_transformation(Transformation::rotate(percentage(progress * 0.25))),
             )
             .child(heading("Resolved notes").text_size(dp(14.)))
             .child(div().flex_1())
-            .child(label(resolved_count.to_string(), p.dim));
+            .child(label(resolved_count.to_string(), p.dim).text_color(detail));
         let disclosure = div()
             .relative()
             .w_full()
             .flex_shrink_0()
             .overflow_hidden()
             .h(dp(48. * section_progress))
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .w_full()
-                    .child(if target.current(self) {
-                        scroll_button(toggle, &self.notes_scroll).into_any_element()
-                    } else {
-                        toggle.into_any_element()
-                    }),
-            );
+            .child(div().absolute().bottom_0().w_full().child(if enabled {
+                scroll_button(toggle, &self.notes_scroll).into_any_element()
+            } else {
+                toggle.into_any_element()
+            }));
         let section = inset(disclosure.into_any_element())
             .pb_4()
             .when(progress > 0., |body| {
@@ -693,14 +691,12 @@ impl Viewer {
     fn note_card(&self, item: PanelNote<'_>, resolved: bool, cx: &Context<Self>) -> AnyElement {
         let i = item.index;
         let n = item.note;
-        let p = self.colors;
         let loc = item
             .exit
             .map_or_else(|| self.anchors[i], |exit| exit.anchor);
         let location = n.location(&self.review, loc);
         let (path, a, b) = (location.path, location.first, location.last);
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("File");
-        let badge = loc.and_then(|(file, _, _)| file_badge(self.review.files[file].status, p, 12));
         let lines = if a == b {
             format!("Line {a}")
         } else {
@@ -716,6 +712,13 @@ impl Viewer {
                 .is_some_and(|(index, _)| *index == Some(i));
         let linked = interactive && loc.is_some() && !editing;
         let disabled = linked && !target.can_navigate(self);
+        let navigable = linked && !disabled;
+        let p = if navigable {
+            self.colors.for_row(false)
+        } else {
+            self.colors
+        };
+        let badge = loc.and_then(|(file, _, _)| file_badge(self.review.files[file].status, p, 12));
         let card = column()
             .id(("review-note", i))
             .when(interactive, |card| {
@@ -725,12 +728,12 @@ impl Viewer {
             .flex_shrink_0()
             .border_1()
             .border_color(transparent_black())
-            .when(linked && !disabled, |card| {
+            .when(navigable, |card| {
                 card.focusable()
                     .tab_stop(true)
                     .cursor_pointer()
                     .focus(move |s| s.border_color(rgb(p.accent)))
-                    .hover(move |s| s.bg(rgb(p.tint)))
+                    .hover(hover_style::row(false, p))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         cx.stop_propagation();
                         if target.live(v, i, resolved) && target.can_navigate(v) {
@@ -790,7 +793,7 @@ impl Viewer {
                     cx,
                 ))
             });
-        if linked && !disabled {
+        if navigable {
             scroll_button(card, &self.notes_scroll).into_any_element()
         } else {
             card.into_any_element()

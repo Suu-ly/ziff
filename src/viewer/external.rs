@@ -460,7 +460,14 @@ impl Viewer {
             }
             w.focus(&self.focus);
         }
-        integration::import_notes(&mut self.state, notes);
+        if self.can_save() {
+            integration::import_notes(&mut self.state, notes);
+        } else if !notes.is_empty() {
+            self.warn(
+                "Comment imports are paused. Refresh after restoring local saving.",
+                cx,
+            );
+        }
         self.copied.clear();
         if unchanged {
             self.session = Some(session);

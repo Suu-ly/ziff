@@ -259,25 +259,33 @@ fn import_review(mut input: impl std::io::Read, dir: &Path) -> Result<()> {
     }
 }
 mod profiles;
+mod recovery;
 pub(crate) use profiles::load_profile;
+pub(crate) use recovery::{LoadFailure, Recovery, RecoveryAction};
 
 impl State {
-    pub fn load(dir: &Path) -> Result<Self> {
-        migrate_saved_review(dir)?;
-        match fs::read(dir.join("review.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("Read saved settings and notes"),
+    pub fn load(dir: &Path) -> Result<Self, LoadFailure> {
+        let path = dir.join("review.json");
+        migrate_saved_review(dir).map_err(|e| LoadFailure::access(&path, e))?;
+        match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| LoadFailure::invalid(path, bytes, e.into())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(LoadFailure::access(&path, e.into())),
         }
     }
     pub fn save(&self, dir: &Path) -> Result<()> {
+        self.stage(dir)?.persist(dir.join("review.json"))?;
+        Ok(())
+    }
+
+    fn stage(&self, dir: &Path) -> Result<tempfile::NamedTempFile> {
         fs::create_dir_all(dir)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(temp.as_file_mut(), self)?;
         temp.flush()?;
         temp.as_file().sync_all()?;
-        temp.persist(dir.join("review.json"))?;
-        Ok(())
+        Ok(temp)
     }
 }
 fn compile(value: &str) -> Result<GlobSet> {

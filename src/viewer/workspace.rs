@@ -27,7 +27,6 @@ struct Outgoing {
     hits: Results,
     hit: usize,
     blame: Option<SelectedLine>,
-    notice: Option<gpui::SharedString>,
 }
 
 pub(crate) struct WorkspaceTransition {
@@ -205,7 +204,6 @@ impl Viewer {
                 hits: std::mem::take(&mut self.hits),
                 hit: self.hit,
                 blame: self.blame.take(),
-                notice: self.definition_notice.as_ref().map(|n| n.message.clone()),
             },
             now,
         );
@@ -227,19 +225,13 @@ impl Viewer {
         )
     }
 
-    pub(crate) fn attribution(
-        &self,
-        mode: WorkspaceMode,
-    ) -> (Option<&SelectedLine>, Option<&gpui::SharedString>) {
+    pub(crate) fn attribution(&self, mode: WorkspaceMode) -> Option<&SelectedLine> {
         if mode != self.mode()
             && let Some(saved) = &self.workspace.outgoing
         {
-            return (saved.blame.as_ref(), saved.notice.as_ref());
+            return saved.blame.as_ref();
         }
-        (
-            self.blame.as_ref(),
-            self.definition_notice.as_ref().map(|n| &n.message),
-        )
+        self.blame.as_ref()
     }
 }
 

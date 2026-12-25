@@ -184,6 +184,9 @@ impl Viewer {
     }
 
     pub fn delete_note(&mut self, i: usize, cx: &mut Context<Self>) {
+        if !self.can_save() {
+            return;
+        }
         let note = self.state.notes.remove(i);
         if let Some(origin) = &note.origin {
             self.state.deleted_imports.insert(origin.id.clone());

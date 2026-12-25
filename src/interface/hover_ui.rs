@@ -1,4 +1,180 @@
 use super::*;
+use crate::store::RecoveryAction;
+mod layout;
+use layout::{MeasuredToast, ToastViewport};
+use std::{cell::Cell, rc::Rc};
+
+const DISMISS_SIZE: f32 = 20.;
+const HOVER_RADIUS: f32 = 12.;
+
+#[derive(Clone, Copy)]
+enum ToastTarget {
+    Review(usize),
+    Server(crate::lsp::LanguageAdapter),
+}
+
+#[derive(Clone, Copy)]
+enum ToastAction {
+    Settings(crate::lsp::LanguageAdapter),
+    ShowWhitespace(usize),
+    RevealProfile(usize),
+    Recover(usize, RecoveryAction),
+}
+
+impl ToastAction {
+    fn button(self, exiting: bool, p: Palette, cx: &Context<Viewer>) -> Stateful<Div> {
+        let (id, label) = match self {
+            Self::Settings(_) => ("open-server-settings", "Open Settings"),
+            Self::ShowWhitespace(_) => ("reveal-indentation", "Show whitespace"),
+            Self::RevealProfile(_) => ("reveal-profile", "Show in Finder"),
+            Self::Recover(_, action) => ("recover-profile", action.label()),
+        };
+        let primary = matches!(self, Self::Recover(..));
+        if exiting {
+            // Keep the same geometry without any focus or pointer handlers.
+            let color = if primary { p.accent } else { p.text };
+            return button_body(button_frame(label), label.into(), color, cx);
+        }
+        button(id, label, primary, p, cx, move |v, w, cx| match self {
+            Self::Settings(adapter) => v.reveal_server(adapter, w, cx),
+            Self::ShowWhitespace(id) => v.reveal_indentation(id, cx),
+            Self::RevealProfile(id) => v.reveal_profile(id, cx),
+            Self::Recover(id, _) => v.recover_profile(id, w, cx),
+        })
+    }
+}
+
+impl ToastTarget {
+    fn dismiss_button(self, p: Palette, cx: &Context<Viewer>) -> Stateful<Div> {
+        control("dismiss-toast", false, p)
+            .debug_selector(move || match self {
+                Self::Review(id) => format!("Dismiss toast {id}"),
+                Self::Server(_) => "Dismiss server toast".into(),
+            })
+            .tooltip(|w, cx| {
+                gpui_component::tooltip::Tooltip::new("Dismiss notification").build(w, cx)
+            })
+            .absolute()
+            .right_0()
+            .top(dp((18. - DISMISS_SIZE) / 2.))
+            .size(dp(DISMISS_SIZE))
+            .child(
+                Symbol::Close
+                    .icon_at(p.text, 12)
+                    .debug_selector(move || match self {
+                        Self::Review(id) => format!("Dismiss icon {id}"),
+                        Self::Server(_) => "Dismiss server icon".into(),
+                    }),
+            )
+            .on_click(cx.listener(move |v, _, _, cx| {
+                cx.stop_propagation();
+                match self {
+                    Self::Review(id) => v.toasts.dismiss(id, cx.background_executor().now()),
+                    Self::Server(adapter) if v.server_notices.current() == Some(adapter) => {
+                        v.server_notices.dismiss(adapter, cx)
+                    }
+                    Self::Server(_) => return,
+                }
+                cx.notify();
+            }))
+    }
+
+    fn card(self, card: Div, exiting: bool, cx: &Context<Viewer>) -> Stateful<Div> {
+        let id = match self {
+            Self::Review(id) => ("review-toast", id),
+            Self::Server(adapter) => ("server-notice", adapter as usize),
+        };
+        card.id(id).when(!exiting, |s| {
+            s.on_hover(cx.listener(move |v, over, _, cx| {
+                match self {
+                    Self::Review(id) => v.toasts.hover(id, *over),
+                    Self::Server(adapter) => v.server_notices.hover(adapter, *over),
+                }
+                cx.notify();
+            }))
+        })
+    }
+
+    fn body(self, message: Div, exiting: bool, p: Palette, cx: &Context<Viewer>) -> Div {
+        column()
+            .relative()
+            .w_full()
+            .min_w_0()
+            // Keep the same wrapping width while the close button is gone during exit.
+            .child(message.pr(dp(DISMISS_SIZE + 4.)))
+            .when(!exiting, |s| s.child(self.dismiss_button(p, cx)))
+    }
+}
+
+// The attribution and editor prompt are laid out before the toasts. Share
+// their clearance only within this frame so resizing never uses stale bounds.
+#[derive(Clone)]
+pub(super) struct ToastLayout {
+    inset: Pixels,
+    width: Pixels,
+    gap: Pixels,
+    bottom: Rc<Cell<Pixels>>,
+}
+
+impl ToastLayout {
+    pub(super) fn new(viewport: Size<Pixels>, zoom: crate::zoom::Zoom) -> Self {
+        let inset = zoom.px(16.);
+        let width = zoom
+            .px(352.)
+            .min(viewport.width * 0.9)
+            .min(viewport.width - inset * 2.)
+            .max(px(1.));
+        Self {
+            inset,
+            width,
+            gap: zoom.px(8.),
+            bottom: Rc::new(Cell::new(viewport.height - inset)),
+        }
+    }
+
+    pub(super) fn avoid_children(&self, container: Div) -> Div {
+        let layout = self.clone();
+        container.on_children_prepainted(move |children, _, _| {
+            for bounds in children {
+                if bounds.left() < layout.inset + layout.width && bounds.right() > layout.inset {
+                    layout
+                        .bottom
+                        .set(layout.bottom.get().min(bounds.top() - layout.gap));
+                }
+            }
+        })
+    }
+}
+
+struct ToastScroll {
+    offset: Rc<Cell<Pixels>>,
+    limit: Pixels,
+    hit: Hitbox,
+}
+
+impl ToastScroll {
+    fn offset(w: &mut Window) -> Rc<Cell<Pixels>> {
+        w.with_global_id("toast-offset".into(), |id, w| {
+            w.with_element_state(id, |old: Option<Rc<Cell<Pixels>>>, _| {
+                let offset = old.unwrap_or_default();
+                (offset.clone(), offset)
+            })
+        })
+    }
+
+    fn listen(self, w: &mut Window) {
+        let view = w.current_view();
+        w.on_mouse_event(move |event: &ScrollWheelEvent, phase, w, cx| {
+            if phase.bubble() && self.hit.should_handle_scroll(w) {
+                let delta = event.delta.pixel_delta(px(20.)).y;
+                self.offset
+                    .set((self.offset.get() + delta).clamp(px(0.), self.limit));
+                cx.stop_propagation();
+                cx.notify(view);
+            }
+        });
+    }
+}
 
 #[derive(PartialEq)]
 struct HoverFrame {
@@ -46,7 +222,7 @@ impl HoverFrame {
 
 impl Viewer {
     pub(super) fn hover_card(&self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.colors.for_dialog();
+        let p = self.colors;
         let entrance = self.entrance(("hover-entry", self.hover.generation as usize), w, cx);
         let inset = hover_docs::content_inset(w) * 2.;
         let max_width = (self
@@ -84,8 +260,8 @@ impl Viewer {
             .w(extent.width * entrance.scale)
             .h(extent.height * entrance.scale)
             .overflow_hidden()
-            .rounded(dp(12.))
-            .bg(rgb(p.panel))
+            .rounded(dp(HOVER_RADIUS))
+            .bg(rgb(p.bg))
             .border(px(entrance.scale))
             .border_color(rgb(p.border))
             .text_color(rgb(p.text))
@@ -111,7 +287,7 @@ impl Viewer {
                             .child(body),
                     ),
             )
-            .child(scrollbar::area("hover-bar", &scroll, p));
+            .child(TrackStyle::Rounded(HOVER_RADIUS).scrollbar("hover-bar", &scroll, p));
         entrance.panel(card, placement)
     }
 
@@ -184,7 +360,7 @@ impl Viewer {
                             })),
                     ),
             )
-            .child(scrollbar::area("definitions-bar", &scroll, p));
+            .child(TrackStyle::Rounded(POPUP_RADIUS).scrollbar("definitions-bar", &scroll, p));
         div()
             .absolute()
             .inset_0()
@@ -207,14 +383,61 @@ impl Viewer {
             ))
     }
 
+    fn toast_card(&self, frame: ToastFrame, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
+        let id = frame.id;
+        let severity = match frame.kind {
+            ToastKind::Error | ToastKind::Recovery => Severity::Error,
+            ToastKind::Success => Severity::Success,
+            ToastKind::Warning
+            | ToastKind::Definition
+            | ToastKind::Filter
+            | ToastKind::Indentation => Severity::Warning,
+        };
+        let message = notice(severity, frame.message, p, None)
+            .when(frame.kind == ToastKind::Definition, |s| {
+                s.debug_selector(|| "Definition notice".into())
+            })
+            .when(frame.kind == ToastKind::Filter, |s| {
+                s.debug_selector(|| "Filter toast".into())
+            });
+        let body = ToastTarget::Review(id).body(message, frame.exiting, p, cx);
+        let action = |a: ToastAction| a.button(frame.exiting, p, cx);
+        let body = match frame.kind {
+            ToastKind::Recovery => body.when_some(self.recovery.as_ref(), |s, r| {
+                let actions = row()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_1()
+                    .when(r.action == RecoveryAction::Retry, |s| {
+                        s.child(action(ToastAction::RevealProfile(id)))
+                    })
+                    .child(action(ToastAction::Recover(id, r.action)));
+                s.gap_2().child(actions)
+            }),
+            ToastKind::Indentation => body
+                .debug_selector(|| "Indentation toast".into())
+                .gap_2()
+                .child(
+                    row()
+                        .justify_end()
+                        .child(action(ToastAction::ShowWhitespace(id))),
+                ),
+            _ => body,
+        };
+        let card = self
+            .feedback_card(p)
+            .debug_selector(move || format!("{} toast {id}", severity.name()))
+            .child(body);
+        ToastTarget::Review(id).card(card, frame.exiting, cx)
+    }
+
     pub(super) fn toast_stack(
         &self,
         server: Option<ServerToast>,
-        warnings: Vec<WarningToast>,
-        feedback_below: bool,
+        toasts: Vec<ToastFrame>,
+        layout: ToastLayout,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let zoom = self.state.zoom;
         let p = self.colors.for_dialog();
         let mut cards = Vec::new();
         if let Some(frame) = server {
@@ -223,53 +446,41 @@ impl Viewer {
                 .debug_selector(|| "Server toast".into())
                 .child(self.server_notice(frame, p, cx));
             cards.push((
-                card,
+                ToastTarget::Server(frame.adapter).card(card, frame.exiting, cx),
                 frame.progress,
                 ElementId::from(("server-slide", frame.adapter as usize)),
             ));
         }
-        for frame in warnings {
-            let id = frame.id;
-            let key = ElementId::from((ElementId::from("review-warning"), frame.message.clone()));
-            let body = column()
-                .id(key.clone())
-                .w_full()
-                .min_w_0()
-                .when(!frame.exiting, |s| {
-                    s.occlude().on_hover(cx.listener(move |v, over, _, cx| {
-                        v.warnings.hover(id, *over);
-                        cx.notify();
-                    }))
-                })
-                .child(warning(frame.message, p));
-            let card = self
-                .feedback_card(p)
-                .debug_selector(|| format!("Warning toast {id}"))
-                .child(body);
-            cards.push((card, frame.progress, key));
-        }
+        cards.extend(toasts.into_iter().map(|frame| {
+            let key = ElementId::from(("review-toast", frame.id));
+            let progress = frame.progress;
+            (self.toast_card(frame, p, cx), progress, key)
+        }));
         // Measure from the bottom up. Each card contributes its animated height
         // to the stack, keeping layout, pointer targets and painting together.
         canvas(
-            move |anchor, w, cx| {
-                let viewport = w.viewport_size();
-                let width = zoom
-                    .px(352.)
-                    .min(viewport.width * 0.9)
-                    .min(viewport.width - zoom.px(32.))
-                    .max(px(1.));
-                let mut bottom = anchor.top();
-                let mut elements = Vec::new();
+            move |_, w, cx| {
+                let viewport = ToastViewport {
+                    size: w.viewport_size(),
+                    inset: layout.inset,
+                    width: layout.width,
+                    gap: layout.gap,
+                    base: layout.bottom.get(),
+                };
+                let mut toasts = Vec::with_capacity(cards.len());
+                let mut measured = Vec::with_capacity(cards.len());
                 for (card, progress, key) in cards.into_iter().rev() {
-                    let mut toast = card.w(width).into_any_element();
+                    let mut toast = card.w(layout.width).into_any_element();
                     let extent = toast.layout_as_root(
-                        size(AvailableSpace::Definite(width), AvailableSpace::MinContent),
+                        size(
+                            AvailableSpace::Definite(layout.width),
+                            AvailableSpace::MinContent,
+                        ),
                         w,
                         cx,
                     );
-                    let above = feedback_below || !elements.is_empty();
-                    // Keep the same destination during a reversal or when the
-                    // card below finishes its exit a frame earlier.
+                    // Preserve the slide destination across a reversal or an earlier exit below.
+                    let above = viewport.above_feedback(measured.len());
                     let clipped = w.with_global_id(key, |id, w| {
                         w.with_element_state(id, |previous: Option<bool>, _| {
                             let clipped = if progress >= 1. {
@@ -280,36 +491,45 @@ impl Viewer {
                             (clipped, clipped)
                         })
                     });
-                    let extra = if clipped {
-                        px(0.)
-                    } else {
-                        viewport.height - anchor.top()
-                    };
-                    let y = bottom - extent.height * progress + extra * (1. - progress);
-                    let mask = ((above || clipped) && progress < 1.).then(|| ContentMask {
-                        bounds: Bounds::new(
-                            point(px(0.), px(0.)),
-                            size(viewport.width, bottom.max(px(0.))),
-                        ),
+                    measured.push(MeasuredToast {
+                        height: extent.height,
+                        progress,
+                        clipped,
                     });
+                    toasts.push(toast);
+                }
+                let offset = ToastScroll::offset(w);
+                let stack = viewport.place(&measured, offset.get());
+                offset.set(stack.offset);
+                let mut elements = Vec::with_capacity(toasts.len());
+                for (mut toast, placement) in toasts.into_iter().zip(stack.placements) {
+                    let mask = placement.clip.map(|bounds| ContentMask { bounds });
                     w.with_content_mask(mask.clone(), |w| {
-                        toast.prepaint_at(point(anchor.right() - extent.width, y), w, cx);
+                        toast.prepaint_at(placement.origin, w, cx);
                     });
-                    bottom -= (extent.height + zoom.px(8.)) * progress;
                     elements.push((toast, mask));
                 }
-                elements
+                let scroll = (stack.limit > px(0.)).then(|| ToastScroll {
+                    offset,
+                    limit: stack.limit,
+                    hit: w.insert_hitbox(stack.bounds, HitboxBehavior::Normal),
+                });
+                (elements, scroll)
             },
-            |_, mut elements, w, cx| {
+            |_, (mut elements, scroll), w, cx| {
+                if let Some(scroll) = scroll {
+                    scroll.listen(w);
+                }
                 for (element, mask) in elements.iter_mut().rev() {
                     w.with_content_mask(mask.take(), |w| element.paint(w, cx));
                 }
             },
         )
+        .absolute()
         .size(px(0.))
     }
 
-    fn server_notice(&self, frame: ServerToast, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
+    fn server_notice(&self, frame: ServerToast, p: Palette, cx: &Context<Self>) -> Div {
         let adapter = frame.adapter;
         let name = adapter.name();
         let (selector, body) = match frame.message {
@@ -321,9 +541,12 @@ impl Viewer {
             ),
             ServerMessage::Installed => (
                 "Installed language server",
-                label(format!("{name} language server installed"), p.text)
-                    .line_height(dp(18.))
-                    .whitespace_normal(),
+                notice(
+                    Severity::Success,
+                    format!("{name} language server installed").into(),
+                    p,
+                    None,
+                ),
             ),
             ServerMessage::Missing => {
                 let message = if adapter == crate::lsp::LanguageAdapter::Swift {
@@ -336,50 +559,15 @@ impl Viewer {
                 ("Missing language server", warning(message, p))
             }
         };
-        column()
-            .id(("server-notice", adapter as usize))
+        ToastTarget::Server(adapter)
+            .body(body, frame.exiting, p, cx)
             .debug_selector(move || selector.into())
-            .w_full()
-            .min_w_0()
             .gap_2()
-            .when(!frame.exiting, |s| {
-                s.occlude().on_hover(cx.listener(move |v, over, _, cx| {
-                    v.server_notices.hover(adapter, *over);
-                    cx.notify();
-                }))
-            })
-            .child(body)
             .child(
                 row()
                     .justify_end()
-                    .child(self.server_settings_button(frame, p, cx)),
+                    .child(ToastAction::Settings(adapter).button(frame.exiting, p, cx)),
             )
-    }
-
-    fn server_settings_button(
-        &self,
-        frame: ServerToast,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        const TITLE: &str = "Open Settings";
-        if frame.exiting {
-            // Preserve the button's geometry without registering focus or pointer handlers.
-            return button_body(
-                button_frame("exiting-server-settings"),
-                TITLE.into(),
-                p.text,
-                cx,
-            );
-        }
-        button(
-            "open-server-settings",
-            TITLE,
-            false,
-            p,
-            cx,
-            move |v, w, cx| v.reveal_server(frame.adapter, w, cx),
-        )
     }
 
     pub(super) fn language_server_settings(&self, w: &Window, cx: &Context<Self>) -> Div {
@@ -566,7 +754,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn floating_controls_share_the_dialog_palette_in_both_appearances(cx: &mut TestAppContext) {
+    fn tooltips_follow_the_editor_while_floating_controls_use_dialog_colors(
+        cx: &mut TestAppContext,
+    ) {
         let data = tempfile::tempdir().unwrap();
         cx.update(gpui_component::init);
         let (preview, cx) = cx.add_window_view(|w, cx| {
@@ -589,15 +779,11 @@ mod tests {
                     assert_eq!(v.feedback_card(dialog).style().background, background);
                     assert_eq!(
                         gpui_component::Theme::global(cx).popover,
-                        gpui::rgb(dialog.panel).into()
+                        gpui::rgb(v.colors.bg).into()
                     );
-                    let frame = super::ServerToast {
-                        adapter: crate::lsp::LanguageAdapter::Python,
-                        message: super::ServerMessage::Missing,
-                        progress: 1.,
-                        exiting: false,
-                    };
-                    let mut button = v.server_settings_button(frame, dialog, cx);
+                    let mut button =
+                        super::ToastAction::Settings(crate::lsp::LanguageAdapter::Python)
+                            .button(false, dialog, cx);
                     assert!(button.style().background.is_none());
                     assert_eq!(
                         button.text_style().as_ref().unwrap().color,

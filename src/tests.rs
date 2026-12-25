@@ -3,12 +3,14 @@ mod color_picker;
 mod context;
 mod files;
 mod groups;
+mod hover_styles;
 mod integration;
 mod interactions;
 mod keyboard;
 mod notes;
 mod panels;
 mod performance;
+mod recovery;
 mod stale;
 mod svg;
 mod worktree;
@@ -1401,7 +1403,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     assert_eq!(cx.debug_bounds("Diff pane").unwrap(), pane);
     cx.run_until_parked();
     assert_eq!(cx.debug_bounds("Diff pane").unwrap(), pane);
-    assert!(cx.debug_bounds("Review feedback").is_some());
+    assert!(cx.debug_bounds("Error toast 1").is_some());
     cx.update(|_, cx| {
         let v = view.read(cx);
         assert_eq!(
@@ -1983,10 +1985,11 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         "Rename these constants."
     );
     finish_transition(cx, crate::motion::PANEL_DURATION);
+    let before_save = cx.update(|_, cx| view.read(cx).toasts.ids());
     click(cx, "Save note");
 
     assert_eq!(cx.debug_bounds("Diff pane").unwrap(), pane);
-    assert!(cx.update(|_, cx| view.read(cx).status.is_empty()));
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), before_save);
     let single_badge = cx.debug_bounds("Open notes badge").unwrap();
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
@@ -2009,6 +2012,13 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     );
     assert!(target.right() <= cx.debug_bounds("Settings").unwrap().left());
     let badge_click = point(badge.right() - px(4.), badge.center().y);
+    for position in [disc.center(), badge_click] {
+        cx.simulate_mouse_move(position, None, Default::default());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("Notes icon surface"), Some(disc));
+        assert_eq!(cx.debug_bounds("Open notes badge"), Some(badge));
+        assert!(cx.update(|w, cx| view.read(cx).notes_button_focus.is_focused(w)));
+    }
     cx.simulate_click(badge_click, Default::default());
     assert!(cx.update(|_, cx| view.read(cx).page == crate::viewer::Page::Notes));
     cx.simulate_click(badge_click, Default::default());
@@ -2061,15 +2071,15 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     click(cx, "Resolved notes");
     finish_transition(cx, crate::motion::FILTER_DURATION);
     assert!(cx.debug_bounds("review-note-0").is_some());
-    let prior_status = cx.update(|_, cx| view.read(cx).status.clone());
+    let prior_toasts = cx.update(|_, cx| view.read(cx).toasts.ids());
     let disabled = cx.debug_bounds("Copy open notes").unwrap();
+    cx.simulate_mouse_move(disabled.center(), None, Default::default());
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("Copy open notes"), Some(disabled));
     cx.simulate_click(disabled.center(), Default::default());
     cx.run_until_parked();
     assert!(!cx.update(|_, cx| view.read(cx).copied.contains_key(&None)));
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).status.clone()),
-        prior_status
-    );
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), prior_toasts);
     let card_width = cx.debug_bounds("review-note-0").unwrap().size.width;
     assert_eq!(
         card_width,
@@ -2681,6 +2691,10 @@ fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
         cx.dispatch_action(crate::viewer::DismissPanel);
         finish_transition(cx, crate::motion::PANEL_DURATION);
         assert!(cx.update(|_, cx| view.read(cx).page == Page::Review));
+        let document = cx.debug_bounds("Diff pane").unwrap();
+        let gutter = cx.debug_bounds("Diff gutter").unwrap();
+        assert_eq!(gutter.left(), document.right());
+        assert_eq!(gutter.right(), px(width));
     }
     cx.update(|w, cx| w.focus(&view.read(cx).focus));
     cx.simulate_keystrokes("cmd-p");
@@ -3386,7 +3400,9 @@ fn check_tree_bottom_edge(
         cx.run_until_parked();
         let last = cx.debug_bounds(selector).unwrap();
         assert_eq!(last.size.height, px(TREE_ROW_HEIGHT));
-        assert_eq!(bounds.bottom() - last.bottom(), px(8.));
+        let pane = cx.debug_bounds("Diff pane").unwrap();
+        assert_eq!(last.bottom(), pane.bottom());
+        assert_eq!(cx.debug_bounds("tree-bar").unwrap().bottom(), pane.bottom());
         let before =
             cx.update(|_, cx| (view.read(cx).active_file, view.read(cx).tree.rows().len()));
         cx.simulate_click(
@@ -3405,6 +3421,14 @@ fn check_tree_bottom_edge(
     cx.update(|w, cx| exclude.update(cx, |s, cx| s.set_value("**/module39/**", w, cx)));
     cx.run_until_parked();
     check_last(cx, "sidebar-38");
+    // Clear the TypeScript server notice to reach the folder underneath.
+    if cx.update(|_, cx| view.read(cx).server_notices.current().is_some()) {
+        let close = cx.debug_bounds("Dismiss server toast").unwrap();
+        cx.simulate_click(close.center(), Default::default());
+        cx.run_until_parked();
+        advance_animation(cx, 300);
+        assert!(cx.update(|_, cx| view.read(cx).server_notices.current().is_none()));
+    }
     let folder = cx.debug_bounds("folder-src/module38").unwrap();
     cx.simulate_click(folder.center(), Default::default());
     cx.run_until_parked();
@@ -3565,11 +3589,15 @@ fn narrow_file_trees_scroll_only_vertically(cx: &mut gpui::TestAppContext) {
                 });
                 advance_animation(cx, WORKSPACE_MS);
                 let track = cx.debug_bounds("tree-bar").unwrap();
+                let tree = cx.update(|_, cx| view.read(cx).tree_scroll().bounds());
+                assert_eq!(track.top(), tree.top());
+                assert_eq!(tree.bottom(), px(950.));
                 let divider = cx.debug_bounds("Resize sidebar").unwrap();
                 let indicator = cx.debug_bounds("Resize indicator").unwrap();
                 let pane = cx
                     .debug_bounds(if files { "File pane" } else { "Diff pane" })
                     .unwrap();
+                assert_eq!(track.bottom(), pane.bottom());
                 let row = cx
                     .debug_bounds(if files { "tracked-0" } else { "sidebar-0" })
                     .unwrap();
@@ -3593,6 +3621,8 @@ fn narrow_file_trees_scroll_only_vertically(cx: &mut gpui::TestAppContext) {
                     let filter = cx.debug_bounds("Filter options").unwrap();
                     let filter_track = cx.debug_bounds("filters-bar").unwrap();
                     assert_eq!(filter.right(), row.right());
+                    assert_eq!(filter_track.top(), filter.top());
+                    assert_eq!(filter_track.bottom(), filter.bottom());
                     assert_eq!(filter_track.left(), track.left());
                     assert_eq!(filter_track.right(), track.right());
                 }
@@ -3616,6 +3646,10 @@ fn narrow_file_trees_scroll_only_vertically(cx: &mut gpui::TestAppContext) {
                     drag(cx, thumb, point(thumb.x, track.bottom() - px(2.)));
                     let offset = cx.update(|_, cx| view.read(cx).tree_scroll().offset());
                     assert!(offset.y < -zoom.px(4.));
+                    let last = cx
+                        .debug_bounds(if files { "tracked-39" } else { "sidebar-39" })
+                        .unwrap();
+                    assert!((last.bottom() - pane.bottom()).abs() <= px(1.));
                     let grip = point(indicator.center().x, thumb.y);
                     drag(cx, grip, point(grip.x + zoom.px(20.), grip.y));
                     cx.update(|_, cx| {
@@ -3806,7 +3840,7 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     let track = cx.debug_bounds("tree-bar").unwrap();
     let start = gpui::point(track.left() - px(3.), tree.top() + px(12.));
-    let end = gpui::point(start.x, tree.bottom() - px(2.));
+    let end = gpui::point(start.x, track.bottom() - px(2.));
     cx.simulate_mouse_move(start, None, Default::default());
     cx.run_until_parked();
     cx.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
@@ -5436,14 +5470,24 @@ fn find_centers_wrapped_words_and_reveals_context(cx: &mut gpui::TestAppContext)
                 .all(|gap| !gap.hidden.contains(&v.hits[0].first))
         );
     });
-    click(cx, "Match Case");
+    let toggle_option = |cx: &mut VisualTestContext, name| {
+        let button = cx.debug_bounds(name).unwrap();
+        cx.simulate_mouse_move(button.center(), None, Default::default());
+        click(cx, name);
+        assert_eq!(cx.debug_bounds(name), Some(button));
+        cx.update(|w, cx| {
+            let v = view.read(cx);
+            assert!(v.ui.find.read(cx).focus_handle(cx).is_focused(w));
+        });
+    };
+    toggle_option(cx, "Match Case");
     assert!(cx.update(|_, cx| view.read(cx).hits.is_empty()));
-    click(cx, "Match Case");
+    toggle_option(cx, "Match Case");
     query(cx, "ase_48");
-    click(cx, "Whole Word");
+    toggle_option(cx, "Whole Word");
     assert!(cx.update(|_, cx| view.read(cx).hits.is_empty()));
-    click(cx, "Whole Word");
-    click(cx, "Regex");
+    toggle_option(cx, "Whole Word");
+    toggle_option(cx, "Regex");
     query(cx, "metadata_.*\\(\\)");
     assert_eq!(cx.update(|_, cx| view.read(cx).hits.len()), 1);
     query(cx, "[");

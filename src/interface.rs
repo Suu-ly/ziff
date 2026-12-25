@@ -6,12 +6,15 @@ use crate::zoom::dp;
 mod color_picker;
 pub(crate) mod context_ui;
 use context_ui::DiffLocation;
+mod disabled_style;
 pub(crate) mod file_tabs;
 mod files_ui;
 pub(crate) mod find_ui;
 mod group_ui;
 mod hover_docs;
+mod hover_style;
 mod hover_ui;
+use hover_ui::ToastLayout;
 mod image_ui;
 pub(crate) mod keyboard;
 use keyboard::{list_button, reveal_focus, scroll_button};
@@ -21,6 +24,7 @@ mod picker_text;
 mod popup_ui;
 use popup_ui::{Elevation, Placement};
 mod scrollbar;
+use scrollbar::TrackStyle;
 pub(crate) mod selection_scroll;
 mod shortcuts_ui;
 mod startup;
@@ -32,12 +36,12 @@ use crate::{
     icons::Symbol,
     review_state::ReviewState,
     store::{self, Note, PRESETS, Pos, Side},
-    theme::{ColorChoice, ColorSetting, Palette, THEMES},
+    theme::{ColorChoice, ColorSetting, FilledSurface, Palette, THEMES},
     viewer::*,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Theme,
+    Theme, ThemeMode,
     input::{Input, InputState},
 };
 use std::ops::Range;
@@ -168,13 +172,23 @@ pub fn label(text: impl Into<SharedString>, color: u32) -> Div {
 }
 #[derive(Clone, Copy)]
 enum Severity {
+    Success,
     Warning,
     Error,
 }
 
 impl Severity {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Success => "Success",
+            Self::Warning => "Warning",
+            Self::Error => "Error",
+        }
+    }
+
     fn color(self, p: Palette) -> u32 {
         match self {
+            Self::Success => p.plus,
             Self::Warning => p.warning(),
             Self::Error => p.minus,
         }
@@ -209,9 +223,10 @@ fn notice_body(
     p: Palette,
     transform: Option<Transformation>,
 ) -> Div {
-    let name = match severity {
-        Severity::Warning => "Warning",
-        Severity::Error => "Error",
+    let name = severity.name();
+    let symbol = match severity {
+        Severity::Success => Symbol::Resolve,
+        Severity::Warning | Severity::Error => Symbol::AlertTriangle,
     };
     // Reserve the icon and gap in the text column, so the wrapping width is
     // definite even inside a shrinking panel or a content-sized popup.
@@ -221,8 +236,8 @@ fn notice_body(
             .min_w_0()
             .pl(dp(NOTICE_TEXT_INSET))
             .child(
-                Symbol::AlertTriangle
-                    .icon(severity.color(p))
+                symbol
+                    .icon_at(severity.color(p), 12)
                     .when_some(transform, |icon, t| icon.with_transformation(t))
                     .absolute()
                     .left_0()
@@ -317,18 +332,6 @@ fn button_shape(id: impl Into<ElementId>) -> Stateful<Div> {
     button_frame(id).focusable().tab_stop(true).cursor_pointer()
 }
 
-fn control_hover(selected: bool, p: Palette) -> impl FnOnce(StyleRefinement) -> StyleRefinement {
-    move |style| {
-        if selected {
-            style
-                .bg(rgb(p.tint_hover))
-                .text_color(rgb(p.tint_hover_ink))
-        } else {
-            style.bg(Hsla::from(rgb(p.text)).opacity(crate::theme::HOVER_OPACITY))
-        }
-    }
-}
-
 fn control_press(selected: bool, p: Palette) -> impl FnOnce(StyleRefinement) -> StyleRefinement {
     move |style| {
         if selected {
@@ -350,14 +353,24 @@ fn control_base(id: impl Into<ElementId>, selected: bool, p: Palette) -> Statefu
 }
 
 pub fn control(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
-    control_base(id, selected, p).hover(control_hover(selected, p))
+    control_base(id, selected, p).hover(hover_style::control(selected, p))
 }
 
 fn row_control(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
     if selected {
         control(id, true, p)
     } else {
-        control_base(id, false, p).hover(move |s| s.bg(rgb(p.row_hover(false))))
+        control_base(id, false, p).hover(hover_style::row(false, p))
+    }
+}
+
+fn filled_dialog_control(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
+    if selected {
+        control(id, true, p)
+    } else {
+        control_base(id, false, p)
+            .bg(rgb(p.layer))
+            .hover(hover_style::filled(FilledSurface::Dialog, p))
     }
 }
 
@@ -461,7 +474,7 @@ fn choice_row(
 fn scroll_separator(
     edge: &crate::motion::ScrollEdge,
     scroll: ScrollHandle,
-    p: Palette,
+    color: u32,
 ) -> impl IntoElement + Styled {
     let edge = edge.clone();
     canvas(
@@ -473,10 +486,7 @@ fn scroll_separator(
                 w.request_animation_frame();
             }
             if opacity > 0. {
-                w.paint_quad(fill(
-                    bounds,
-                    Hsla::from(rgb(p.border)).opacity(0.75 * opacity),
-                ));
+                w.paint_quad(fill(bounds, Hsla::from(rgb(color)).opacity(0.75 * opacity)));
             }
         },
     )
@@ -503,12 +513,7 @@ fn animated_switch(slide: &crate::motion::Slide, p: Palette) -> Div {
         .h(dp(15.))
         .px(dp(3.))
         .rounded_full()
-        .relative()
-        .bg(blend(p.border, p.accent_fill))
-        .children(
-            p.accent_outline(p.panel)
-                .map(|ink| pill_outline(ink).opacity(progress)),
-        )
+        .bg(blend(p.sidebar_border, p.accent_fill))
         .child(
             div()
                 .ml(dp(11. * progress))
@@ -661,7 +666,7 @@ impl Viewer {
                     .rounded_r(if leading { radius } else { dp(17.) })
                     .bg(rgb(p.layer))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(p.neutral_hover(p.layer))))
+                    .hover(hover_style::filled(FilledSurface::Panel, p))
                     .child(
                         self.fitted_label(title, px(12.), w)
                             .when(leading && loading, |label| {
@@ -694,6 +699,7 @@ impl Viewer {
             }))
     }
     fn notes_button(&self, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        const GROUP: &str = "notes-button";
         let p = self.colors;
         let count = if self.is_loading(LoadTrigger::Repository) {
             0
@@ -719,8 +725,8 @@ impl Viewer {
             .rounded_full()
             .debug_selector(|| "Notes icon surface".into())
             .when(selected, |s| s.bg(rgb(p.tint)))
-            .group_hover("notes-button", control_hover(selected, p))
-            .group_active("notes-button", control_press(selected, p))
+            .group_hover(GROUP, hover_style::control(selected, p))
+            .group_active(GROUP, control_press(selected, p))
             .border_1()
             .border_color(if self.notes_button_focus.is_focused(w) {
                 rgb(p.accent).into()
@@ -731,7 +737,7 @@ impl Viewer {
         row()
             .id("notes-tab")
             .debug_selector(|| "Notes".into())
-            .group("notes-button")
+            .group(GROUP)
             .items_start()
             .track_focus(&self.notes_button_focus)
             .w(if count > 0 {
@@ -998,11 +1004,10 @@ impl Viewer {
                     })
                     .child(self.file_tree(mode, w, cx))
                     .when(active, |pane| {
-                        pane.child(scrollbar::sidebar(
-                            "tree-bar",
-                            self.tree_scroll().base_handle(),
-                            p,
-                        ))
+                        pane.child(
+                            scrollbar::sidebar("tree-bar", self.tree_scroll().base_handle(), p)
+                                .bottom(dp(PANE_GAP)),
+                        )
                         .child(
                             scroll_separator(
                                 if files {
@@ -1011,7 +1016,7 @@ impl Viewer {
                                     &self.tree_edge
                                 },
                                 self.tree_scroll().base_handle().clone(),
-                                p,
+                                p.sidebar_border,
                             )
                             .top_0(),
                         )
@@ -1178,35 +1183,32 @@ impl Viewer {
             .min_w_0()
             .overflow_hidden()
             .gap_2()
-            .when_some(
-                self.attribution(mode).0.map(|b| &b.details),
-                |bar, blame| {
-                    let local = self.review.local_revision(&blame.sha);
-                    let tip = if local {
-                        crate::git::WORKTREE_LABEL.to_string()
-                    } else {
-                        format!("{}\n{}\n{}", blame.date, blame.subject, blame.sha)
-                    };
-                    bar.child(
-                        label(
-                            if local {
-                                crate::git::WORKTREE_LABEL.to_string()
-                            } else {
-                                format!("{} ({})", blame.author, blame.relative_date())
-                            },
-                            p.dim,
-                        )
-                        .id("line-blame")
-                        .debug_selector(|| "Line blame".into())
-                        .text_right()
-                        .min_w_0()
-                        .truncate()
-                        .tooltip(move |w, cx| {
-                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
-                        }),
+            .when_some(self.attribution(mode).map(|b| &b.details), |bar, blame| {
+                let local = self.review.local_revision(&blame.sha);
+                let tip = if local {
+                    crate::git::WORKTREE_LABEL.to_string()
+                } else {
+                    format!("{}\n{}\n{}", blame.date, blame.subject, blame.sha)
+                };
+                bar.child(
+                    label(
+                        if local {
+                            crate::git::WORKTREE_LABEL.to_string()
+                        } else {
+                            format!("{} ({})", blame.author, blame.relative_date())
+                        },
+                        p.dim,
                     )
-                },
-            )
+                    .id("line-blame")
+                    .debug_selector(|| "Line blame".into())
+                    .text_right()
+                    .min_w_0()
+                    .truncate()
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                    }),
+                )
+            })
             .when_some(self.review.source_worktree.as_deref(), |bar, path| {
                 let name = path
                     .file_name()
@@ -1242,7 +1244,7 @@ impl Viewer {
                     .h(dp(TAB_HEIGHT))
                     .p(dp(VIEW_SELECTOR_INSET - 1.))
                     .border(dp(1.))
-                    .border_color(rgb(p.border))
+                    .border_color(rgb(p.sidebar_border))
                     .flex_shrink_0()
                     .rounded_full(),
             ),
@@ -1390,6 +1392,7 @@ impl Viewer {
     fn diff_document(
         &self,
         skeleton: Option<Hsla>,
+        toasts: Option<&ToastLayout>,
         w: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -1509,10 +1512,9 @@ impl Viewer {
                 skeleton.is_none()
                     && self.incoming.is_none()
                     && !has_draft
-                    && self.attribution(WorkspaceMode::Diff).1.is_none()
-                    && (self.attribution(WorkspaceMode::Diff).0.is_some()
+                    && (self.attribution(WorkspaceMode::Diff).is_some()
                         || self.review.source_worktree.is_some()),
-                |pane| pane.child(self.document_attribution(WorkspaceMode::Diff, w, cx)),
+                |pane| pane.child(self.document_attribution(WorkspaceMode::Diff, toasts, w, cx)),
             )
     }
     // Keep drag events above the moving workspace's input shield and any
@@ -1592,6 +1594,7 @@ impl Viewer {
         &self,
         frame: WorkspaceFrame,
         skeleton: Option<Hsla>,
+        toasts: Option<&ToastLayout>,
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -1623,7 +1626,7 @@ impl Viewer {
         };
         frame
             .layers(w, self.colors.panel, |mode| {
-                self.workspace_surface(&layout, mode, skeleton, w, cx)
+                self.workspace_surface(&layout, mode, skeleton, toasts, w, cx)
             })
             .when(
                 !self.files.enabled && skeleton.is_none() && !self.rows.is_empty(),
@@ -1636,7 +1639,7 @@ impl Viewer {
                             .right(layout.gutter_right)
                             .w(dp(PANE_GAP))
                             .debug_selector(|| "Diff gutter".into())
-                            .child(scrollbar::diff_gutter(&self.scroll, self.colors)),
+                            .child(scrollbar::diff_gutter(&self.scroll, self.colors, w)),
                     )
                 },
             )
@@ -1698,6 +1701,11 @@ impl Viewer {
     ) -> impl IntoElement {
         let p = self.colors;
         let settings = self.panel_content == Page::Settings;
+        let (bar_id, scroll, edge) = if settings {
+            ("settings-bar", &self.settings_scroll, &self.settings_edge)
+        } else {
+            ("notes-bar", &self.notes_scroll, &self.notes_edge)
+        };
         column()
             .id("supporting-pane")
             .debug_selector(|| {
@@ -1747,17 +1755,8 @@ impl Viewer {
                     } else {
                         self.notes(cx)
                     })
-                    .child(if settings {
-                        scrollbar::area("settings-bar", &self.settings_scroll, p)
-                    } else {
-                        scrollbar::area("notes-bar", &self.notes_scroll, p)
-                    })
-                    .child(if settings {
-                        scroll_separator(&self.settings_edge, self.settings_scroll.clone(), p)
-                            .top_0()
-                    } else {
-                        scroll_separator(&self.notes_edge, self.notes_scroll.clone(), p).top_0()
-                    }),
+                    .child(scroll_separator(edge, scroll.clone(), p.sidebar_border).top_0())
+                    .child(TrackStyle::RoundedBottom(CARD_RADIUS).scrollbar(bar_id, scroll, p)),
             )
     }
     fn header_paths(&self, file: &crate::git::File, w: &Window) -> Div {
@@ -1909,7 +1908,7 @@ impl Viewer {
                     ))
                     .when_some(self.previews.pair(fi).filter(|_| !closed), |r, pair| {
                         if pair.svg() && !f.binary {
-                            r.child(list_button(self.svg_toggle(fi, cx), !self.files.enabled))
+                            r.child(self.svg_toggle(fi, cx))
                         } else {
                             self.playback_button(
                                 r,
@@ -1948,33 +1947,43 @@ impl Viewer {
     fn review_checkbox(&self, file: usize, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.colors;
         let checked = self.reviewed.contains(&file);
-        let tip = if checked {
+        let tip = if !self.can_save() {
+            "Restore local saving in Settings to edit this review"
+        } else if checked {
             "Mark as unreviewed"
         } else {
             "Mark as reviewed"
         };
-        let button = control(("review-file", file), false, p)
-            .size(dp(32.))
-            .debug_selector(move || format!("review-file-{file}"))
-            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
-            .child(
-                row()
-                    .size(dp(16.))
-                    .justify_center()
-                    .rounded(dp(4.))
-                    .border_1()
-                    .border_color(rgb(if checked {
-                        p.accent_outline(p.header).unwrap_or(p.accent_fill)
-                    } else {
-                        p.dim
-                    }))
-                    .when(checked, |s| {
-                        s.bg(rgb(p.accent_fill)).child(review_tick(
-                            p.on_accent,
-                            self.check_started.get(&file).copied(),
-                        ))
-                    }),
-            );
+        let id = ("review-file", file);
+        let button = if self.can_save() {
+            control(id, false, p)
+        } else {
+            disabled_style::block_parent(button_frame(id).opacity(0.38))
+        }
+        .size(dp(32.))
+        .debug_selector(move || format!("review-file-{file}"))
+        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
+        .child(
+            row()
+                .size(dp(16.))
+                .justify_center()
+                .rounded(dp(4.))
+                .border_1()
+                .border_color(rgb(if checked {
+                    p.accent_outline(p.header).unwrap_or(p.accent_fill)
+                } else {
+                    p.dim
+                }))
+                .when(checked, |s| {
+                    s.bg(rgb(p.accent_fill)).child(review_tick(
+                        p.on_accent,
+                        self.check_started.get(&file).copied(),
+                    ))
+                }),
+        );
+        if !self.can_save() {
+            return button;
+        }
         self.header_control(Location::Diff(file), button, cx, move |v, cx| {
             if v.reviewed.contains(&file) == checked {
                 v.toggle_reviewed(file, cx);
@@ -2509,7 +2518,7 @@ impl Viewer {
                 .size(dp(16.))
                 .rounded_full()
                 .border_1()
-                .border_color(rgb(p.border))
+                .border_color(rgb(p.sidebar_border))
                 .bg(rgb(preview(choice)));
             let option = choice_row(
                 (setting.title(), i),
@@ -2624,8 +2633,9 @@ impl Viewer {
             .on_click(cx.listener(move |v, _, _, cx| v.select_font(family, cx)))
         });
         let bind_theme = self.theme_focus.bind(w, &self.settings_scroll);
+        let system_dark = ThemeMode::from(w.appearance()).is_dark();
         let theme_rows = THEMES.iter().enumerate().map(|(i, &name)| {
-            let c = Palette::new(name, p.dark);
+            let c = Palette::new(name, system_dark);
             let swatch = row()
                 .gap_1()
                 .px_2()
@@ -2776,7 +2786,25 @@ impl Viewer {
                 .debug_selector(move || title.into())
                 .on_click(cx.listener(move |v, _, _, cx| v.toggle_animation(kind, cx)))
         });
-        let path = self.state.repo.display().to_string();
+        let (repo_label, action) = if self.state.repo.as_os_str().is_empty() {
+            let placeholder = "No repository selected";
+            (
+                label(placeholder, p.dim)
+                    .id("repository-path")
+                    .debug_selector(move || placeholder.into()),
+                "Choose",
+            )
+        } else {
+            let path = self.state.repo.display().to_string();
+            (
+                label(path.clone(), p.text)
+                    .id("repository-path")
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(path.clone()).build(w, cx)
+                    }),
+                "Change",
+            )
+        };
         let repo = row()
             .id("repository-row")
             .debug_selector(|| "Repository row".into())
@@ -2787,18 +2815,9 @@ impl Viewer {
             .py_1()
             .rounded(dp(20.))
             .bg(rgb(p.panel))
-            .child(
-                label(path.clone(), p.text)
-                    .id("repository-path")
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(path.clone()).build(w, cx)
-                    }),
-            )
+            .child(repo_label.min_w_0().flex_1().truncate())
             .child(scroll_button(
-                button("pick", "Change", false, p, cx, |v, _, cx| v.pick_repo(cx)),
+                button("pick", action, false, p, cx, |v, _, cx| v.pick_repo(cx)),
                 &self.settings_scroll,
             ));
         let content = column()
@@ -2807,6 +2826,19 @@ impl Viewer {
             .px_4()
             .pb_4()
             .gap_4()
+            .when(!self.can_save(), |s| {
+                s.child(row().child(scroll_button(
+                    button(
+                        "show-recovery",
+                        "Saving disabled",
+                        false,
+                        p,
+                        cx,
+                        |v, _, _| v.show_recovery(),
+                    ),
+                    &self.settings_scroll,
+                )))
+            })
             .children(
                 self.integration
                     .as_ref()
@@ -2923,12 +2955,8 @@ impl Viewer {
                 }
             })
         } else {
-            button_body(
-                button_frame("save-note").bg(rgb(p.layer)),
-                "Save note".into(),
-                p.dim,
-                cx,
-            )
+            button_body(button_frame("save-note"), "Save note".into(), p.text, cx)
+                .map(disabled_style::filled(p))
         };
         column()
             .id("note-editor-fields")
@@ -3094,25 +3122,6 @@ fn styles(
         .collect()
 }
 impl Viewer {
-    fn indentation_warning(&self, cx: &Context<Self>) -> Div {
-        let p = self.colors;
-        row()
-            .w_full()
-            .px_3()
-            .py_1()
-            .gap_2()
-            .bg(rgb(p.layer))
-            .child(warning("Python or YAML indentation changes are hidden.", p))
-            .child(button(
-                "reveal-indentation",
-                "Show whitespace",
-                true,
-                p,
-                cx,
-                |v, _, cx| v.toggle_whitespace(cx),
-            ))
-    }
-
     fn editor_choice(&self, choice: &crate::editor::Mismatch, cx: &Context<Self>) -> Div {
         let p = self.colors.for_dialog();
         let request = self.editor_request;
@@ -3162,60 +3171,40 @@ impl Viewer {
 
     fn feedback_card(&self, p: Palette) -> Div {
         column()
+            .occlude()
             .rounded(dp(12.))
-            .px_4()
-            .py_2()
+            .pl_4()
+            .pr_3()
+            .py_3()
             .gap_2()
             .bg(rgb(p.panel))
             .shadow(Elevation::Menu.shadows(self.state.zoom))
     }
 
-    fn review_feedback(
-        &self,
-        server_toast: Option<ServerToast>,
-        warnings: Vec<WarningToast>,
-        cx: &Context<Self>,
-    ) -> Option<Div> {
-        let filter_warning =
-            !self.filter_error.is_empty() && (!self.filters_open || self.files.enabled);
-        let other = self.editor_warning.is_some()
-            || !self.error.is_empty()
-            || filter_warning
-            || !self.status.is_empty();
-        if !other && server_toast.is_none() && warnings.is_empty() {
-            return None;
-        }
-        let p = self.colors.for_dialog();
+    fn editor_prompt(&self, toasts: Option<&ToastLayout>, cx: &Context<Self>) -> Option<Div> {
+        let (choice, _) = self.editor_warning.as_ref()?;
+        let bottom =
+            if self.attribution(self.mode()).is_some() || self.review.source_worktree.is_some() {
+                PANE_GAP + FLOATING_INSET + 32.
+            } else {
+                16.
+            };
         Some(
             column()
                 .absolute()
-                .bottom(dp(16.))
+                .bottom(dp(bottom))
                 .right(dp(16.))
                 .items_end()
-                .gap_2()
                 .max_w(relative(0.9))
-                .when(server_toast.is_some() || !warnings.is_empty(), |s| {
-                    s.child(self.toast_stack(server_toast, warnings, other, cx))
-                })
-                .when(other, |s| {
-                    s.child(
-                        self.feedback_card(p)
-                            .debug_selector(|| "Review feedback".into())
-                            .max_w_full()
-                            .when_some(self.editor_warning.as_ref(), |s, (choice, _)| {
-                                s.child(self.editor_choice(choice, cx))
-                            })
-                            .when(!self.error.is_empty(), |s| {
-                                s.child(error_message(self.error.clone(), p))
-                            })
-                            .when(filter_warning, |s| {
-                                s.child(warning(self.filter_error.clone(), p))
-                            })
-                            .when(!self.status.is_empty(), |s| {
-                                s.child(label(self.status.clone(), p.text))
-                            }),
-                    )
-                }),
+                .when_some(toasts, |s, layout| layout.avoid_children(s))
+                .child(
+                    self.feedback_card(self.colors.for_dialog())
+                        .debug_selector(|| "Editor prompt".into())
+                        .pr_4()
+                        .py_2()
+                        .max_w_full()
+                        .child(self.editor_choice(choice, cx)),
+                ),
         )
     }
 }
@@ -3239,21 +3228,21 @@ impl Render for Viewer {
         // Keep the actionable toast clear of side-panel controls and popups.
         let server_toast = self.server_notices.visible(
             self.page != Page::Review
-                || self.definition_notice.is_some()
+                || self.toasts.definition().is_some()
                 || self.picker.is_some()
                 || self.shortcut_panel.is_some()
                 || switching,
             self.state.animations.floating,
             cx,
         );
-        let warnings = self.warnings.frames(self.state.animations.floating, cx);
+        let toasts = self.review_toasts(cx);
         self.previews.begin_frame(now);
         self.check_started.retain(|_, started| {
             now.saturating_duration_since(*started) < crate::motion::CHECK_DURATION
         });
         if frame.progress.is_some()
             || server_toast.is_some_and(|toast| toast.exiting || toast.progress < 1.)
-            || warnings
+            || toasts
                 .iter()
                 .any(|toast| toast.exiting || toast.progress < 1.)
             || skeleton.is_some()
@@ -3289,7 +3278,9 @@ impl Render for Viewer {
         }
         self.code_surface.cells.borrow_mut().clear();
         self.code_surface.content_top = None;
-        let page = self.review_page(frame, skeleton, w, cx);
+        let toast_layout = (server_toast.is_some() || !toasts.is_empty())
+            .then(|| ToastLayout::new(w.viewport_size(), self.state.zoom));
+        let page = self.review_page(frame, skeleton, toast_layout.as_ref(), w, cx);
         let review = self
             .edit_actions(column(), w, cx)
             .relative()
@@ -3465,15 +3456,6 @@ impl Render for Viewer {
             )
             .child(self.topbar(w, cx))
             .child(self.toolbar(w, cx))
-            .when(
-                !self.files.enabled
-                    && (!switching || self.tree_ready())
-                    && self
-                        .incoming
-                        .as_ref()
-                        .map_or(self.hidden_indentation, |next| next.hidden_indentation),
-                |s| s.child(self.indentation_warning(cx)),
-            )
             .child(page)
             .when(self.resize_start.is_some(), |s| {
                 s.child(self.sidebar_drag(cx))
@@ -3488,20 +3470,10 @@ impl Render for Viewer {
                     && self.shortcut_panel.is_none(),
                 |root| root.child(self.hover_card(w, cx)),
             )
-            .when_some(
-                self.definition_notice
-                    .as_ref()
-                    .filter(|_| !self.files.enabled),
-                |root, notice| {
-                    root.child(
-                        self.definition_pill(&notice.message)
-                            .absolute()
-                            .max_w(relative(0.9))
-                            .bottom(dp(16.))
-                            .right(dp(16.)),
-                    )
-                },
-            )
+            .children(self.editor_prompt(toast_layout.as_ref(), cx))
+            .when_some(toast_layout, |root, layout| {
+                root.child(self.toast_stack(server_toast, toasts, layout, cx))
+            })
             .when_some(self.open_swatches, |root, edit| {
                 root.child(self.swatch_popup(edit.setting, w, cx))
             })
@@ -3511,7 +3483,6 @@ impl Render for Viewer {
             .when_some(self.group_dialog.as_ref(), |root, dialog| {
                 root.child(self.group_overlay(dialog, w, cx))
             })
-            .children(self.review_feedback(server_toast, warnings, cx))
             .when_some(self.diff_menu.as_ref(), |root, menu| {
                 root.child(self.context_overlay(menu, w, cx))
             });
@@ -3539,15 +3510,15 @@ impl Render for Viewer {
 
 #[cfg(test)]
 mod control_tests {
-    use super::{Palette, control_hover, control_press, dp, group_corner, option_corners};
+    use super::{Palette, control_press, dp, group_corner, hover_style, option_corners};
     use gpui::{Hsla, rgb};
 
     #[test]
     fn selected_buttons_have_distinct_hover_and_pressed_styles() {
         for name in ["GitHub Light", "GitHub Dark"] {
             let p = Palette::new(name, false);
-            let plain = control_hover(false, p)(Default::default());
-            let hover = control_hover(true, p)(Default::default());
+            let plain = hover_style::control(false, p)(Default::default());
+            let hover = hover_style::control(true, p)(Default::default());
             let press = control_press(true, p)(Default::default());
             assert_eq!(
                 plain.background,

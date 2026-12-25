@@ -5,13 +5,13 @@ const EDITABLE_WIDTH: f32 = 64.;
 const FIELD_PADDING: f32 = 8.;
 const QUERY_BORDER: f32 = 1.;
 const QUERY_PADDING: f32 = 2.;
-const CASE_LABEL: &str = "Aa";
 const OPTIONS: [(&str, Flag); 3] = [
     ("Match Case", Flag::Case),
     ("Whole Word", Flag::Word),
     ("Regex", Flag::Regex),
 ];
 const OPTION_SIZE: f32 = 28.;
+const OPTION_ICON_SIZE: u8 = 12;
 const OPTION_GAP: f32 = 2.;
 const OPTIONS_WIDTH: f32 =
     OPTIONS.len() as f32 * OPTION_SIZE + (OPTIONS.len() - 1) as f32 * OPTION_GAP;
@@ -19,6 +19,11 @@ const ARROW_SIZE: f32 = 22.;
 const GAP: f32 = 4.;
 const PANEL_PADDING: f32 = 6.;
 const FIELD_WIDTH: f32 = EDITABLE_WIDTH + 2. * FIELD_PADDING;
+
+// The centered icon's leftmost path starts at x=3 of 24, with half of
+// the 1.5 dp stroke extending to the left.
+const MATCH_CASE_INSET: f32 =
+    (OPTION_SIZE - OPTION_ICON_SIZE as f32) / 2. + 3. / 24. * OPTION_ICON_SIZE as f32 - 0.75;
 
 // Tabler's 24-unit viewBox has 0.48 units of left whitespace after the
 // 12 px asset's stroke adjustment. Move only the paint, keeping the text gap.
@@ -46,28 +51,13 @@ impl Viewer {
         zoom.px(controls + query) + counter.max(zoom.px(64.))
     }
 
-    fn find_notice_inset(&self, w: &Window) -> Pixels {
-        let zoom = self.state.zoom;
-        // Match the centered label's first visible stroke, including font side bearing.
-        let system = w.text_system();
-        let mut run = w.text_style().to_run(CASE_LABEL.len());
-        run.font = font(self.state.interface_font.family());
-        let face = system.resolve_font(&run.font);
-        let size = zoom.px(12.);
-        let line = system.shape_line(CASE_LABEL.into(), size, &[run], None);
-        let bearing = system
-            .typographic_bounds(face, size, 'A')
-            .map_or(px(0.), |bounds| bounds.left());
-        (zoom.px(OPTION_SIZE) - line.width) / 2. + bearing
-    }
-
     pub(super) fn floating_find(&self, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.colors.for_dialog();
         let value = self.ui.find.read(cx).value();
         let message = |severity, text| {
             let shift = point(-self.state.zoom.px(TRIANGLE_INSET), px(0.));
             notice(severity, text, p, Some(Transformation::translate(shift)))
-                .pl(self.find_notice_inset(w))
+                .pl(dp(MATCH_CASE_INSET))
         };
         let options = row()
             .debug_selector(|| "Find options".into())
@@ -80,29 +70,15 @@ impl Viewer {
                     .map(|(index, (title, flag))| {
                         let selected = self.search_options.enabled(flag);
                         let inner = group_corner(14., self.choices.progress(title, selected));
-                        let letters = |text: &'static str| {
-                            div()
-                                .text_size(dp(12.))
-                                .child(text)
-                                .debug_selector(move || format!("{title} label"))
-                                .into_any_element()
-                        };
+                        let color = if selected { p.accent } else { p.text };
                         let glyph = match flag {
-                            Flag::Case => letters(CASE_LABEL),
-                            Flag::Word => Symbol::LetterSpacing
-                                .icon(if selected { p.accent } else { p.text })
-                                .debug_selector(|| "Whole Word icon".into())
-                                .into_any_element(),
-                            Flag::Regex => letters(".*"),
-                        };
-                        let option = if selected {
-                            control(title, true, p)
-                        } else {
-                            control_base(title, false, p)
-                                .bg(rgb(p.layer))
-                                .hover(move |s| s.bg(rgb(p.neutral_hover(p.layer))))
-                        };
-                        option
+                            Flag::Case => Symbol::LetterCase,
+                            Flag::Word => Symbol::LetterSpacing,
+                            Flag::Regex => Symbol::Regex,
+                        }
+                        .icon_at(color, OPTION_ICON_SIZE)
+                        .debug_selector(move || format!("{title} icon"));
+                        filled_dialog_control(title, selected, p)
                             .size(dp(OPTION_SIZE))
                             .rounded_l(if index == 0 { dp(14.) } else { inner })
                             .rounded_r(if index + 1 == OPTIONS.len() {
@@ -203,7 +179,6 @@ impl Viewer {
             .max_w_full()
             .min_w_0()
             .p(dp(PANEL_PADDING))
-            .gap(dp(GAP))
             .occlude()
             .rounded(dp(20.))
             .bg(rgb(p.panel))

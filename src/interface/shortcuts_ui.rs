@@ -32,7 +32,7 @@ impl Viewer {
                 cx,
                 |v, _, cx| v.apply_shortcuts(Default::default(), cx),
             ))
-            .child(scroll_separator(&panel.edge, panel.scroll.clone(), p).bottom_0());
+            .child(scroll_separator(&panel.edge, panel.scroll.clone(), p.border).bottom_0());
         let commands = column()
             .id("shortcut-list")
             .min_h_0()
@@ -64,13 +64,13 @@ impl Viewer {
             .w(zoom.px(544.).min(viewport.width - zoom.px(16.)) * entrance.scale)
             .max_h((viewport.height - zoom.px(72.)) * entrance.scale)
             .child(header)
-            .child(
-                column()
-                    .min_h_0()
-                    .relative()
-                    .child(commands)
-                    .child(scrollbar::area("shortcuts-bar", &panel.scroll, p)),
-            );
+            .child(column().min_h_0().relative().child(commands).child(
+                TrackStyle::RoundedBottom(POPUP_RADIUS).scrollbar(
+                    "shortcuts-bar",
+                    &panel.scroll,
+                    p,
+                ),
+            ));
         popup_backdrop("shortcut-backdrop")
             .bg(black().opacity(0.24 * entrance.opacity))
             .on_mouse_down(
@@ -90,6 +90,7 @@ impl Viewer {
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        const ROW_GROUP: &str = "shortcut-row";
         let focused = panel.rows[i].is_focused(w);
         // Clear is the row's only focusable child.
         let clear_focused = !focused && panel.rows[i].contains_focused(w, cx);
@@ -107,7 +108,7 @@ impl Viewer {
                 .line_height(dp(20.))
                 .px(dp(8.))
                 .rounded_full()
-                .bg(rgb(p.layer))
+                .map(hover_style::row_badge(ROW_GROUP, selected, p))
         } else {
             label("Unassigned", p.dim)
         };
@@ -119,14 +120,18 @@ impl Viewer {
             .rounded_full()
             .justify_center()
             .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Clear shortcut").build(w, cx))
-            .child(Symbol::Eraser.icon(p.dim))
-            .when(!bound, |s| s.opacity(0.38))
+            .when(!bound, |s| {
+                s.map(disabled_style::block_parent)
+                    .child(disabled_style::icon(Symbol::Eraser, p))
+            })
             .when(bound, |s| {
-                s.focusable()
+                s.child(Symbol::Eraser.icon(p.dim))
+                    .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
                     .focus(move |s| s.bg(rgb(p.tint)))
-                    .hover(move |s| s.bg(rgb(p.row_hover(clear_focused))))
+                    // A recording row already has the focused hover tint.
+                    .hover(hover_style::control(clear_focused && !selected, p))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         cx.stop_propagation();
                         v.clear_shortcut(cmd, cx)
@@ -137,6 +142,7 @@ impl Viewer {
             .child(
                 row()
                     .id(("shortcut-row", i))
+                    .group(ROW_GROUP)
                     .text_color(rgb(p.text))
                     .w_full()
                     .rounded(dp(8.))
@@ -145,7 +151,7 @@ impl Viewer {
                     .child(reveal_focus(&panel.rows[i], &panel.scroll))
                     .cursor_pointer()
                     .when(selected, |s| s.bg(rgb(p.tint)))
-                    .hover(move |s| s.bg(rgb(p.row_hover(selected))))
+                    .hover(hover_style::row(selected, p))
                     .gap_2()
                     .px_2()
                     .py_1()

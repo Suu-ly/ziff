@@ -216,10 +216,56 @@ fn picker_messages_share_the_input_origin(cx: &mut gpui::TestAppContext) {
         cx.simulate_input("no-candidate-for-this-query");
         cx.run_until_parked();
         let message = cx.debug_bounds("Picker message").expect("empty state");
+        let field = cx.debug_bounds("Picker search").unwrap();
+        assert!((message.top() - field.bottom()).abs() <= px(1.));
         assert!(
             (message.left() - x).abs() <= px(1.),
             "{kind:?} at {x:?} vs {message:?}"
         );
+        if files || matches!(kind, PickerKind::Branch(_)) {
+            cx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    if files {
+                        v.sidebar_snapshot_mut().listing = true;
+                    } else {
+                        v.picker.as_mut().unwrap().discovering =
+                            Some(crate::navigation::BranchDiscovery::Loading);
+                    }
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            let loading = cx.debug_bounds("Picker message").expect("loading message");
+            assert!((loading.left() - x).abs() <= px(1.));
+        }
+        if kind != PickerKind::Files {
+            let icon = cx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    let picker = v.picker.as_mut().unwrap();
+                    cx.notify();
+                    if matches!(kind, PickerKind::Branch(_)) {
+                        picker.branch_warning = Some("Remote unavailable".into());
+                        "Warning icon"
+                    } else {
+                        picker.commits = Default::default();
+                        picker.history_message = Some("Could not load history".into());
+                        "Error icon"
+                    }
+                })
+            });
+            cx.run_until_parked();
+            let notice = cx.debug_bounds(icon).unwrap();
+            let text = if matches!(kind, PickerKind::Branch(_)) {
+                "Warning text"
+            } else {
+                "Error text"
+            };
+            assert!((cx.debug_bounds(text).unwrap().top() - field.bottom()).abs() <= px(1.));
+            assert!(
+                (notice.left() - x).abs() <= px(1.),
+                "{kind:?} at {x:?} vs {notice:?}"
+            );
+        }
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
     }

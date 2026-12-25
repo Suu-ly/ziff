@@ -292,6 +292,7 @@ struct InputViewport {
 
 struct InputLayout {
     name: &'static str,
+    track: TrackStyle,
     container: Div,
     input: AnyElement,
     line_height: Pixels,
@@ -305,6 +306,7 @@ impl ScrollableInput {
                 let line_height = dp(18.).to_pixels(w.rem_size());
                 InputLayout {
                     name: "Find text input",
+                    track: TrackStyle::Flush,
                     container: div().min_w(min_width).flex_1().py(dp(2.)),
                     input: input(&self.field, self.colors, w, cx)
                         .rounded(dp(14.))
@@ -332,9 +334,10 @@ impl ScrollableInput {
                 let cap = available
                     .map_or(cap, |h| cap.min(h - (padding + px(1.)) * 2.))
                     .max(px(1.));
+                let radius = 12.;
                 let frame = div()
                     .w_full()
-                    .rounded(dp(12.))
+                    .rounded(dp(radius))
                     .bg(if disabled {
                         theme.muted
                     } else {
@@ -352,6 +355,7 @@ impl ScrollableInput {
                     .when(theme.shadow, |s| s.shadow_xs());
                 InputLayout {
                     name: "Note text input",
+                    track: TrackStyle::Rounded(radius),
                     container: frame,
                     input: if outgoing {
                         workspace_ui::outgoing_note(&self.field).into_any_element()
@@ -374,6 +378,7 @@ impl RenderOnce for ScrollableInput {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
         let InputLayout {
             name,
+            track,
             container,
             input,
             line_height,
@@ -421,7 +426,7 @@ impl RenderOnce for ScrollableInput {
                             .child(input),
                     ),
             )
-            .child(scrollbar::area("input-scrollbar", &scroll, self.colors))
+            .child(track.scrollbar("input-scrollbar", &scroll, self.colors))
             .child(
                 canvas(
                     |_, _, _| (),

@@ -20,6 +20,29 @@ pub(super) fn comparison(files: usize) -> tempfile::TempDir {
 }
 
 #[gpui::test]
+fn saved_review_error_shows_file_reason_and_session_impact(cx: &mut gpui::TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("review.json");
+    let invalid = r#"{"split":"side"}"#;
+    fs::write(&path, invalid).unwrap();
+
+    let (view, cx) = open_profile(data.path(), None, cx);
+
+    assert!(cx.debug_bounds("Error toast 1").is_some());
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let message = &v.review_toasts(cx)[0].message;
+            assert!(message.contains("saved settings, notes, or review progress"));
+            assert!(message.contains("local saving is disabled"));
+            assert!(message.contains(path.to_str().unwrap()));
+            assert!(message.contains("expected a boolean"));
+            assert!(!v.can_save());
+        });
+    });
+    assert_eq!(fs::read_to_string(path).unwrap(), invalid);
+}
+
+#[gpui::test]
 fn refresh_shows_progress_in_the_button_and_keeps_feedback(cx: &mut gpui::TestAppContext) {
     let repo = comparison(1);
     let (_data, view, cx) = open_view(&repo, cx);
@@ -32,7 +55,7 @@ fn refresh_shows_progress_in_the_button_and_keeps_feedback(cx: &mut gpui::TestAp
         assert!(cx.update(|_, cx| matches!(view.read(cx).refresh_icon(), Symbol::Loading)));
         let spinner = cx.debug_bounds("Spinner").unwrap();
         assert!(button.contains(&spinner.center()));
-        assert!(cx.debug_bounds("Review feedback").is_none());
+        assert!(cx.debug_bounds("Error toast 1").is_none());
         release
     };
     let refresh = |cx: &mut gpui::VisualTestContext| {
@@ -268,6 +291,83 @@ fn automatic_tree_selection_centers_only_clipped_rows(cx: &mut gpui::TestAppCont
 }
 
 #[gpui::test]
+fn shortcut_hover_preserves_focus_and_clear_stops_recording(cx: &mut gpui::TestAppContext) {
+    use crate::shortcuts::Command;
+
+    const KEY: &str = "Shortcut keys Toggle Review Notes";
+    let repo = comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.state.theme = "GitHub Light".into();
+            v.set_theme(w, cx);
+            v.open_shortcuts(w, cx);
+        })
+    });
+    cx.run_until_parked();
+    advance_animation(cx, 300);
+    let row = cx.debug_bounds("Bind Toggle Review Notes").unwrap();
+    let key = cx.debug_bounds(KEY).unwrap();
+    let clear = cx.debug_bounds("Clear Toggle Review Notes").unwrap();
+    for focused in [0, 1] {
+        if focused == 1 {
+            cx.simulate_keystrokes("down");
+        }
+        for target in [
+            row.center(),
+            key.center(),
+            clear.center(),
+            point(px(1.), px(1.)),
+        ] {
+            cx.simulate_mouse_move(target, None, Default::default());
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds(KEY), Some(key));
+            cx.update(|w, cx| {
+                let panel = view.read(cx).shortcut_panel.as_ref().unwrap();
+                assert!(panel.rows[focused].is_focused(w));
+                assert!(panel.capture.is_none());
+            });
+        }
+    }
+    // Tab to Clear and back while the pointer is outside the selected row.
+    keyboard::press(cx, "tab");
+    cx.update(|w, cx| {
+        let panel = view.read(cx).shortcut_panel.as_ref().unwrap();
+        assert!(panel.rows[1].contains_focused(w, cx));
+        assert!(!panel.rows[1].is_focused(w));
+    });
+    assert_eq!(cx.debug_bounds(KEY), Some(key));
+    keyboard::press(cx, "shift-tab");
+    assert_eq!(cx.debug_bounds(KEY), Some(key));
+    cx.simulate_keystrokes("enter");
+    cx.update(|_, cx| {
+        let panel = view.read(cx).shortcut_panel.as_ref().unwrap();
+        assert_eq!(panel.capture, Some(Command::Notes));
+    });
+    cx.simulate_click(clear.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.shortcut_panel.as_ref().unwrap().capture.is_none());
+        assert!(v.state.shortcuts.hint(Command::Notes).is_empty());
+    });
+    // Now disabled, the eraser must not start recording on the enclosing row.
+    let disabled = cx.debug_bounds("Clear Toggle Review Notes").unwrap();
+    cx.simulate_click(disabled.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(
+            view.read(cx)
+                .shortcut_panel
+                .as_ref()
+                .unwrap()
+                .capture
+                .is_none()
+        );
+    });
+}
+
+#[gpui::test]
 fn find_keeps_options_inline_and_moves_above_narrow_panels(cx: &mut gpui::TestAppContext) {
     let repo = comparison(3);
     fs::write(
@@ -305,12 +405,15 @@ fn find_keeps_options_inline_and_moves_above_narrow_panels(cx: &mut gpui::TestAp
                 assert_eq!(b.size, size(px(28.), px(28.)));
                 assert!((b.center().y - field.center().y).abs() <= px(1.));
             }
-            let icon = cx.debug_bounds("Whole Word icon").unwrap();
-            assert_eq!(icon.size, size(px(16.), px(16.)));
-            assert_eq!(
-                icon.center(),
-                cx.debug_bounds("Whole Word").unwrap().center()
-            );
+            for (button, icon) in [
+                ("Match Case", "Match Case icon"),
+                ("Whole Word", "Whole Word icon"),
+                ("Regex", "Regex icon"),
+            ] {
+                let icon = cx.debug_bounds(icon).unwrap();
+                assert_eq!(icon.size, size(px(12.), px(12.)));
+                assert_eq!(icon.center(), cx.debug_bounds(button).unwrap().center());
+            }
             if above {
                 assert!(find.bottom() <= panel.top());
             } else {
@@ -483,13 +586,10 @@ fn quick_open_keeps_the_last_page_while_matching(cx: &mut gpui::TestAppContext) 
     }
 }
 
-fn triangle_ink_inset() -> f32 {
+fn icon_ink_inset(path: &str) -> f32 {
     use gpui::AssetSource;
     use resvg::{tiny_skia, usvg};
-    let asset = crate::icons::TablerAssets
-        .load("tabler/12/alert-triangle.svg")
-        .unwrap()
-        .unwrap();
+    let asset = crate::icons::TablerAssets.load(path).unwrap().unwrap();
     let tree = usvg::Tree::from_data(&asset, &Default::default()).unwrap();
     // Supersample the actual stroke-adjusted asset to measure its painted left edge.
     let mut pixels = tiny_skia::Pixmap::new(768, 768).unwrap();
@@ -506,11 +606,11 @@ fn triangle_ink_inset() -> f32 {
         .map(|(index, _)| index % 768)
         .min()
         .unwrap() as f32
-        / 64.
+        / 768.
 }
 
 #[gpui::test]
-fn find_notices_align_with_match_case_lettering_at_every_zoom(cx: &mut gpui::TestAppContext) {
+fn find_notices_align_with_match_case_icon_at_every_zoom(cx: &mut gpui::TestAppContext) {
     let repo = comparison(1);
     fs::write(
         repo.path().join("many.txt"),
@@ -524,7 +624,8 @@ fn find_notices_align_with_match_case_lettering_at_every_zoom(cx: &mut gpui::Tes
     let regex = cx.debug_bounds("Regex").unwrap();
     cx.simulate_click(regex.center(), Default::default());
     cx.run_until_parked();
-    let ink = triangle_ink_inset();
+    let triangle_inset = icon_ink_inset("tabler/12/alert-triangle.svg");
+    let case_inset = icon_ink_inset("tabler/12/letter-case.svg");
     for (query, icon, text) in [
         ("[", "Error icon", "Error text"),
         (".", "Warning icon", "Warning text"),
@@ -549,28 +650,24 @@ fn find_notices_align_with_match_case_lettering_at_every_zoom(cx: &mut gpui::Tes
         for family in crate::fonts::InterfaceFont::ALL {
             for (theme, width) in [("GitHub Light", 1220.), ("GitHub Dark", 710.)] {
                 for step in [0, -1, -1, 1, 1, 1, 1, 1, 1, 1, 1] {
-                    let (zoom, letter) = cx.update(|w, cx| {
+                    let zoom = cx.update(|w, cx| {
                         view.update(cx, |v, cx| {
                             v.state.theme = theme.into();
                             v.state.interface_font = family;
                             v.set_theme(w, cx);
                             v.change_zoom(step, w, cx);
-                            let zoom = v.state.zoom;
-                            let system = w.text_system();
-                            let face =
-                                system.resolve_font(&gpui::font(v.state.interface_font.family()));
-                            let letter =
-                                system.typographic_bounds(face, zoom.px(12.), 'A').unwrap();
-                            (zoom, letter)
+                            v.state.zoom
                         })
                     });
                     cx.simulate_resize(size(zoom.px(width), zoom.px(760.)));
                     cx.run_until_parked();
                     let icon = cx.debug_bounds(icon).unwrap();
                     let text = cx.debug_bounds(text).unwrap();
-                    let label = cx.debug_bounds("Match Case label").unwrap();
-                    let visible_start = label.left() + letter.left();
-                    let painted_left = icon.left() + icon.size.width * (ink / 12.)
+                    let options = cx.debug_bounds("Find options").unwrap();
+                    assert!((text.top() - options.bottom()).abs() <= px(1.));
+                    let case_icon = cx.debug_bounds("Match Case icon").unwrap();
+                    let visible_start = case_icon.left() + case_icon.size.width * case_inset;
+                    let painted_left = icon.left() + icon.size.width * triangle_inset
                         - zoom.px(crate::interface::find_ui::TRIANGLE_INSET);
                     assert!(
                         (painted_left - visible_start).abs() <= px(1.),
@@ -818,6 +915,344 @@ fn find_seeds_only_from_selected_code_in_both_views(cx: &mut gpui::TestAppContex
 }
 
 #[gpui::test]
+fn invalid_repository_toast_persists_until_dismissed_and_can_recur(cx: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (_data, view, cx) = open_view(&directory, cx);
+    advance_animation(cx, 12_000);
+    let reason = cx.update(|_, cx| view.read(cx).error.clone());
+    assert!(!reason.is_empty());
+    assert!(cx.debug_bounds("Couldn’t load comparison").is_some());
+    assert!(cx.debug_bounds("Choose repository").is_some());
+    let close = cx.debug_bounds("Dismiss toast 1").unwrap();
+    assert!(
+        cx.debug_bounds("Error toast 1")
+            .unwrap()
+            .contains(&close.center())
+    );
+    assert!(cx.debug_bounds("Error text").unwrap().right() <= close.left());
+    cx.simulate_click(close.center(), Default::default());
+    advance_animation(cx, 300);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.error, reason);
+        assert!(v.toasts.ids().is_empty());
+    });
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [2]);
+}
+
+#[gpui::test]
+fn save_and_editor_errors_stack_independently_of_success(cx: &mut gpui::TestAppContext) {
+    let repo = comparison(1);
+    let (data, view, cx) = open_view(&repo, cx);
+    let path = data.path().join("review.json");
+    fs::rename(&path, data.path().join("original.json")).unwrap();
+    fs::create_dir(&path).unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.save();
+            assert!(v.error.contains("Could not save"));
+            v.state.editor = "Unknown".into();
+            v.open_file(0, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.error.contains("Unknown editor"), "{}", v.error);
+            v.open_file(0, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [1, 2]);
+    for theme in ["GitHub Light", "GitHub Dark"] {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.state.theme = theme.into();
+                v.set_theme(w, cx);
+                v.success("Opened in VS Code", cx);
+            })
+        });
+        cx.run_until_parked();
+        advance_animation(cx, 3999);
+        let icon = cx.debug_bounds("Success icon").unwrap();
+        let text = cx.debug_bounds("Success text").unwrap();
+        assert!((text.left() - icon.right() - px(8.)).abs() <= px(1.));
+        assert!((text.top() + px(9.) - icon.center().y).abs() <= px(1.));
+        assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids().len()), 3);
+        advance_animation(cx, 1);
+        advance_animation(cx, 300);
+        assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [1, 2]);
+    }
+    let close = cx.debug_bounds("Dismiss toast 1").unwrap();
+    cx.simulate_click(close.center(), Default::default());
+    advance_animation(cx, 300);
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [2]);
+}
+
+#[gpui::test]
+fn timed_toasts_can_be_dismissed_independently(cx: &mut gpui::TestAppContext) {
+    let repo = comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.warn("Retry", cx);
+            v.success("Copied", cx);
+            v.show_definition_notice(cx);
+        })
+    });
+    cx.run_until_parked();
+    advance_animation(cx, 300);
+    for (selector, remaining) in [
+        ("Dismiss toast 2", &[1, 3][..]),
+        ("Dismiss toast 3", &[1][..]),
+        ("Dismiss toast 1", &[][..]),
+    ] {
+        let close = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(close.center(), Default::default());
+        cx.run_until_parked();
+        advance_animation(cx, 300);
+        assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), remaining);
+    }
+}
+
+#[gpui::test]
+fn toast_padding_pauses_expiry_and_protects_the_row_through_exit(cx: &mut gpui::TestAppContext) {
+    let repo = comparison(36);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.warn("Cannot load", cx)));
+    cx.run_until_parked();
+    advance_animation(cx, 300);
+    let card = cx.debug_bounds("Warning toast 1").unwrap();
+    let padding = point(px(100.), card.top() + px(5.));
+    let active = cx.update(|_, cx| view.read(cx).active_file);
+    cx.simulate_mouse_move(padding, None, Default::default());
+    cx.run_until_parked();
+    advance_animation(cx, 8500);
+    assert_eq!(cx.debug_bounds("Warning toast 1"), Some(card));
+    cx.simulate_click(padding, Default::default());
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).active_file), active);
+    let close = cx.debug_bounds("Dismiss toast 1").unwrap();
+    cx.simulate_click(close.center(), Default::default());
+    advance_animation(cx, 40);
+    let exiting = cx.debug_bounds("Warning toast 1").unwrap();
+    assert!(cx.update(|_, cx| view.update(cx, |v, cx| v.review_toasts(cx)[0].exiting)));
+    cx.simulate_click(point(px(100.), exiting.top() + px(5.)), Default::default());
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| view.read(cx).active_file), active);
+    advance_animation(cx, 300);
+    assert!(cx.update(|_, cx| view.read(cx).toasts.ids().is_empty()));
+    cx.simulate_click(padding, Default::default());
+    cx.run_until_parked();
+    assert_ne!(cx.update(|_, cx| view.read(cx).active_file), active);
+}
+
+#[gpui::test]
+fn toast_padding_and_dismiss_button_scale_with_zoom(cx: &mut gpui::TestAppContext) {
+    let (_data, view, cx) = open_view(&Path::new(""), cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.animations.floating = false;
+            v.report_error("Could not open this repository. ".repeat(4));
+            v.success("Opened in VS Code", cx);
+        })
+    });
+    for step in [0, -1, 1, 1, 1] {
+        let zoom = cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.change_zoom(step, w, cx);
+                v.state.zoom
+            })
+        });
+        cx.run_until_parked();
+        let check = |actual: gpui::Pixels, expected| {
+            assert!(
+                (actual - zoom.px(expected)).abs() <= px(1.),
+                "{actual:?} vs {expected} at {zoom:?}"
+            );
+        };
+        for (selector, icon, text, close, glyph) in [
+            (
+                "Error toast 1",
+                "Error icon",
+                "Error text",
+                "Dismiss toast 1",
+                "Dismiss icon 1",
+            ),
+            (
+                "Success toast 2",
+                "Success icon",
+                "Success text",
+                "Dismiss toast 2",
+                "Dismiss icon 2",
+            ),
+        ] {
+            let card = cx.debug_bounds(selector).unwrap();
+            let icon = cx.debug_bounds(icon).unwrap();
+            let text = cx.debug_bounds(text).unwrap();
+            check(card.left(), 16.);
+            check(icon.left() - card.left(), 16.);
+            check(text.top() - card.top(), 12.);
+            check(card.bottom() - text.bottom(), 12.);
+            if selector == "Success toast 2" {
+                check(card.size.height, 42.);
+            } else {
+                assert!(text.size.height > zoom.px(18.));
+            }
+            let close = cx.debug_bounds(close).unwrap();
+            let glyph = cx.debug_bounds(glyph).unwrap();
+            check(card.right() - close.right(), 12.);
+            check(card.right() - glyph.right(), 16.);
+            check(close.center().y - text.top(), 9.);
+            check(close.left() - text.right(), 4.);
+            for side in [close.size.width, close.size.height] {
+                check(side, 20.);
+            }
+            for side in [glyph.size.width, glyph.size.height] {
+                check(side, 12.);
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn toast_stays_at_window_edge_and_clears_blame_only_when_needed(cx: &mut gpui::TestAppContext) {
+    let repo = comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.animations.floating = false;
+            v.report_error("Could not refresh".into());
+            v.blame_line(0, Side::Source, 1, cx);
+        })
+    });
+    cx.run_until_parked();
+    let toast = |cx: &mut gpui::VisualTestContext| cx.debug_bounds("Error toast 1").unwrap();
+    let initial = toast(cx);
+    assert_eq!(initial.left(), px(16.));
+    assert_eq!(initial.bottom(), px(884.));
+    assert!(initial.right() < cx.debug_bounds("Line blame").unwrap().left());
+
+    for page in [Page::Notes, Page::Settings, Page::Review] {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.toggle_sidebar(w, cx);
+                if page == Page::Review {
+                    v.close_panel(w, cx);
+                } else {
+                    v.open_panel(page, w, cx);
+                }
+            })
+        });
+        advance_animation(cx, 150);
+        assert_eq!(toast(cx), initial);
+        advance_animation(cx, 300);
+        assert_eq!(toast(cx), initial);
+    }
+
+    for step in [0, 1, 1] {
+        let zoom = cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.change_zoom(step, w, cx);
+                v.state.zoom
+            })
+        });
+        for width in [430., 1220.] {
+            cx.simulate_resize(size(px(width), px(680.)));
+            cx.run_until_parked();
+            let card = toast(cx);
+            let pill = cx.debug_bounds("Diff attribution").unwrap();
+            assert!((card.left() - zoom.px(16.)).abs() <= px(1.));
+            if width == 430. {
+                assert!(card.right() > pill.left());
+                assert!((pill.top() - card.bottom() - zoom.px(8.)).abs() <= px(1.));
+            } else {
+                assert!(card.right() < pill.left());
+                assert!((px(680.) - card.bottom() - zoom.px(16.)).abs() <= px(1.));
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn editor_prompt_stays_on_the_right_and_toasts_clear_its_buttons(cx: &mut gpui::TestAppContext) {
+    let repo = comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.animations.floating = false;
+            v.editor_warning = Some((
+                crate::editor::Mismatch {
+                    local: "local.rs".into(),
+                    snapshot: "snapshot.rs".into(),
+                },
+                1,
+            ));
+            v.warn("Retry", cx);
+        })
+    });
+    for width in [1220., 480.] {
+        cx.simulate_resize(size(px(width), px(680.)));
+        cx.run_until_parked();
+        let prompt = cx.debug_bounds("Editor prompt").unwrap();
+        let toast = cx.debug_bounds("Warning toast 1").unwrap();
+        assert_eq!(prompt.right(), px(width - 16.));
+        assert_eq!(toast.left(), px(16.));
+        if width == 1220. {
+            assert!(toast.right() < prompt.left());
+            assert_eq!(toast.bottom(), prompt.bottom());
+        } else {
+            assert_eq!(toast.bottom() + px(8.), prompt.top());
+        }
+    }
+    let cancel = cx.debug_bounds("Cancel").unwrap().center();
+    cx.simulate_click(cancel, Default::default());
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).editor_warning.is_none()));
+    assert_eq!(
+        cx.debug_bounds("Warning toast 1").unwrap().bottom(),
+        px(664.)
+    );
+}
+
+#[gpui::test]
+fn tall_toast_stack_scrolls_to_every_close_button(cx: &mut gpui::TestAppContext) {
+    let (_data, view, cx) = open_view(&Path::new(""), cx);
+    cx.simulate_resize(size(px(900.), px(320.)));
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.change_zoom(1, w, cx);
+            v.report_error("Git could not load the requested branch. ".repeat(45));
+            v.report_error("Another failure".into());
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    advance_animation(cx, 300);
+    let newer = cx.debug_bounds("Dismiss toast 2").unwrap();
+    assert!(newer.bottom() < px(320.));
+    let earlier = cx.debug_bounds("Dismiss toast 1").unwrap();
+    assert!(earlier.top() < px(0.));
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: point(newer.center().x, px(160.)),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(5000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let older = cx.debug_bounds("Dismiss toast 1").unwrap();
+    assert!(
+        older.top() > px(0.) && older.bottom() < px(320.),
+        "{older:?}"
+    );
+    cx.simulate_click(older.center(), Default::default());
+    advance_animation(cx, 300);
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [2]);
+    assert_eq!(cx.debug_bounds("Dismiss toast 2"), Some(newer));
+}
+
+#[gpui::test]
 fn upper_warning_exits_within_its_slot_while_lower_one_is_paused(cx: &mut gpui::TestAppContext) {
     let repo = comparison(1);
     let (_, view, cx) = open_view(&repo, cx);
@@ -840,7 +1275,7 @@ fn upper_warning_exits_within_its_slot_while_lower_one_is_paused(cx: &mut gpui::
     assert!(top > first.top() && top < first.bottom());
     assert_eq!(cx.debug_bounds("Warning toast 2"), Some(second));
     advance_animation(cx, 150);
-    assert_eq!(cx.update(|_, cx| view.read(cx).warnings.ids()), [2]);
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [2]);
     cx.simulate_mouse_move(point(px(1.), px(1.)), None, Default::default());
     cx.run_until_parked();
     cx.update(|_, cx| {
@@ -855,7 +1290,7 @@ fn upper_warning_exits_within_its_slot_while_lower_one_is_paused(cx: &mut gpui::
         second.bottom()
     );
     advance_animation(cx, 8000);
-    assert!(cx.update(|_, cx| view.read(cx).warnings.ids().is_empty()));
+    assert!(cx.update(|_, cx| view.read(cx).toasts.ids().is_empty()));
 }
 
 #[gpui::test]
@@ -872,7 +1307,7 @@ fn simultaneous_exits_keep_only_the_last_toast_moving_offscreen(cx: &mut gpui::T
     cx.run_until_parked();
     advance_animation(cx, 300);
     let lower = cx.debug_bounds("Warning toast 2").unwrap();
-    assert_eq!(cx.update(|_, cx| view.read(cx).warnings.ids()), [1, 2]);
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [1, 2]);
     advance_animation(cx, 7700);
     advance_animation(cx, 150);
     let first = cx.debug_bounds("Warning toast 1").unwrap();
@@ -880,7 +1315,7 @@ fn simultaneous_exits_keep_only_the_last_toast_moving_offscreen(cx: &mut gpui::T
     assert!(first.top() < lower.bottom() && second.top() > lower.bottom());
     assert_eq!(second.size, lower.size);
     advance_animation(cx, 150);
-    assert!(cx.update(|_, cx| view.read(cx).warnings.ids().is_empty()));
+    assert!(cx.update(|_, cx| view.read(cx).toasts.ids().is_empty()));
 }
 
 #[gpui::test]
@@ -916,7 +1351,7 @@ fn duplicate_warning_refreshes_pauses_and_reverses(cx: &mut gpui::TestAppContext
     assert_eq!(card(cx), exiting);
     advance_animation(cx, 300);
     assert_eq!(card(cx), full);
-    assert_eq!(cx.update(|_, cx| view.read(cx).warnings.ids()), [1]);
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [1]);
 }
 
 #[gpui::test]
@@ -1053,7 +1488,7 @@ fn missing_server_notices_queue_pause_and_reveal_settings(cx: &mut gpui::TestApp
     assert_eq!(start.left(), end.left());
     assert_eq!(middle.left(), end.left());
     assert_eq!(end.bottom(), px(884.));
-    assert_eq!(end.right(), px(1204.));
+    assert_eq!(end.left(), px(16.));
     let expected = start.top() + (end.top() - start.top()) * 0.9506;
     assert!((middle.top() - expected).abs() <= px(1.));
     let notice = cx.debug_bounds("Missing language server").unwrap();
@@ -1137,6 +1572,39 @@ fn missing_server_notices_queue_pause_and_reveal_settings(cx: &mut gpui::TestApp
 }
 
 #[gpui::test]
+fn dismissing_a_server_toast_advances_the_queue_without_opening_settings(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::lsp::LanguageAdapter::{Kotlin, Python};
+    let repo = comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    for adapter in [Python, Kotlin] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.server_ready(adapter, cx);
+            })
+        });
+        cx.run_until_parked();
+    }
+    for adapter in [Python, Kotlin] {
+        advance_animation(cx, 300);
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).server_notices.current()),
+            Some(adapter)
+        );
+        let close = cx.debug_bounds("Dismiss server toast").unwrap();
+        cx.simulate_click(close.center(), Default::default());
+        cx.run_until_parked();
+        advance_animation(cx, 300);
+        assert!(cx.update(|_, cx| view.read(cx).page == Page::Review));
+    }
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).server_notices.current()),
+        None
+    );
+}
+
+#[gpui::test]
 fn server_toast_fits_narrow_windows_without_motion(cx: &mut gpui::TestAppContext) {
     let repo = comparison(1);
     let (_data, view, cx) = open_view(&repo, cx);
@@ -1160,12 +1628,17 @@ fn server_toast_fits_narrow_windows_without_motion(cx: &mut gpui::TestAppContext
             });
             cx.run_until_parked();
             let toast = cx.debug_bounds("Server toast").unwrap();
+            let close = cx.debug_bounds("Dismiss server toast").unwrap();
             let button = cx.debug_bounds("Open Settings").unwrap();
             let message = cx.debug_bounds("Warning text").unwrap();
             assert!(toast.left() >= px(0.) && toast.top() >= px(0.), "{toast:?}");
             assert!((toast.bottom() + zoom.px(16.) - px(680.)).abs() <= px(1.));
+            assert!((message.top() - toast.top() - zoom.px(12.)).abs() <= px(1.));
+            assert!((toast.bottom() - button.bottom() - zoom.px(12.)).abs() <= px(1.));
             assert!(message.bottom() <= button.top() && button.bottom() <= toast.bottom());
-            assert!(message.right() <= toast.right() && button.right() <= toast.right());
+            assert!((toast.right() - close.right() - zoom.px(12.)).abs() <= px(1.));
+            assert!((close.left() - message.right() - zoom.px(4.)).abs() <= px(1.));
+            assert!(button.right() <= toast.right());
             assert!((button.size.height - zoom.px(32.)).abs() <= px(1.));
         }
     }
@@ -1230,7 +1703,7 @@ fn server_toast_reverses_in_place_and_stops_accepting_clicks(cx: &mut gpui::Test
 }
 
 #[gpui::test]
-fn definition_warnings_share_a_three_second_pill(cx: &mut gpui::TestAppContext) {
+fn definition_warnings_share_a_three_second_toast(cx: &mut gpui::TestAppContext) {
     use crate::lsp::LanguageAdapter::Python;
     let repo = comparison(1);
     let (_data, view, cx) = open_view(&repo, cx);
@@ -1267,19 +1740,22 @@ fn definition_warnings_share_a_three_second_pill(cx: &mut gpui::TestAppContext) 
                 })
             });
             advance_animation(cx, 2999);
-            let pill = cx.debug_bounds("Definition notice").unwrap();
-            assert_eq!(initial.right(), pill.right());
-            assert_eq!(initial.bottom(), pill.bottom());
+            let toast = cx.debug_bounds("Definition notice").unwrap();
+            assert_eq!(initial.right(), toast.right());
+            assert_eq!(initial.bottom(), toast.bottom());
             assert!(cx.debug_bounds("Warning icon").is_some());
+            if files {
+                assert!(toast.right() < cx.debug_bounds("File attribution").unwrap().left());
+            }
             cx.update(|_, cx| {
                 let v = view.read(cx);
                 assert_eq!(v.server_notices.current(), None);
-                let message = &v.definition_notice.as_ref().unwrap().message;
+                let message = v.toasts.definition().unwrap();
                 assert_eq!(message.contains("Python"), server);
-                assert!(v.attribution(v.mode()).1.is_some());
+                assert_eq!(v.toasts.ids().len(), 1);
             });
             advance_animation(cx, 1);
-            assert!(cx.update(|_, cx| view.read(cx).definition_notice.is_none()));
+            assert!(cx.update(|_, cx| view.read(cx).toasts.definition().is_none()));
             if files {
                 assert!(cx.debug_bounds("File attribution").is_some());
             }
@@ -1298,7 +1774,7 @@ fn picker_comparison() -> tempfile::TempDir {
 }
 
 #[gpui::test]
-fn picker_end_gaps_scroll_with_the_rows(cx: &mut gpui::TestAppContext) {
+fn picker_rows_start_at_the_field_and_keep_bottom_padding(cx: &mut gpui::TestAppContext) {
     use crate::navigation::{PickerKind, RefSide};
     use gpui::MouseButton;
     let repo = picker_comparison();
@@ -1372,8 +1848,8 @@ fn picker_end_gaps_scroll_with_the_rows(cx: &mut gpui::TestAppContext) {
                     viewport.top(),
                     cx.debug_bounds("Picker search").unwrap().bottom()
                 );
-                assert!((row.top() - viewport.top() - gap).abs() <= px(1.));
-                let extent = row.size.height * count + gap * 2.;
+                assert!((row.top() - viewport.top()).abs() <= px(1.));
+                let extent = row.size.height * count + gap;
                 assert!(
                     (scroll.max_offset().height + viewport.size.height - extent).abs() <= px(1.)
                 );
@@ -1406,8 +1882,18 @@ fn picker_end_gaps_scroll_with_the_rows(cx: &mut gpui::TestAppContext) {
             viewport.bottom() - px(8.)
         );
 
+        for (key, edge) in [
+            ("up", px(0.)),
+            ("down", scroll.max_offset().height),
+            ("up", px(0.)),
+        ] {
+            for _ in 0..count {
+                cx.simulate_keystrokes(key);
+            }
+            cx.run_until_parked();
+            assert_eq!(-scroll.offset().y, edge);
+        }
         // At the top, the first eight pixels of row nine are already interactive.
-        wheel(cx, scroll.max_offset().height);
         let partial = cx.debug_bounds(ninth).unwrap();
         assert_eq!(partial.top(), viewport.bottom() - px(8.));
         cx.simulate_click(
@@ -1417,6 +1903,33 @@ fn picker_end_gaps_scroll_with_the_rows(cx: &mut gpui::TestAppContext) {
         cx.run_until_parked();
         assert!(cx.update(|_, cx| view.read(cx).picker.is_none()));
     }
+}
+
+#[gpui::test]
+fn branch_warning_keeps_one_gap_before_results(cx: &mut gpui::TestAppContext) {
+    use crate::navigation::{PickerKind, RefSide};
+    let repo = comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.pick_revision(PickerKind::Branch(RefSide::Source), w, cx);
+        })
+    });
+    cx.run_until_parked();
+    advance_animation(cx, 300);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.picker.as_mut().unwrap().branch_warning = Some("Remote unavailable".into());
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let field = cx.debug_bounds("Picker search").unwrap();
+    let warning = cx.debug_bounds("Warning text").unwrap();
+    let viewport = cx.debug_bounds("Picker viewport").unwrap();
+    assert_eq!(warning.top(), field.bottom());
+    assert_eq!(viewport.top() - warning.bottom(), px(8.));
+    assert_eq!(cx.debug_bounds("ref-0").unwrap().top(), viewport.top());
 }
 
 #[test]
@@ -1430,8 +1943,8 @@ fn picker_keeps_a_distant_pinned_commit_centered_during_entry() {
         let layout = PickerLayout {
             notice_height: px(0.),
             row_height: px(60.) * scale,
-            gap: px(8.) * scale,
-            viewport: px(496.) * scale,
+            bottom_padding: px(8.) * scale,
+            viewport: px(488.) * scale,
         };
         let rows = picker.prepare_viewport(layout);
         assert_eq!(rows, 9_496..9_505);

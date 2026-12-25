@@ -1,4 +1,4 @@
-use super::picker_text::{MessageStyle, PickerText};
+use super::picker_text::PickerText;
 use super::*;
 
 impl Viewer {
@@ -32,7 +32,7 @@ impl Viewer {
         let width = zoom.px(600.).min(w.viewport_size().width - zoom.px(16.));
         let text = PickerText::new(self, scale, w);
         let message = error.map(|message| {
-            let (body, height) = text.message(message, MessageStyle::InlineError, width, p, w);
+            let (body, height) = text.message(message, Some(Severity::Error), width, p, w);
             body.debug_selector(|| "Group name error".into())
                 .h(height * scale)
                 .flex_shrink_0()
@@ -54,7 +54,7 @@ impl Viewer {
             .rounded_t(dp(24.))
             .rounded_b(dp(if error.is_some() { 0. } else { 24. }));
         let submit = if name.trim().is_empty() {
-            button_frame("group-submit").child(Symbol::Check.icon_at(p.dim, 16))
+            button_frame("group-submit").child(disabled_style::icon(Symbol::Check, p))
         } else {
             let submit = self.group_action(Self::confirm_group);
             control("group-submit", false, p)

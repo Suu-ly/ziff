@@ -11,15 +11,6 @@ enum Target {
     Document(ListState),
 }
 
-pub(super) fn area(id: &'static str, handle: &ScrollHandle, p: Palette) -> impl IntoElement {
-    overlay(
-        id.into(),
-        Target::Container(handle.clone()),
-        Placement::Edge,
-        p,
-    )
-}
-
 const THUMB_WIDTH: f32 = 6.;
 const HIT_MARGIN: f32 = 3.;
 const HIT_WIDTH: f32 = THUMB_WIDTH + HIT_MARGIN * 2.;
@@ -27,9 +18,30 @@ const EDGE_INSET: f32 = 1.;
 pub(super) const SIDEBAR_GUTTER: f32 = THUMB_WIDTH + 2. * EDGE_INSET;
 
 #[derive(Clone, Copy)]
-enum Placement {
-    Edge,
-    DiffGutter,
+pub(super) enum TrackStyle {
+    Flush,
+    RoundedBottom(f32),
+    Rounded(f32),
+    DiffGutter { window_edge: Pixels },
+}
+
+impl TrackStyle {
+    pub(super) fn scrollbar(
+        self,
+        id: &'static str,
+        handle: &ScrollHandle,
+        p: Palette,
+    ) -> impl IntoElement {
+        overlay(id.into(), Target::Container(handle.clone()), self, p)
+    }
+
+    fn insets(self, scale: f32) -> (Pixels, Pixels) {
+        match self {
+            Self::Flush | Self::DiffGutter { .. } => (px(0.), px(0.)),
+            Self::RoundedBottom(radius) => (px(0.), px(radius) * scale),
+            Self::Rounded(radius) => (px(radius) * scale, px(radius) * scale),
+        }
+    }
 }
 
 // Anchor the thumb at the divider. Only the wider drag target extends into row padding.
@@ -41,23 +53,32 @@ pub(super) fn sidebar(id: &'static str, handle: &ScrollHandle, p: Palette) -> Di
         .right(dp(-SIDEBAR_GUTTER))
         .w(dp(SIDEBAR_GUTTER))
         .debug_selector(move || id.into())
-        .child(area(id, handle, p))
+        .child(TrackStyle::Flush.scrollbar(id, handle, p))
 }
 
 pub(super) fn document(id: impl Into<ElementId>, list: &ListState, p: Palette) -> impl IntoElement {
     overlay(
         id.into(),
         Target::Document(list.clone()),
-        Placement::Edge,
+        TrackStyle::RoundedBottom(CARD_RADIUS),
         p,
     )
 }
 
-pub(super) fn diff_gutter(list: &ListState, p: Palette) -> impl IntoElement {
+pub(super) fn diff_gutter(list: &ListState, p: Palette, w: &Window) -> impl IntoElement {
+    // AppKit draws the window frame over the outermost point of the content.
+    // Its thickness is independent of the viewer's zoom.
+    let frame = if cfg!(target_os = "macos") && !w.is_fullscreen() {
+        px(1.)
+    } else {
+        px(0.)
+    };
     overlay(
         "diff-bar".into(),
         Target::Document(list.clone()),
-        Placement::DiffGutter,
+        TrackStyle::DiffGutter {
+            window_edge: w.viewport_size().width - frame,
+        },
         p,
     )
 }
@@ -245,33 +266,45 @@ struct Track {
 }
 
 impl Track {
-    fn new(bounds: Bounds<Pixels>, extent: Extent, scale: f32, placement: Placement) -> Self {
-        let inset = px(HIT_MARGIN) * scale;
-        let top = bounds.top() + inset;
+    fn new(bounds: Bounds<Pixels>, extent: Extent, scale: f32, style: TrackStyle) -> Option<Self> {
+        let margin = px(HIT_MARGIN) * scale;
+        let (top_inset, bottom_inset) = style.insets(scale);
+        let top = bounds.top() + top_inset;
+        let length = bounds.size.height - top_inset - bottom_inset;
         let width = px(THUMB_WIDTH) * scale;
-        let length = (bounds.size.height - inset * 2.).max(px(1.));
+        if length <= width {
+            return None;
+        }
         let height = (length * extent.visible).max((px(30.) * scale).min(length * 0.75));
         let travel = length - height;
-        let right = match placement {
-            Placement::Edge => px(EDGE_INSET) * scale,
-            Placement::DiffGutter => inset,
+        let (left, hit_width) = match style {
+            // Edge scrollbars extend their drag target inward over row padding.
+            TrackStyle::Rounded(_) | TrackStyle::RoundedBottom(_) | TrackStyle::Flush => (
+                bounds.right() - width - px(EDGE_INSET) * scale,
+                px(HIT_WIDTH) * scale,
+            ),
+            TrackStyle::DiffGutter { window_edge } => {
+                let right = bounds.right().min(window_edge);
+                ((bounds.left() + right - width) * 0.5, bounds.size.width)
+            }
         };
-        let origin = point(
-            bounds.right() - width - right,
-            top + travel * extent.position,
+        let origin = point(left, top + travel * extent.position);
+        let hit = Bounds::from_corners(
+            point(
+                bounds.right() - hit_width,
+                (origin.y - margin).max(bounds.top()),
+            ),
+            point(
+                bounds.right(),
+                (origin.y + height + margin).min(bounds.bottom()),
+            ),
         );
-        // The hitbox extends inward, including when the sidebar gutter is narrower.
-        let hit_width = px(HIT_WIDTH) * scale;
-        let hit = Bounds::new(
-            point(bounds.right() - hit_width, origin.y - inset),
-            size(hit_width, height + inset * 2.),
-        );
-        Self {
+        Some(Self {
             top,
             travel,
             thumb: Bounds::new(origin, size(width, height)),
             hit,
-        }
+        })
     }
 
     fn position(self, y: Pixels, grab: f32) -> f32 {
@@ -290,13 +323,13 @@ impl Thumb {
         bounds: Bounds<Pixels>,
         state: State,
         target: &Target,
-        placement: Placement,
+        style: TrackStyle,
         w: &mut Window,
     ) -> Option<Self> {
         // Keep the thumb size stable while new, potentially wrapped rows come into view.
         let extent = state.drag.map(|d| d.extent).or_else(|| target.extent())?;
         let scale = w.rem_size() / px(16.);
-        let track = Track::new(bounds, extent, scale, placement);
+        let track = Track::new(bounds, extent, scale, style)?;
         let hit = w.insert_hitbox(track.hit, HitboxBehavior::BlockMouseExceptScroll);
         Some(Self { track, extent, hit })
     }
@@ -340,7 +373,7 @@ impl Thumb {
     }
 }
 
-fn overlay(id: ElementId, target: Target, placement: Placement, p: Palette) -> impl IntoElement {
+fn overlay(id: ElementId, target: Target, style: TrackStyle, p: Palette) -> impl IntoElement {
     canvas(
         move |bounds, w, cx| {
             let state = w.use_keyed_state(id, cx, |_, _| Rc::new(Cell::new(State::default())));
@@ -358,7 +391,7 @@ fn overlay(id: ElementId, target: Target, placement: Placement, p: Palette) -> i
             if opacity <= 0. {
                 return None;
             }
-            let Some(thumb) = Thumb::layout(bounds, current, &target, placement, w) else {
+            let Some(thumb) = Thumb::layout(bounds, current, &target, style, w) else {
                 state.set(State {
                     offset: Some(offset),
                     ..Default::default()
@@ -428,7 +461,10 @@ fn track_pointer(state: Rc<Cell<State>>, target: Target, track: Track, w: &mut W
 
 #[cfg(test)]
 mod tests {
-    use super::{Bounds, Drag, Extent, Instant, Placement, State, Track, point, px, size};
+    use super::{
+        Bounds, CARD_RADIUS, Drag, Extent, Instant, POPUP_RADIUS, State, Track, TrackStyle, point,
+        px, size,
+    };
     use std::time::Duration;
 
     #[test]
@@ -487,7 +523,11 @@ mod tests {
                 point(px(8.), px(10.)),
                 size(px(380.) * scale, px(300.) * scale),
             );
-            let gutter = Bounds::new(panel.origin, size(px(12.) * scale, panel.size.height));
+            // Layout snaps the gutter edges to device pixels at fractional zoom.
+            let gutter = Bounds::new(
+                panel.origin,
+                size((px(12.) * scale).round(), panel.size.height),
+            );
             let sidebar = Bounds::new(
                 panel.origin,
                 size(px(super::SIDEBAR_GUTTER) * scale, panel.size.height),
@@ -495,7 +535,7 @@ mod tests {
             for offset in [0., 400., 800.] {
                 let extent = Extent::new(offset, 200., 1000.).unwrap();
                 for bounds in [panel, sidebar] {
-                    let track = Track::new(bounds, extent, scale, Placement::Edge);
+                    let track = Track::new(bounds, extent, scale, TrackStyle::Flush).unwrap();
                     near(track.thumb.size.width, px(6.) * scale);
                     near(bounds.right() - track.thumb.right(), px(1.) * scale);
                     near(
@@ -504,15 +544,90 @@ mod tests {
                     );
                     near(track.hit.right(), bounds.right());
                     near(track.hit.size.width, px(12.) * scale);
-                    near(track.top - bounds.top(), px(3.) * scale);
+                    near(track.top, bounds.top());
                 }
-                let diff = Track::new(gutter, extent, scale, Placement::DiffGutter);
-                near(diff.thumb.center().x, gutter.center().x);
-                near(diff.thumb.size.width, px(6.) * scale);
-                near(diff.hit.left(), gutter.left());
-                near(diff.hit.right(), gutter.right());
+                for (window_edge, visible_right) in [
+                    (gutter.right() - px(1.), gutter.right() - px(1.)), // windowed
+                    (gutter.right(), gutter.right()),                   // full screen
+                    (panel.right(), gutter.right()),                    // docked panel
+                ] {
+                    let style = TrackStyle::DiffGutter { window_edge };
+                    let diff = Track::new(gutter, extent, scale, style).unwrap();
+                    near(
+                        diff.thumb.left() - gutter.left(),
+                        visible_right - diff.thumb.right(),
+                    );
+                    near(diff.thumb.size.width, px(6.) * scale);
+                    near(diff.hit.left(), gutter.left());
+                    near(diff.hit.right(), gutter.right());
+                }
             }
         }
+    }
+
+    #[test]
+    fn flush_thumbs_and_drag_targets_reach_both_edges() {
+        for scale in [0.75, 0.85, 1., 1.25, 2.] {
+            let bounds = Bounds::new(
+                point(px(8.), px(50.)),
+                size(px(super::SIDEBAR_GUTTER) * scale, px(237.)),
+            );
+            let track = |offset| {
+                let extent = Extent::new(offset, 237., 637.).unwrap();
+                Track::new(bounds, extent, scale, TrackStyle::Flush).unwrap()
+            };
+            let start = track(0.);
+            let end = track(400.);
+            assert_eq!(start.thumb.top(), bounds.top());
+            assert_eq!(start.hit.top(), bounds.top());
+            assert!((end.thumb.bottom() - bounds.bottom()).abs() < px(0.001));
+            assert_eq!(end.hit.bottom(), bounds.bottom());
+            assert_eq!(start.position(bounds.top(), 0.), 0.);
+            assert_eq!(start.position(bounds.bottom(), 1.), 1.);
+        }
+    }
+
+    #[test]
+    fn tracks_leave_only_the_clearance_required_by_each_corner() {
+        let bounds = Bounds::new(point(px(8.), px(50.)), size(px(380.), px(300.)));
+        for scale in [0.75, 0.97, 1., 1.25, 2.] {
+            for (style, top, bottom) in [
+                (
+                    TrackStyle::DiffGutter {
+                        window_edge: bounds.right(),
+                    },
+                    0.,
+                    0.,
+                ),
+                (TrackStyle::RoundedBottom(CARD_RADIUS), 0., CARD_RADIUS),
+                (TrackStyle::RoundedBottom(POPUP_RADIUS), 0., POPUP_RADIUS),
+                (TrackStyle::Rounded(12.), 12., 12.),
+                (TrackStyle::Rounded(16.), 16., 16.),
+                (
+                    TrackStyle::Rounded(POPUP_RADIUS),
+                    POPUP_RADIUS,
+                    POPUP_RADIUS,
+                ),
+            ] {
+                let track = |offset| {
+                    let extent = Extent::new(offset, 200., 1000.).unwrap();
+                    Track::new(bounds, extent, scale, style).unwrap()
+                };
+                let start = track(0.);
+                let end = track(800.);
+                assert_eq!(start.thumb.top(), bounds.top() + px(top) * scale);
+                let limit = bounds.bottom() - px(bottom) * scale;
+                assert!((end.thumb.bottom() - limit).abs() < px(0.001));
+                assert!((start.position(end.thumb.center().y, 0.5) - 1.).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_panels_do_not_paint_a_thumb_across_the_corners() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(120.), px(22.)));
+        let extent = Extent::new(0., 22., 100.).unwrap();
+        assert!(Track::new(bounds, extent, 1., TrackStyle::Rounded(12.)).is_none());
     }
 
     #[test]
@@ -524,8 +639,9 @@ mod tests {
                 bounds,
                 Extent::new(49995., 10., 100000.).unwrap(),
                 1.,
-                Placement::Edge,
-            );
+                TrackStyle::Flush,
+            )
+            .unwrap();
             assert_eq!(track.position(bounds.top(), 0.5), 0.);
             assert!((track.position(bounds.center().y, 0.5) - 0.5).abs() < 0.001);
             assert_eq!(track.position(bounds.bottom(), 0.5), 1.);
@@ -535,7 +651,7 @@ mod tests {
 
 #[cfg(test)]
 mod interaction {
-    use super::{Palette, area, document};
+    use super::{CARD_RADIUS, Palette, TrackStyle, document};
     use gpui::{
         Context, IntoElement, ListAlignment, ListState, MouseButton, Render, ScrollHandle, Window,
         div, list, point, prelude::*, px, size,
@@ -580,7 +696,11 @@ mod interaction {
                                 .overflow_y_scroll()
                                 .child(div().h(px(4000.))),
                         )
-                        .child(area("test-bar", &self.scroll, p)),
+                        .child(TrackStyle::RoundedBottom(CARD_RADIUS).scrollbar(
+                            "test-bar",
+                            &self.scroll,
+                            p,
+                        )),
                 )
         }
     }
@@ -591,8 +711,10 @@ mod interaction {
             list: ListState::new(100_000, ListAlignment::Top, px(80.)),
             scroll: ScrollHandle::new(),
         });
-        cx.simulate_resize(size(px(500.), px(360.)));
+        let height = 360.;
+        cx.simulate_resize(size(px(500.), px(height)));
         cx.run_until_parked();
+        let track_center = (height - CARD_RADIUS) * 0.5;
         for edge in [240., 480.] {
             cx.simulate_event(gpui::ScrollWheelEvent {
                 position: point(px(edge - 100.), px(100.)),
@@ -607,7 +729,11 @@ mod interaction {
             cx.simulate_mouse_move(at(17.), None, Default::default());
             cx.run_until_parked();
             cx.simulate_mouse_down(at(17.), MouseButton::Left, Default::default());
-            cx.simulate_mouse_move(at(180.), Some(MouseButton::Left), Default::default());
+            cx.simulate_mouse_move(
+                at(track_center),
+                Some(MouseButton::Left),
+                Default::default(),
+            );
             cx.run_until_parked();
             cx.update(|_, cx| {
                 let v = view.read(cx);

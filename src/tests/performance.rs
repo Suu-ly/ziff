@@ -85,6 +85,13 @@ fn empty_checkout_offers_a_chooser(cx: &mut gpui::TestAppContext) {
         assert!((center_y - pane.center().y).abs() <= px(1.));
     }
 
+    cx.update(|w, cx| view.update(cx, |v, cx| v.toggle_panel(Page::Settings, w, cx)));
+    finish_transition(cx, crate::motion::PANEL_DURATION);
+    let placeholder = cx.debug_bounds("No repository selected").unwrap();
+    let choose = cx.debug_bounds("Choose").unwrap();
+    assert!(placeholder.size.width > px(0.) && placeholder.right() <= choose.left());
+    assert!((placeholder.center().y - choose.center().y).abs() <= px(1.));
+
     let repo = sample_review();
     cx.update(|_, cx| view.update(cx, |v, cx| v.open_checkout(repo.path().into(), cx)));
     cx.run_until_parked();
@@ -98,6 +105,7 @@ fn filters_preserve_the_last_valid_review_and_reveal_indentation(cx: &mut gpui::
     let (data, view, cx) = open_view(&repo, cx);
     assert!(cx.update(|_, cx| view.read(cx).hidden_indentation));
     cx.simulate_resize(size(px(850.), px(540.)));
+    advance_animation(cx, 12_000);
     for theme in ["GitHub Light", "GitHub Dark"] {
         for direction in [0, -1, -1, 1, 1, 1, 1, 1, 1, 1, 1] {
             let zoom = cx.update(|w, cx| {
@@ -114,12 +122,17 @@ fn filters_preserve_the_last_valid_review_and_reveal_indentation(cx: &mut gpui::
             assert!((icon.size.width - zoom.px(12.)).abs() <= px(1.));
             assert!((text.left() - icon.right() - zoom.px(8.)).abs() <= px(1.));
             assert!((text.top() + zoom.px(9.) - icon.center().y).abs() <= px(1.));
-            assert!(cx.debug_bounds("Show whitespace").unwrap().right() <= px(850.));
+            let toast = cx.debug_bounds("Indentation toast").unwrap();
+            let action = cx.debug_bounds("Show whitespace").unwrap();
+            assert!(toast.contains(&action.center()) && action.bottom() <= px(540.));
+            assert!(action.right() <= toast.right() + px(1.));
         }
     }
     let button = cx.debug_bounds("Show whitespace").unwrap();
     cx.simulate_click(button.center(), Default::default());
     cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).toasts.ids().is_empty()));
+    assert!(State::load(data.path()).unwrap().show_whitespace);
     assert!(cx.update(|_, cx| !view.read(cx).hidden_indentation && view.read(cx).shown.len() == 4));
     let change = |cx: &mut gpui::VisualTestContext, pattern: &'static str| {
         cx.update(|w, cx| {
@@ -143,6 +156,70 @@ fn filters_preserve_the_last_valid_review_and_reveal_indentation(cx: &mut gpui::
     assert_eq!(State::load(data.path()).unwrap().include, "*.ts");
     change(cx, "*.rs");
     assert!(cx.update(|_, cx| view.read(cx).filter_error.is_empty()));
+}
+
+#[gpui::test]
+fn indentation_toast_tracks_the_affected_comparison(cx: &mut gpui::TestAppContext) {
+    use crate::viewer::ToastKind::{Filter, Indentation};
+
+    let repo = sample_review();
+    run(repo.path(), &["branch", "other"]);
+    let (_data, view, cx) = open_view(&repo, cx);
+    // GPUI retains old debug bounds, so check the frames supplied to the stack.
+    let visible = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.review_toasts(cx)
+                    .into_iter()
+                    .map(|f| f.kind)
+                    .collect::<Vec<_>>()
+            })
+        })
+    };
+    let switch = |cx: &mut gpui::VisualTestContext, files| {
+        cx.update(|w, cx| view.update(cx, |v, cx| v.switch_view(files, w, cx)));
+        advance_animation(cx, WORKSPACE_MS + 300);
+    };
+    let dismiss = |cx: &mut gpui::VisualTestContext, selector| {
+        let toast = cx.debug_bounds("Indentation toast").unwrap();
+        let close = cx.debug_bounds(selector).unwrap();
+        assert!(toast.contains(&close.center()));
+        cx.simulate_click(close.center(), Default::default());
+        advance_animation(cx, 300);
+        assert!(visible(cx).is_empty());
+        assert!(cx.update(|_, cx| !view.read(cx).state.show_whitespace));
+    };
+    advance_animation(cx, 12_000);
+    assert_eq!(visible(cx), [Indentation]);
+    switch(cx, true);
+    assert!(visible(cx).is_empty());
+    switch(cx, false);
+    assert_eq!(visible(cx), [Indentation]);
+    dismiss(cx, "Dismiss toast 1");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    switch(cx, true);
+    switch(cx, false);
+    assert!(visible(cx).is_empty());
+
+    cx.update(|_, cx| view.update(cx, |v, cx| v.reload("other".into(), "main".into(), cx)));
+    cx.run_until_parked();
+    advance_animation(cx, 300);
+    dismiss(cx, "Dismiss toast 2");
+    for pattern in ["*.ts", "", "["] {
+        cx.update(|w, cx| {
+            let input = view.read(cx).ui.include.clone();
+            input.update(cx, |s, cx| s.set_value(pattern, w, cx));
+        });
+        cx.run_until_parked();
+        advance_animation(cx, 300);
+        assert_eq!(visible(cx).contains(&Indentation), pattern != "*.ts");
+    }
+    assert_eq!(visible(cx), [Indentation, Filter]);
+    let action = cx.debug_bounds("Show whitespace").unwrap();
+    cx.simulate_click(action.center(), Default::default());
+    cx.run_until_parked();
+    assert_eq!(visible(cx), [Filter]);
 }
 
 #[gpui::test]
@@ -365,6 +442,29 @@ fn filter_warning_uses_the_panel_width(cx: &mut gpui::TestAppContext) {
         );
         assert!(text.size.height <= zoom.px(54.), "{text:?}");
     }
+    assert!(cx.update(|_, cx| view.read(cx).toasts.ids().is_empty()));
+    let toggle = |cx: &mut gpui::VisualTestContext| {
+        let button = cx.debug_bounds("Filters").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+        advance_animation(cx, 300);
+    };
+    toggle(cx);
+    advance_animation(cx, 9000);
+    assert!(cx.debug_bounds("Filter toast").is_some());
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids().len()), 1);
+    let close = cx.debug_bounds("Dismiss toast 1").unwrap();
+    cx.simulate_click(close.center(), Default::default());
+    cx.run_until_parked();
+    advance_animation(cx, 300);
+    advance_animation(cx, 300);
+    assert!(cx.update(|_, cx| view.read(cx).toasts.ids().is_empty()));
+    toggle(cx);
+    assert!(cx.debug_bounds("Filter warning").is_some());
+    toggle(cx);
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [2]);
+    toggle(cx);
+    assert!(cx.update(|_, cx| view.read(cx).toasts.ids().is_empty()));
 }
 
 #[gpui::test]

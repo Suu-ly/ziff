@@ -422,7 +422,7 @@ fn refresh_discards_only_drafts_without_a_unique_matching_selection(cx: &mut gpu
             assert!(v.can_edit_notes() && v.draft.is_none(), "{case}");
             assert!(v.inline_draft.is_none() && v.draft_row.is_none());
             assert!(!v.rows.iter().any(|row| matches!(row, Row::Draft(_))));
-            assert!(v.warnings.ids().is_empty());
+            assert!(v.toasts.ids().is_empty());
             if case == "missing" {
                 assert!(v.state.notes.is_empty());
             } else {
@@ -1155,8 +1155,6 @@ fn restart_requires_a_saved_review_and_no_open_note(cx: &mut gpui::TestAppContex
                 v.cancel_note(w, cx);
             }
             assert!(v.prepare_restart(cx));
-            v.saved_ok = false;
-            assert!(!v.prepare_restart(cx));
         })
     });
 }

@@ -6,13 +6,6 @@ use crate::{
 };
 use std::ops::Range;
 
-const NOTICE_DURATION: Duration = Duration::from_secs(3);
-
-pub(crate) struct DefinitionNotice {
-    pub message: SharedString,
-    _timer: Task<()>,
-}
-
 #[derive(Default)]
 pub(super) struct Link {
     request: Option<Task<()>>,
@@ -244,7 +237,7 @@ impl Viewer {
 
     pub(crate) fn cancel_definition(&mut self) {
         self.definition_jump = None;
-        self.definition_notice = None;
+        self.toasts.clear_definition();
         if self.hover.link.clicked {
             self.hover.reset();
         }
@@ -259,18 +252,11 @@ impl Viewer {
         message: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        let timeout = cx.background_executor().timer(NOTICE_DURATION);
-        let timer = cx.spawn(async move |view, cx| {
-            timeout.await;
-            let _ = view.update(cx, |v, cx| {
-                v.definition_notice = None;
-                cx.notify();
-            });
-        });
-        self.definition_notice = Some(DefinitionNotice {
-            message: message.into(),
-            _timer: timer,
-        });
+        self.toasts.show(
+            ToastKind::Definition,
+            message.into(),
+            cx.background_executor().now(),
+        );
         cx.notify();
     }
 
@@ -530,7 +516,7 @@ mod tests {
                 ));
                 v.definition_modifier(false, w, cx);
                 assert!(!v.has_prefetched_definition() && !v.definition_pending());
-                assert!(v.definition_notice.is_none() && v.files.tabs.is_empty());
+                assert!(v.toasts.definition().is_none() && v.files.tabs.is_empty());
                 v.prefetch_definition(target("b.ts"), cx);
             })
         });
@@ -553,7 +539,7 @@ mod tests {
         cx.update(|w, cx| {
             view.update(cx, |v, cx| {
                 assert!(
-                    !v.files.enabled && v.files.tabs.is_empty() && v.definition_notice.is_none()
+                    !v.files.enabled && v.files.tabs.is_empty() && v.toasts.definition().is_none()
                 );
                 v.open_definition(target("a.ts"), w, cx);
             })

@@ -159,6 +159,7 @@ fn group_name_errors_stay_inline_until_the_next_edit(cx: &mut gpui::TestAppConte
     menu(cx, "sidebar-1");
     add_to(cx, "Group choice New group");
     let field = cx.debug_bounds("New group").unwrap();
+    let input_x = cx.debug_bounds("Picker placeholder").unwrap().left();
     cx.simulate_input("Payments");
     cx.run_until_parked();
     assert_eq!(cx.debug_bounds("New group"), Some(field));
@@ -170,14 +171,17 @@ fn group_name_errors_stay_inline_until_the_next_edit(cx: &mut gpui::TestAppConte
             click(cx, "Create group");
         }
         let error = cx.debug_bounds("Group name error").unwrap();
+        let icon = cx.debug_bounds("Error icon").unwrap();
+        assert!((icon.left() - input_x).abs() <= px(1.));
         let panel = cx.debug_bounds("New group").unwrap();
         assert_eq!(panel.top(), field.top());
         assert_eq!(error.top(), field.bottom());
+        assert!((cx.debug_bounds("Error text").unwrap().top() - field.bottom()).abs() <= px(1.));
         assert_eq!(error.bottom(), panel.bottom());
         assert!(error.size.height > px(0.));
         cx.update(|_, cx| {
             let v = view.read(cx);
-            assert!(v.warnings.ids().is_empty());
+            assert!(v.toasts.ids().is_empty());
             assert_eq!(v.ui.quick.read(cx).value().as_str(), "Payments");
             assert_eq!(v.groups.data.named.len(), 1);
             assert_eq!(v.groups.owner(1), 0);

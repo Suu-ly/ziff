@@ -1,4 +1,4 @@
-//! Installations are shared. Only the window that starts a check owns its notices.
+//! Window-local toasts. Only the window starting an installation owns its notices.
 use super::*;
 use crate::lsp::{LanguageAdapter, Tools, install::Status};
 use std::collections::VecDeque;
@@ -27,7 +27,30 @@ pub(crate) enum ServerMessage {
     Missing,
 }
 
-pub(crate) struct WarningToast {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToastKind {
+    Error,
+    Recovery,
+    Warning,
+    Success,
+    Definition,
+    Filter,
+    Indentation,
+}
+
+impl ToastKind {
+    fn duration(self) -> Option<Duration> {
+        match self {
+            Self::Error | Self::Recovery | Self::Filter | Self::Indentation => None,
+            Self::Warning => Some(DISPLAY_TIME),
+            Self::Success => Some(Duration::from_secs(4)),
+            Self::Definition => Some(Duration::from_secs(3)),
+        }
+    }
+}
+
+pub(crate) struct ToastFrame {
+    pub kind: ToastKind,
     pub id: usize,
     pub message: SharedString,
     pub progress: f32,
@@ -35,7 +58,7 @@ pub(crate) struct WarningToast {
 }
 
 struct ToastClock {
-    remaining: Duration,
+    remaining: Option<Duration>,
     timer: Option<(Instant, Task<()>)>,
     hovered: bool,
     phase: Phase,
@@ -45,7 +68,7 @@ struct ToastClock {
 impl Default for ToastClock {
     fn default() -> Self {
         Self {
-            remaining: DISPLAY_TIME,
+            remaining: Some(DISPLAY_TIME),
             timer: None,
             hovered: false,
             phase: Phase::Hidden,
@@ -55,11 +78,11 @@ impl Default for ToastClock {
 }
 
 impl ToastClock {
-    fn refresh(&mut self, now: Instant) {
+    fn refresh(&mut self, now: Instant, duration: Option<Duration>) {
         // Dropping the task cancels its deadline. A hovered toast starts the
         // new countdown only after the pointer leaves.
         self.timer = None;
-        self.remaining = DISPLAY_TIME;
+        self.remaining = duration;
         if self.phase == Phase::Exiting {
             self.phase = Phase::Showing;
             self.slide.set_at(true, now);
@@ -90,15 +113,19 @@ impl ToastClock {
         }
         if blocked || self.hovered {
             if let Some((start, _)) = self.timer.take() {
-                self.remaining = self.remaining.saturating_sub(now.duration_since(start));
+                self.remaining = self
+                    .remaining
+                    .map(|d| d.saturating_sub(now.duration_since(start)));
             }
             if blocked {
                 self.phase = Phase::Hidden;
                 self.hovered = false;
                 return None;
             }
-        } else if self.timer.is_none() {
-            let delay = cx.background_executor().timer(self.remaining);
+        } else if self.timer.is_none()
+            && let Some(remaining) = self.remaining
+        {
+            let delay = cx.background_executor().timer(remaining);
             let task = cx.spawn(async move |view, cx| {
                 delay.await;
                 let _ = view.update(cx, |v, cx| {
@@ -173,7 +200,7 @@ impl ServerNotices {
         if let Some((_, message)) = self.queue.iter_mut().find(|(a, _)| *a == adapter) {
             *message = ServerMessage::Missing;
             if self.current() == Some(adapter) {
-                self.clock.refresh(now);
+                self.clock.refresh(now, Some(DISPLAY_TIME));
             }
         } else {
             self.queue.push_back((adapter, ServerMessage::Missing));
@@ -213,26 +240,143 @@ impl ServerNotices {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Warnings {
-    next: usize,
-    messages: std::collections::BTreeMap<usize, (SharedString, ToastClock)>,
+struct Toast {
+    kind: ToastKind,
+    message: SharedString,
+    clock: ToastClock,
 }
 
-impl Warnings {
-    // The exact text identifies a warning. Its numeric handle only
-    // determines stack order and stays fixed through refresh and reversal.
-    fn show(&mut self, message: SharedString, now: Instant) {
-        if let Some((_, clock)) = self
+// Refresh creates a new request even if the compared revisions haven't changed.
+// Only copy the comparison identity when a new warning is needed.
+struct IndentationComparison {
+    root: PathBuf,
+    source: String,
+    target: String,
+    head: String,
+    base: String,
+}
+
+impl IndentationComparison {
+    fn matches(&self, review: &Review) -> bool {
+        self.root == review.root
+            && self.source == review.source
+            && self.target == review.target
+            && self.head == review.head
+            && self.base == review.base
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Toasts {
+    next: usize,
+    messages: std::collections::BTreeMap<usize, Toast>,
+    filter_message: Option<SharedString>,
+    indentation: Option<IndentationComparison>,
+}
+
+impl Toasts {
+    pub(super) fn set_recovery(&mut self, message: Option<SharedString>) {
+        self.messages.retain(|_, t| t.kind != ToastKind::Recovery);
+        if let Some(message) = message {
+            self.insert(ToastKind::Recovery, message);
+        }
+    }
+
+    pub(super) fn active_recovery(&self, id: usize) -> bool {
+        self.messages.get(&id).is_some_and(|toast| {
+            toast.kind == ToastKind::Recovery && toast.clock.phase == Phase::Showing
+        })
+    }
+
+    fn insert(&mut self, kind: ToastKind, message: SharedString) {
+        self.next += 1;
+        let clock = ToastClock {
+            remaining: kind.duration(),
+            ..Default::default()
+        };
+        self.messages.insert(
+            self.next,
+            Toast {
+                kind,
+                message,
+                clock,
+            },
+        );
+    }
+
+    // Errors can originate in synchronous save operations without a GPUI context.
+    // Keep their lifetime independent from the last error used by the review pane.
+    pub(super) fn error(&mut self, message: &str) {
+        if self.messages.values().any(|t| {
+            t.kind == ToastKind::Error
+                && t.message.as_ref() == message
+                && t.clock.phase != Phase::Exiting
+        }) {
+            return;
+        }
+        self.insert(ToastKind::Error, message.to_owned().into());
+    }
+
+    pub(super) fn show(&mut self, kind: ToastKind, message: SharedString, now: Instant) {
+        // Definition results replace one another. Independent warnings stack.
+        if let Some(toast) = self
             .messages
             .values_mut()
-            .find(|(text, _)| text == &message)
+            .find(|t| t.kind == kind && (kind == ToastKind::Definition || t.message == message))
         {
-            clock.refresh(now);
+            toast.message = message;
+            toast.clock.refresh(now, kind.duration());
         } else {
-            self.next += 1;
-            self.messages
-                .insert(self.next, (message, ToastClock::default()));
+            self.insert(kind, message);
+        }
+    }
+
+    pub(super) fn clear_definition(&mut self) {
+        self.messages.retain(|_, t| t.kind != ToastKind::Definition);
+    }
+
+    pub(crate) fn definition(&self) -> Option<&str> {
+        self.messages
+            .values()
+            .find(|t| t.kind == ToastKind::Definition && t.clock.phase != Phase::Exiting)
+            .map(|t| t.message.as_ref())
+    }
+
+    // A filter warning belongs to the field whenever the field is visible.
+    pub(crate) fn sync_filter(&mut self, message: Option<&str>) {
+        // Remember the current warning even after its toast has been dismissed.
+        if self.filter_message.as_ref().map(AsRef::as_ref) == message {
+            return;
+        }
+        self.messages.retain(|_, t| t.kind != ToastKind::Filter);
+        self.filter_message = message.map(|text| text.to_owned().into());
+        if let Some(message) = self.filter_message.clone() {
+            self.insert(ToastKind::Filter, message);
+        }
+    }
+
+    // Dismissing removes the card but keeps the affected comparison until the
+    // condition clears. Merely switching views doesn't reset the warning.
+    fn sync_indentation(&mut self, affected: Option<&Review>) {
+        match (&self.indentation, affected) {
+            (None, None) => return,
+            (Some(previous), Some(review)) if previous.matches(review) => return,
+            _ => {}
+        }
+        self.messages
+            .retain(|_, t| t.kind != ToastKind::Indentation);
+        self.indentation = affected.map(|review| IndentationComparison {
+            root: review.root.clone(),
+            source: review.source.clone(),
+            target: review.target.clone(),
+            head: review.head.clone(),
+            base: review.base.clone(),
+        });
+        if affected.is_some() {
+            self.insert(
+                ToastKind::Indentation,
+                "Python or YAML indentation changes are hidden.".into(),
+            );
         }
     }
 
@@ -242,39 +386,91 @@ impl Warnings {
     }
 
     pub(crate) fn hover(&mut self, id: usize, over: bool) {
-        if let Some((_, clock)) = self.messages.get_mut(&id) {
-            clock.hovered = over;
+        if let Some(toast) = self.messages.get_mut(&id) {
+            toast.clock.hovered = over;
         }
     }
 
-    pub(crate) fn frames(&mut self, animate: bool, cx: &mut Context<Viewer>) -> Vec<WarningToast> {
+    pub(crate) fn dismiss(&mut self, id: usize, now: Instant) {
+        if let Some(toast) = self.messages.get_mut(&id) {
+            toast.clock.dismiss(now);
+        }
+    }
+
+    fn frames(&mut self, viewer: ToastVisibility, cx: &mut Context<Viewer>) -> Vec<ToastFrame> {
         let now = cx.background_executor().now();
-        self.messages.retain(|_, (_, c)| !c.finished(now, animate));
+        self.messages
+            .retain(|_, t| !t.clock.finished(now, viewer.animate));
         self.messages
             .iter_mut()
-            .map(|(&id, (message, clock))| {
-                let progress = clock
-                    .tick(false, animate, cx, move |v, cx| {
-                        if let Some((_, clock)) = v.warnings.messages.get_mut(&id) {
-                            clock.dismiss(cx.background_executor().now());
-                        }
+            .filter(|(_, t)| t.kind != ToastKind::Indentation || viewer.indentation)
+            .map(|(&id, toast)| {
+                let progress = toast
+                    .clock
+                    .tick(false, viewer.animate, cx, move |v, cx| {
+                        v.toasts.dismiss(id, cx.background_executor().now());
                     })
                     .unwrap();
-                WarningToast {
+                ToastFrame {
                     id,
-                    message: message.clone(),
+                    kind: toast.kind,
+                    message: toast.message.clone(),
                     progress,
-                    exiting: clock.phase == Phase::Exiting,
+                    exiting: toast.clock.phase == Phase::Exiting,
                 }
             })
             .collect()
     }
 }
 
+struct ToastVisibility {
+    animate: bool,
+    indentation: bool,
+}
+
 impl Viewer {
+    pub(crate) fn review_toasts(&mut self, cx: &mut Context<Self>) -> Vec<ToastFrame> {
+        let filter_warning =
+            !self.filter_error.is_empty() && (!self.filters_open || self.files.enabled);
+        self.toasts
+            .sync_filter(filter_warning.then_some(self.filter_error.as_str()));
+
+        let ready = self.tree_ready()
+            || (self.incoming.is_none() && !self.is_loading(LoadTrigger::Repository));
+        if ready {
+            let (review, hidden) = self
+                .incoming
+                .as_ref()
+                .map_or((&self.review, self.hidden_indentation), |next| {
+                    (&next.review, next.hidden_indentation)
+                });
+            self.toasts
+                .sync_indentation((hidden && !self.state.show_whitespace).then_some(review));
+        }
+        self.toasts.frames(
+            ToastVisibility {
+                animate: self.state.animations.floating,
+                indentation: ready && !self.files.enabled,
+            },
+            cx,
+        )
+    }
+
+    pub(crate) fn reveal_indentation(&mut self, id: usize, cx: &mut Context<Self>) {
+        let active = self.toasts.messages.get(&id).is_some_and(|toast| {
+            toast.kind == ToastKind::Indentation && toast.clock.phase == Phase::Showing
+        });
+        if active && !self.files.enabled && !self.state.show_whitespace {
+            self.toggle_whitespace(cx);
+        }
+    }
+
     pub(crate) fn warn(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.warnings
-            .show(message.into(), cx.background_executor().now());
+        self.toasts.show(
+            ToastKind::Warning,
+            message.into(),
+            cx.background_executor().now(),
+        );
         cx.notify();
     }
 }

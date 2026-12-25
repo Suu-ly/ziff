@@ -1138,7 +1138,7 @@ fn check_view_switcher_insets(cx: &mut VisualTestContext, view: &gpui::Entity<Vi
     let file = cx.debug_bounds("File view").unwrap();
     let zoom = cx.update(|_, cx| {
         let viewer = view.read(cx);
-        assert_ne!(viewer.colors.border, viewer.colors.panel);
+        assert_ne!(viewer.colors.sidebar_border, viewer.colors.panel);
         viewer.state.zoom
     });
     for inset in [
@@ -1625,7 +1625,7 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
     cx.update(|_, cx| {
         let v = view.read(cx);
         assert!(v.has_prefetched_definition());
-        assert!(!v.definition_pending() && v.definition_notice.is_none());
+        assert!(!v.definition_pending() && v.toasts.definition().is_none());
         assert!(!v.files.enabled && v.files.tabs.is_empty());
         assert!(!v.files.listing && !v.files.entries().is_empty());
         assert!(v.selection.is_none());
@@ -1719,7 +1719,7 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
     right_click(cx, at);
     click(cx, "Context Go to Definition", false);
     let until = Instant::now() + Duration::from_secs(4);
-    while !cx.update(|_, cx| view.read(cx).definition_notice.is_some()) {
+    while !cx.update(|_, cx| view.read(cx).toasts.definition().is_some()) {
         assert!(Instant::now() < until, "missing no-definition feedback");
         std::thread::sleep(Duration::from_millis(5));
         cx.run_until_parked();
@@ -1734,7 +1734,7 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
     assert!(cx.debug_bounds("Definition notice").is_some());
     cx.executor().advance_clock(Duration::from_millis(4100));
     cx.run_until_parked();
-    assert!(cx.update(|_, cx| view.read(cx).definition_notice.is_none()));
+    assert!(cx.update(|_, cx| view.read(cx).toasts.definition().is_none()));
     assert!(cx.debug_bounds("File attribution").is_some());
 
     use crate::lsp::{Definition, Position};
@@ -1757,7 +1757,7 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
-            assert!(!v.files.enabled && v.definition_notice.is_some());
+            assert!(!v.files.enabled && v.toasts.definition().is_some());
             v.open_definition(jump("far.ts"), w, cx);
             assert!(v.definition_pending() && !v.files.enabled);
             v.jump(0, None, cx);

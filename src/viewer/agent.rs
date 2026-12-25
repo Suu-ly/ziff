@@ -110,6 +110,12 @@ impl Viewer {
                 "The comparison changed. Inspect ziff status before retrying.",
             );
         }
+        if !self.can_save() {
+            return error(
+                "save_failed",
+                "Local saving is disabled. Open Settings to recover review.json.",
+            );
+        }
         let Some(mut note) = position.exact_note(&self.review) else {
             return error(
                 "invalid_range",
@@ -205,6 +211,12 @@ impl Viewer {
         }
         if self.group_dialog.is_some() {
             return error("busy", "A group dialog is open");
+        }
+        if !self.can_save() {
+            return error(
+                "save_failed",
+                "Local saving is disabled. Open Settings to recover review.json.",
+            );
         }
         let next = match plan.apply(&self.review, &self.groups.data) {
             Ok(next) => next,

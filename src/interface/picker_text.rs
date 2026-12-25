@@ -14,12 +14,6 @@ pub(super) struct LabelKey {
     limit: Option<Pixels>,
 }
 
-pub(super) enum MessageStyle {
-    Plain,
-    Notice(Severity),
-    InlineError,
-}
-
 type Cache = Rc<RefCell<HashMap<LabelKey, Rc<ShapedLine>>>>;
 
 #[derive(Clone)]
@@ -157,20 +151,15 @@ impl PickerText {
     pub fn message(
         &self,
         message: &str,
-        style: MessageStyle,
+        severity: Option<Severity>,
         width: Pixels,
         p: Palette,
         w: &Window,
     ) -> (Div, Pixels) {
         let mut run = w.text_style().to_run(message.len());
         run.font = font(self.family);
-        let (severity, padding) = match style {
-            MessageStyle::Notice(level) => (Some(level), 8.),
-            MessageStyle::InlineError => (Some(Severity::Error), INPUT_INSET),
-            MessageStyle::Plain => (None, INPUT_INSET),
-        };
         run.color = rgb(severity.map_or(p.dim, |level| level.color(p))).into();
-        let inset = self.zoom.px(2. * padding
+        let inset = self.zoom.px(2. * INPUT_INSET
             + if severity.is_some() {
                 NOTICE_TEXT_INSET
             } else {
@@ -217,9 +206,14 @@ impl PickerText {
             Some(level) => notice_body(level, body, p, None),
             None => body.debug_selector(|| "Picker message".into()),
         };
+        const BOTTOM_PADDING: f32 = 8.;
         (
-            column().w_full().px(dp(padding)).py(dp(8.)).child(body),
-            total + self.zoom.px(16.),
+            column()
+                .w_full()
+                .px(dp(INPUT_INSET))
+                .pb(dp(BOTTOM_PADDING))
+                .child(body),
+            total + self.zoom.px(BOTTOM_PADDING),
         )
     }
 }

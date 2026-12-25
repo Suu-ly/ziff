@@ -23,7 +23,9 @@ enum TabIcon {
         light: ImageSource,
         dark: ImageSource,
     },
-    Group,
+    Group {
+        closable: bool,
+    },
 }
 
 struct TabHeader {
@@ -114,27 +116,28 @@ impl FileTabStrip {
 
     pub(crate) fn set_groups(
         &mut self,
-        groups: &crate::groups::Groups,
-        index: usize,
-        version: u64,
+        groups: &crate::viewer::GroupView,
+        editable: bool,
         cx: &mut Context<Self>,
     ) {
-        self.activation = version;
+        self.activation = groups.version;
         self.tabs.clear();
-        if !groups.named.is_empty() {
+        if groups.visible() {
             let headers =
                 std::iter::once((crate::groups::UNASSIGNED, crate::groups::UNASSIGNED_NAME))
-                    .chain(groups.named.iter().map(|g| (g.id, g.name.as_str())));
+                    .chain(groups.data.named.iter().map(|g| (g.id, g.name.as_str())));
             self.tabs.extend(headers.map(|(id, name)| TabHeader {
                 id: TabId(id),
                 name: name.to_owned().into(),
                 hint: name.to_owned().into(),
                 focus: cx.focus_handle(),
                 group: format!("group-tab-{id}").into(),
-                icon: TabIcon::Group,
+                icon: TabIcon::Group {
+                    closable: editable && id != crate::groups::UNASSIGNED,
+                },
             }));
         }
-        self.activate((!self.tabs.is_empty()).then_some(index), cx);
+        self.activate(groups.visible().then(|| groups.index()), cx);
     }
 
     pub(crate) fn active_focus(&self) -> Option<&FocusHandle> {
@@ -169,7 +172,7 @@ impl Render for FileTabStrip {
         }
         let edges = self.edges.clone();
         let scroll = handle.clone();
-        let color = self.colors.border;
+        let color = self.colors.sidebar_border;
         let last = self.tabs.len().checked_sub(1);
         div()
             .relative()
@@ -273,7 +276,7 @@ impl FileTabStrip {
         let outline = if tab.focus.is_focused(w) {
             p.accent
         } else {
-            p.border
+            p.sidebar_border
         };
         let icon = match &tab.icon {
             TabIcon::File { light, dark } => img(if p.dark { dark.clone() } else { light.clone() })
@@ -281,9 +284,9 @@ impl FileTabStrip {
                 .flex_shrink_0()
                 .debug_selector(|| format!("tab-icon-{}", tab.hint))
                 .into_any_element(),
-            TabIcon::Group => group_dot(id.0, p).into_any_element(),
+            TabIcon::Group { .. } => group_dot(id.0, p).into_any_element(),
         };
-        let closable = !matches!(tab.icon, TabIcon::Group) || id.0 != crate::groups::UNASSIGNED;
+        let closable = !matches!(tab.icon, TabIcon::Group { closable: false });
         let close = control(("close-tab", id.0), false, p)
             .tab_stop(active)
             .size(dp(18.))
@@ -322,7 +325,7 @@ impl FileTabStrip {
             .when(active, |s| {
                 s.relative().bg(rgb(p.layer)).child(pill_outline(outline))
             })
-            .hover(move |s| s.bg(rgb(p.tab_hover(active))))
+            .hover(hover_style::tab(active, p))
             .cursor_pointer()
             .child(icon)
             .child(self.tab_label(tab, active))

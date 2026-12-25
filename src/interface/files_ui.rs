@@ -23,11 +23,16 @@ impl Viewer {
             cx,
         )
     }
-    pub(super) fn file_document(&self, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn file_document(
+        &self,
+        toasts: Option<&ToastLayout>,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let p = self.colors;
         #[cfg(test)]
         let record = (self.files.enabled && self.file_frames.is_some()).then(|| cx.entity());
-        let (blame, notice) = self.attribution(WorkspaceMode::File);
+        let blame = self.attribution(WorkspaceMode::File);
         column()
             .id(("source-pane", self.files.generation))
             .debug_selector(|| "File pane".into())
@@ -41,10 +46,8 @@ impl Viewer {
             .child(self.file_contents(cx))
             .when(
                 self.files.tab().and_then(|t| t.preview()).is_none()
-                    && (notice.is_some()
-                        || blame.is_some()
-                        || self.review.source_worktree.is_some()),
-                |pane| pane.child(self.document_attribution(WorkspaceMode::File, w, cx)),
+                    && (blame.is_some() || self.review.source_worktree.is_some()),
+                |pane| pane.child(self.document_attribution(WorkspaceMode::File, toasts, w, cx)),
             )
             .child(
                 canvas(
@@ -74,61 +77,53 @@ impl Viewer {
     fn attribution_pill(&self, content: Div) -> Div {
         content
             .rounded_full()
-            .bg(rgb(self.colors.layer))
+            .bg(rgb(self.colors.header))
             .px_3()
             .py_1()
             .occlude()
     }
 
-    pub(super) fn definition_pill(&self, message: &SharedString) -> Div {
-        self.attribution_pill(warning(message.clone(), self.colors))
-            .min_w_0()
-            .max_w_full()
-            .debug_selector(|| "Definition notice".into())
-    }
-
     pub(super) fn document_attribution(
         &self,
         mode: WorkspaceMode,
+        toasts: Option<&ToastLayout>,
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let document = self.document_target(mode);
         let files = mode == WorkspaceMode::File;
-        let attribution = if let Some(message) = self.attribution(mode).1 {
-            self.definition_pill(message)
-        } else {
-            self.attribution_pill(self.review_metadata(mode, w))
-                .debug_selector(move || {
-                    if files {
-                        "File attribution".into()
-                    } else {
-                        "Diff attribution".into()
-                    }
-                })
-        }
-        .id(if files {
-            "file-attribution"
-        } else {
-            "diff-attribution"
-        })
-        .on_scroll_wheel(cx.listener(move |v, e: &ScrollWheelEvent, w, cx| {
-            if !files && document.current(v) {
-                v.scroll_diff_overlay(e, w, cx);
-            } else if document.current(v)
-                && let Some(tab) = v.files.tab()
-            {
-                tab.scroll.scroll_by(-e.delta.pixel_delta(px(20.)).y);
-                cx.stop_propagation();
-                cx.notify();
-            }
-        }));
+        let attribution = self
+            .attribution_pill(self.review_metadata(mode, w))
+            .debug_selector(move || {
+                if files {
+                    "File attribution".into()
+                } else {
+                    "Diff attribution".into()
+                }
+            })
+            .id(if files {
+                "file-attribution"
+            } else {
+                "diff-attribution"
+            })
+            .on_scroll_wheel(cx.listener(move |v, e: &ScrollWheelEvent, w, cx| {
+                if !files && document.current(v) {
+                    v.scroll_diff_overlay(e, w, cx);
+                } else if document.current(v)
+                    && let Some(tab) = v.files.tab()
+                {
+                    tab.scroll.scroll_by(-e.delta.pixel_delta(px(20.)).y);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }));
         row()
             .absolute()
             .left(dp(FLOATING_INSET))
             .right(dp(FLOATING_INSET))
             .bottom(dp(FLOATING_INSET))
             .justify_end()
+            .when_some(toasts, |s, layout| layout.avoid_children(s))
             .child(attribution)
     }
 

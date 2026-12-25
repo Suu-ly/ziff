@@ -3,7 +3,7 @@ use crate::image_preview::{Blob, DisplayFrame, FrameRequest, HEIGHT, Location, P
 use std::sync::{Arc, LazyLock};
 
 impl Viewer {
-    pub(super) fn svg_toggle(&self, file: usize, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn svg_toggle(&self, file: usize, cx: &Context<Self>) -> AnyElement {
         let to_preview = !self.previews.showing(file);
         let (name, action, glyph) = if to_preview {
             ("Preview", "Show SVG preview", Symbol::Svg)
@@ -13,23 +13,25 @@ impl Viewer {
         let id = ("svg-toggle", file);
         let p = self.colors;
         if to_preview && self.inline_draft.is_some_and(|(fi, _, _)| fi == file) {
-            return control(id, false, p)
+            return button_frame(id)
                 .size(dp(ICON_BUTTON_SIZE))
-                .opacity(0.5)
-                .cursor(CursorStyle::Arrow)
-                .child(glyph.icon(p.text))
+                .map(disabled_style::block_parent)
+                .child(disabled_style::icon(glyph, p))
                 .tooltip(|w, cx| {
                     gpui_component::tooltip::Tooltip::new(
                         "Finish editing the note to preview this SVG",
                     )
                     .build(w, cx)
-                });
+                })
+                .into_any_element();
         }
         let button = icon_control(id, action, glyph, false, p);
-        self.header_control(Location::Diff(file), button, cx, move |v, cx| {
-            v.set_svg_mode(file, to_preview, cx);
-        })
-        .debug_selector(move || format!("svg-{name}-{file}"))
+        let button = self
+            .header_control(Location::Diff(file), button, cx, move |v, cx| {
+                v.set_svg_mode(file, to_preview, cx);
+            })
+            .debug_selector(move || format!("svg-{name}-{file}"));
+        list_button(button, !self.files.enabled)
     }
 
     pub(super) fn file_svg_toggle(

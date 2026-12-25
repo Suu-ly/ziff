@@ -18,7 +18,7 @@ If a path disappears from the diff and returns, it keeps its group until you mov
 
 ### Review controls
 
-Transient warnings stack in the lower-right corner. Each lasts eight seconds. Hover over one to pause its timer. Repeating the same warning resets its timer in place.
+Transient warnings stack in the lower-left corner. Each lasts eight seconds. Hover anywhere on a warning, including its padding, to pause the timer. Clicks anywhere on the card stay on the card. Repeating the same warning resets its timer in place.
 
 - Press **⌘D** or use the **Diff / File** switcher to browse the selected source commit and return to the diff. Click a file in the File sidebar to preview it immediately. The preview tab has an *italic* filename. Previewing another file replaces that tab, even if a permanent tab is active. Double-click the file or its tab to keep it open. Shift-click and **⌘P** open permanent tabs. Selecting an open file reuses its tab. **⌘P** searches all tracked paths and **⌘F** searches the active file. Use **⌘W** to close the active tab. Press **⌘⇧T** to reopen the last tab you closed, including a preview. It returns as a permanent tab in its original position with its scroll position, selection and SVG mode restored. Any current preview stays open. Repeat to reopen up to 50 tabs from the same source revision. Closing the last tab leaves File view empty, including when it was a preview. Press **⌘W** with no tabs to return to Diff. **⌘D** preserves all tabs, including the preview. Both file trees center an automatically selected file only when it falls partly or completely outside the visible area. Line blame and the source worktree appear together in the lower-right corner in both views. Lines introduced by local edits show **Uncommitted changes**. Switching back restores the diff and any unfinished review note.
 
@@ -57,6 +57,16 @@ Transient warnings stack in the lower-right corner. Each lasts eight seconds. Ho
 Run `ziff` anywhere inside a Git checkout to bring it into review. From another directory, the launcher opens the saved review. **⌘R** toggles Notes. The **View** menu controls the sidebar and zoom (75–200%). **⌘,** toggles Settings. **Ziff → Shortcuts…** opens a panel over the review where you can record, erase, or reset shortcuts. Use ↑ and ↓ to choose a command and Enter to record a new binding. Standard editing commands are available in **Edit**.
 
 On first launch, Ziff copies ordinary settings, reviewed files and local notes from the previous Ziff review.json. Imported discussions and integration shortcuts stay out of the standard profile. If no previous Ziff data exists, Ziff checks Diffuse and then Wallet Diff Viewer. The original file is unchanged. Later launches use only the selected profile. Ziff reuses existing language servers installed by Diffuse. If there is no usable checkout, choose a Git repository in the opening window.
+
+### Recovering a saved review
+
+If Ziff cannot load `review.json`, you can still browse the checkout, zoom, filter files, switch groups, and open or copy notes. Changes to notes, groups, and reviewed status are disabled until local saving is restored. If you dismiss the warning, select **Settings → Saving disabled** to reopen it.
+
+- **Repair** previews the invalid settings that will reset and the records that will be excluded. Ziff keeps the recoverable notes, groups, and review progress.
+- **Start fresh** is available when Ziff cannot parse the profile. It restores default settings and starts with empty review history.
+- If Ziff cannot read the file, use **Show in Finder** to locate it, then **Retry** after restoring access.
+
+Repair and Start fresh both require confirmation. Ziff saves an exact copy of the original as a uniquely named `review.json.*.bak` in the profile directory before replacing the file. If the original changes or saving fails, Ziff keeps edits disabled and offers **Retry**.
 
 ## Large comparisons
 
