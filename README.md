@@ -208,6 +208,10 @@ git ls-remote github refs/heads/master
 
 All three commit IDs should match. If a push is rejected, reconcile the histories and rerun verification before retrying. A Git push publishes source only. Distribute the verified installer separately with its version, architecture, commit ID and SHA-256 checksum.
 
+### Rebuild a previous installer
+
+Packaging replaces the local app and installer without archiving older builds. To rebuild a release, check out its recorded commit in a clean Git worktree on a Mac with the target architecture. Run `sh scripts/package.sh` there and repeat the installer checks above. Calculate a fresh checksum because the rebuilt package can differ from the original.
+
 ## Build
 
 Install stable Rust with rustup and select a full Xcode installation. Check `xcrun metal --version`. With Xcode 26 the optional compiler can be installed using `xcodebuild -downloadComponent MetalToolchain`.

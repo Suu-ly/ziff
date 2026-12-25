@@ -99,7 +99,7 @@ impl ColorChoice {
             Self::Theme if theme.starts_with("Solarized") => 0x2aa198,
             Self::Theme if theme == "Dracula" => 0xbd93f9,
             Self::Theme if theme == "Monokai" => 0xa6e22e,
-            Self::Theme if theme == "Monokai Light" => 0x2b91af,
+            Self::Theme if theme == "Monokai Light" => 0x3ebae0,
             Self::Theme if theme.starts_with("VS Code") => 0x007acc,
             Self::Theme => {
                 if dark {
@@ -1001,7 +1001,7 @@ mod tests {
         let p = Palette::new("Monokai Light", true);
         assert!(!p.dark);
         assert_eq!(p.code_text, 0x000000);
-        assert_eq!(p.accent_fill, 0x2b91af);
+        assert_eq!(p.accent_fill, 0x3ebae0);
         assert_eq!(
             p.syntax,
             [
