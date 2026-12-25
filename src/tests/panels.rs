@@ -2020,7 +2020,7 @@ fn check_scroll_edges(
     viewport: &'static str,
     first: &'static str,
     last: &'static str,
-    padding: gpui::Pixels,
+    bottom_padding: gpui::Pixels,
 ) {
     cx.run_until_parked();
     let bounds = cx
@@ -2036,10 +2036,10 @@ fn check_scroll_edges(
     };
     let start = cx.debug_bounds(first).unwrap();
     assert!(
-        (start.top() - bounds.top() - padding).abs() <= px(1.),
+        (start.top() - bounds.top()).abs() <= px(1.),
         "{viewport}: {start:?} {bounds:?}"
     );
-    wheel(cx, -padding - px(6.));
+    wheel(cx, px(-6.));
     let partial = cx.debug_bounds(first).unwrap();
     assert!(
         (partial.top() - bounds.top() + px(6.)).abs() <= px(1.),
@@ -2048,7 +2048,7 @@ fn check_scroll_edges(
     wheel(cx, px(-50000.));
     let end = cx.debug_bounds(last).unwrap();
     assert!(
-        (end.bottom() - bounds.bottom() + padding).abs() <= px(1.),
+        (end.bottom() - bounds.bottom() + bottom_padding).abs() <= px(1.),
         "{viewport}: {end:?} {bounds:?}"
     );
     wheel(cx, px(50000.));

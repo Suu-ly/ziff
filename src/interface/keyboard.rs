@@ -81,19 +81,9 @@ fn focus_marker(handle: &FocusHandle, scroll: Option<ScrollHandle>) -> impl Into
                 w.request_autoscroll(bounds);
                 return;
             };
-            let viewport = scroll.bounds();
-            let delta =
-                if bounds.top() < viewport.top() || bounds.size.height > viewport.size.height {
-                    viewport.top() - bounds.top()
-                } else if bounds.bottom() > viewport.bottom() {
-                    viewport.bottom() - bounds.bottom()
-                } else {
-                    return;
-                };
-            let mut offset = scroll.offset();
-            offset.y += delta;
-            scroll.set_offset(offset);
-            w.defer(cx, |w, _| w.refresh());
+            if selection_scroll::scroll_to_reveal(scroll, bounds) {
+                w.defer(cx, |w, _| w.refresh());
+            }
         },
         |_, _, _, _| {},
     )

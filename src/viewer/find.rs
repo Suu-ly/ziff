@@ -130,7 +130,7 @@ impl Viewer {
         ) else {
             return;
         };
-        self.reveal_line = None;
+        self.pending_reveal = None;
         let last_row = if first == last {
             row
         } else {
@@ -177,7 +177,7 @@ impl Viewer {
             diff: None,
         });
         self.refresh_search_projection();
-        if let Some((anchor, first, last)) = self.inline_draft
+        if let Some(Anchor::Lines(anchor, first, last)) = self.inline_draft
             && anchor == file
         {
             self.reveal_original(file, first..last + 1);

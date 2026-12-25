@@ -217,33 +217,55 @@ impl Viewer {
             .panel(button, Placement::Selection(at))
     }
 
-    pub(super) fn annotation_block(&self, fi: usize, side: Side, card: impl IntoElement) -> Div {
-        let split = self.state.split && !self.review.files[fi].whole();
+    pub(super) fn annotation_row(&self, split: bool) -> Div {
         row()
+            .relative()
             .w_full()
             .min_w_0()
             .bg(rgb(self.colors.bg))
-            .when(split && side == Side::Source, |r| {
+            .when(split, |r| {
+                r.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(0.5))
+                        .debug_selector(|| "Note divider".into())
+                        .w(px(1.))
+                        .bg(rgb(self.colors.comparison_divider())),
+                )
+            })
+    }
+
+    pub(super) fn annotation_block(&self, row: usize, index: usize, cx: &Context<Self>) -> Div {
+        let note = &self.state.notes[index];
+        let split = self.split_note(self.rows[row].file(), note);
+        self.annotation_row(split)
+            .when(split && note.side == Side::Source, |r| {
                 r.child(div().w(relative(0.5)).flex_shrink_0())
             })
             .child(
                 div()
                     .w(relative(if split { 0.5 } else { 1. }))
                     .min_w_0()
-                    .p_2()
-                    .child(card),
+                    .px(dp(FLOATING_INSET))
+                    .pt(dp(FLOATING_INSET))
+                    .pb(dp(self.note_bottom_inset(row)))
+                    .child(self.inline_note(index, cx)),
             )
     }
 
-    pub(super) fn inline_note(&self, i: usize, cx: &Context<Self>) -> impl IntoElement {
+    fn inline_note(&self, i: usize, cx: &Context<Self>) -> impl IntoElement {
         let p = self.colors;
         column()
             .id(("inline-note-card", i))
             .debug_selector(|| format!("inline-note-card-{i}"))
-            .bg(rgb(p.panel))
+            .bg(rgb(p.gap_surface()))
+            .border_1()
+            .border_color(rgb(p.border))
             .rounded(dp(12.))
-            .p(dp(12.))
-            .gap_1()
+            .p(self.state.zoom.px(12.) - px(1.))
+            .gap(dp(NOTE_ACTION_GAP))
             .child(
                 label(self.state.notes[i].attributed_comment(), p.text)
                     .id(("inline-note", i))
@@ -368,6 +390,39 @@ impl Viewer {
             )
     }
 
+    pub(super) fn panel_editor_layout(&self, cx: &Context<Self>) -> (Div, Pixels) {
+        let zoom = self.state.zoom;
+        let height = self.notes_scroll.bounds().size.height;
+        let available = height - zoom.px(NOTE_ACTION_GAP + BUTTON_HEIGHT);
+        // At high zoom, even one line may not fit above the action row.
+        let line = zoom.px(NOTE_LINE_HEIGHT) + selection_scroll::note_input_inset() * 2.;
+        if available < line {
+            (self.panel_edit_reveal(row(), cx), height)
+        } else {
+            (self.panel_edit_reveal(column(), cx), available)
+        }
+    }
+
+    fn panel_edit_reveal(&self, editor: Div, cx: &Context<Self>) -> Div {
+        let revision = self.note_revision;
+        if self.reveal_panel_edit != Some(revision) {
+            return editor;
+        }
+        editor.on_children_prepainted(cx.processor(move |v, fields: Vec<Bounds<Pixels>>, w, cx| {
+            if v.reveal_panel_edit != Some(revision) || v.note_revision != revision {
+                return;
+            }
+            let (Some(input), Some(actions)) = (fields.first(), fields.last()) else {
+                return;
+            };
+            // Only reveal on opening. Subsequent scrolling belongs to the reviewer.
+            v.reveal_panel_edit = None;
+            if selection_scroll::scroll_to_reveal(&v.notes_scroll, input.union(actions)) {
+                w.defer(cx, |w, _| w.refresh());
+            }
+        }))
+    }
+
     pub(super) fn notes(&self, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.colors;
         let target = NoteTarget::new(self, false);
@@ -461,7 +516,6 @@ impl Viewer {
             .clone()
             .map(|card| card.fraction(self, true, frame))
             .fold(0., f32::max);
-        // Preserve the panel scroll handle, disclosure animation and editing anchor.
         // Coalesce offscreen runs into spacers using measured heights when available.
         let mut top = self.state.zoom.px(40.);
         let mut cards = |resolved| {
@@ -696,10 +750,12 @@ impl Viewer {
         let location = n.location(&self.review, loc);
         let (path, a, b) = (location.path, location.first, location.last);
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("File");
-        let lines = if a == b {
-            format!("Line {a}")
+        let target_label = if n.whole_file {
+            "Whole file".to_owned()
+        } else if a == b {
+            format!("Line {a} · {}", n.side.label())
         } else {
-            format!("Lines {a}–{b}")
+            format!("Lines {a}–{b} · {}", n.side.label())
         };
         let target = NoteTarget::new(self, false);
         let interactive = item.interactive(resolved);
@@ -717,7 +773,8 @@ impl Viewer {
         } else {
             self.colors
         };
-        let badge = loc.and_then(|(file, _, _)| file_badge(self.review.files[file].status, p, 12));
+        let badge =
+            loc.and_then(|anchor| file_badge(self.review.files[anchor.file()].status, p, 12));
         let card = column()
             .id(("review-note", i))
             .when(interactive, |card| {
@@ -774,17 +831,13 @@ impl Viewer {
             )
             .child(label(
                 format!(
-                    "{lines} · {}{}{}",
-                    n.side.label(),
+                    "{target_label}{}{}",
                     if resolved { " · Resolved" } else { "" },
                     if loc.is_none() { " · Outdated" } else { "" }
                 ),
                 p.dim,
             ))
-            .when(editing, |card| {
-                card.anchor_scroll(Some(self.editing_card.clone()))
-                    .child(self.note_editor(None, cx))
-            })
+            .when(editing, |card| card.child(self.note_editor(None, cx)))
             .when(!editing, |card| {
                 card.child(n.attributed_comment()).child(self.note_actions(
                     item,

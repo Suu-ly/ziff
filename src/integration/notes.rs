@@ -164,6 +164,7 @@ impl Position {
         };
         Some(Note {
             row_id: None,
+            whole_file: false,
             repo: review.root.clone(),
             source: review.source.clone(),
             target: review.target.clone(),

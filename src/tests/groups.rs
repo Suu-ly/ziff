@@ -521,7 +521,7 @@ fn hidden_inline_draft_survives_an_agent_move_and_refresh(cx: &mut gpui::TestApp
     click(cx, "tab-Draft");
     cx.update(|_, cx| {
         let v = view.read(cx);
-        assert_eq!(v.visible_inline_draft().unwrap().0, 1);
+        assert_eq!(v.visible_inline_draft().unwrap().file(), 1);
         assert!(v.draft_row.is_some());
         assert_eq!(v.ui.note.read(cx).value().as_str(), "draft");
     });
@@ -816,5 +816,94 @@ fn keyboard_group_tabs_restore_focus_after_close(cx: &mut gpui::TestAppContext) 
     press(cx, "enter");
     assert!(
         cx.update(|w, cx| !view.read(cx).groups.visible() && view.read(cx).focus.is_focused(w))
+    );
+}
+
+#[gpui::test]
+fn note_navigation_paints_the_destination_on_the_first_group_frame(cx: &mut gpui::TestAppContext) {
+    use crate::viewer::Row;
+    let repo = panels::comparison(4);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(1560.), px(740.)));
+    let send =
+        |cx: &mut VisualTestContext, intent| automation::request(cx, &view, repo.path(), intent);
+    let review = send(cx, Intent::Status);
+    let page = send(cx, list(&review));
+    let result = send(cx, apply(&page, json!([{"name":"UI","files":[1,2,3]}])));
+    assert_eq!(result["status"], "saved");
+    notes::show_notes(&view, cx, &["destination"]);
+    let (line, range, file) = cx.update(|_, cx| {
+        let review = &view.read(cx).review;
+        let line = review.files[2]
+            .lines
+            .iter()
+            .position(|l| l.new == Some(35))
+            .unwrap();
+        let start = Pos {
+            file: 2,
+            side: Side::Source,
+            line,
+            byte: 0,
+        };
+        let range = Note::from_range(review, start, Pos { byte: 3, ..start }).unwrap();
+        (line, range, Note::for_file(review, 2))
+    });
+    for (note, target, split) in [
+        (&range, Row::Note(2, 0), true),
+        (&file, Row::Note(2, 0), false),
+        (&range, Row::Code(2, Some(line), None), false),
+        (&file, Row::Header(2), true),
+    ] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.notes[0] = Note {
+                    comment: "A wrapped note in the second file. ".repeat(7),
+                    resolved: !matches!(target, Row::Note(..)),
+                    ..note.clone()
+                };
+                v.anchors();
+                v.collapsed.insert(2);
+                v.switch_layout(split, cx);
+            })
+        });
+        cx.run_until_parked();
+        let card = cx.debug_bounds("review-note-0").unwrap();
+        let hit = point(card.left() + px(18.), card.top() + px(15.));
+        cx.simulate_mouse_down(hit, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |v, _| v.scroll_frames = Some(Vec::new())));
+        cx.simulate_mouse_up(hit, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        cx.update(|w, cx| w.draw(cx).clear());
+        let pane = cx.debug_bounds("Diff pane").unwrap();
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                assert_eq!(v.shown, [1, 2, 3]);
+                let top = v.scroll.logical_scroll_top();
+                let frames = v.scroll_frames.take().unwrap();
+                assert!(!frames.is_empty());
+                for frame in frames {
+                    assert_eq!(
+                        frame.item_ix, top.item_ix,
+                        "intermediate frame {frame:?}, final {top:?}"
+                    );
+                    assert!((frame.offset_in_item - top.offset_in_item).abs() <= px(1.));
+                }
+                let ix = v.rows.iter().position(|r| *r == target).unwrap();
+                let row = v.scroll.bounds_for_item(ix).unwrap();
+                let header = px(crate::cards::HEADER_HEIGHT);
+                match target {
+                    Row::Header(_) => assert_eq!(row.top(), pane.top()),
+                    Row::Code(..) => assert_eq!(row.top(), pane.top() + header),
+                    _ => assert!((row.center().y - pane.center().y - header / 2.).abs() <= px(1.)),
+                }
+            })
+        });
+        click(cx, "tab-Unassigned");
+    }
+    click(cx, "tab-UI");
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).scroll.logical_scroll_top().item_ix),
+        0
     );
 }

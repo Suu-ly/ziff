@@ -5,7 +5,26 @@ use crate::{
 };
 use std::{collections::HashMap, ops::Range};
 
-pub type Anchor = (usize, usize, usize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    File(usize),
+    Lines(usize, usize, usize),
+}
+
+impl Anchor {
+    pub fn file(self) -> usize {
+        match self {
+            Self::File(file) | Self::Lines(file, ..) => file,
+        }
+    }
+
+    fn placement(self) -> (usize, Option<usize>) {
+        match self {
+            Self::File(file) => (file, None),
+            Self::Lines(file, _, last) => (file, Some(last)),
+        }
+    }
+}
 
 struct NoteHighlight {
     side: Side,
@@ -15,21 +34,24 @@ struct NoteHighlight {
 #[derive(Default)]
 pub struct NoteIndex {
     highlights: HashMap<(usize, usize), Vec<NoteHighlight>>,
-    after: HashMap<(usize, usize), Vec<usize>>,
+    after: HashMap<(usize, Option<usize>), Vec<usize>>,
 }
 
 impl NoteIndex {
     pub fn build(review: &Review, notes: &[Note], anchors: &[Option<Anchor>]) -> Self {
         let mut index = Self::default();
         for (i, (note, anchor)) in notes.iter().zip(anchors).enumerate() {
-            let Some((file, first, last)) = *anchor else {
+            let Some(anchor) = *anchor else {
                 continue;
             };
             if note.resolved {
                 continue;
             }
+            index.after.entry(anchor.placement()).or_default().push(i);
+            let Anchor::Lines(file, first, last) = anchor else {
+                continue;
+            };
             let lines = &review.files[file].lines;
-            index.after.entry((file, last)).or_default().push(i);
             for (offset, line) in lines[first..=last].iter().enumerate() {
                 let ix = first + offset;
                 if let Some(range) = note_bytes(note, first..=last, ix, line) {
@@ -61,20 +83,34 @@ impl NoteIndex {
         }
         let code = std::mem::take(rows);
         rows.reserve(code.len() + self.after.len());
-        for row in code {
+        let mut code = code.into_iter().peekable();
+        while let Some(row) = code.next() {
             rows.push(row);
-            let Row::Code(file, a, b) = row else { continue };
-            for line in a.into_iter().chain(b.filter(|b| Some(*b) != a)) {
-                if let Some(notes) = self.after.get(&(file, line)) {
+            let file = row.file();
+            let mut append = |line| {
+                let key = (file, line);
+                if let Some(notes) = self.after.get(&key) {
                     for &i in notes {
                         if draft.is_none_or(|(_, edited)| edited != Some(i)) {
                             rows.push(Row::Note(file, i));
                         }
                     }
                 }
-                if draft.is_some_and(|((f, _, last), _)| (f, last) == (file, line)) {
+                if draft.is_some_and(|(anchor, _)| anchor.placement() == key) {
                     rows.push(Row::Draft(file));
                 }
+            };
+            match row {
+                // A collapsed file has only a header.
+                Row::Header(_) if code.peek().is_some_and(|next| next.file() == file) => {
+                    append(None)
+                }
+                Row::Code(_, a, b) => {
+                    for line in a.into_iter().chain(b.filter(|b| Some(*b) != a)) {
+                        append(Some(line));
+                    }
+                }
+                _ => {}
             }
         }
     }

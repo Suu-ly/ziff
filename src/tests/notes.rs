@@ -2,6 +2,13 @@ use super::*;
 use crate::viewer::{Page, Row, Viewer};
 use gpui::{Entity, VisualTestContext, point, px, size};
 
+fn range_anchor(anchor: crate::annotations::Anchor) -> (usize, usize, usize) {
+    let crate::annotations::Anchor::Lines(file, first, last) = anchor else {
+        panic!("expected a range note")
+    };
+    (file, first, last)
+}
+
 pub(super) fn show_notes(view: &Entity<Viewer>, cx: &mut VisualTestContext, comments: &[&str]) {
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
@@ -31,6 +38,114 @@ pub(super) fn show_notes(view: &Entity<Viewer>, cx: &mut VisualTestContext, comm
         })
     });
     cx.run_until_parked();
+}
+
+#[gpui::test]
+fn panel_edit_only_scrolls_to_reveal_clipped_fields(cx: &mut gpui::TestAppContext) {
+    use gpui::Focusable;
+
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let long = "A long note.\n".repeat(30);
+    for (width, height, count, steps) in [(1440., 700., 12, 0), (850., 600., 40, 5)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        let zoom = cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                for _ in 0..steps {
+                    v.change_zoom(1, w, cx);
+                }
+                v.state.zoom
+            })
+        });
+        let mut comments = vec!["short"; count];
+        comments[5] = &long;
+        show_notes(&view, cx, &comments);
+        let scroll = cx.update(|_, cx| view.read(cx).notes_scroll.clone());
+        let viewport = scroll.bounds();
+        let move_by = |cx: &mut VisualTestContext, delta| {
+            scroll.set_offset(point(px(0.), scroll.offset().y + delta));
+            advance_animation(cx, 16);
+        };
+        let visible = viewport.bottom() - zoom.px(24.);
+        for (selector, bottom) in [
+            ("panel-note-actions-3", visible),
+            ("panel-note-actions-3", viewport.bottom()),
+            ("panel-note-actions-5", viewport.top() + zoom.px(40.)),
+        ] {
+            let row = cx.debug_bounds(selector).unwrap();
+            move_by(cx, bottom - row.bottom());
+            let row = cx.debug_bounds(selector).unwrap();
+            let before = scroll.offset();
+            cx.simulate_click(
+                point(row.left() + px(16.), row.center().y),
+                Default::default(),
+            );
+            advance_animation(cx, 32);
+            let fields = cx.debug_bounds("Note editor fields").unwrap();
+            assert!(
+                fields.top() >= viewport.top() && fields.bottom() <= viewport.bottom(),
+                "{fields:?} outside {viewport:?}"
+            );
+            cx.update(|w, cx| {
+                let v = view.read(cx);
+                assert!(v.ui.note.read(cx).focus_handle(cx).is_focused(w));
+            });
+            if bottom == visible {
+                assert_eq!(
+                    scroll.offset(),
+                    before,
+                    "{fields:?} in {viewport:?}, was {row:?}"
+                );
+            } else if bottom == viewport.bottom() {
+                assert!(scroll.offset().y < before.y);
+                assert_eq!(fields.bottom(), viewport.bottom());
+            } else {
+                assert!(scroll.offset().y > before.y);
+                assert_eq!(fields.top(), viewport.top());
+                let content = cx.debug_bounds("Note text input content").unwrap();
+                let input = cx.debug_bounds("Note text input viewport").unwrap();
+                assert!(content.size.height > input.size.height);
+                if steps > 0 {
+                    assert_eq!(fields.bottom(), viewport.bottom());
+                }
+            }
+            let edited = scroll.offset().y;
+            move_by(cx, -px(80.));
+            assert_eq!(scroll.offset().y, edited - px(80.));
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+        }
+    }
+}
+
+#[gpui::test]
+fn minimum_window_keeps_panel_actions_visible_at_max_zoom(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(850.), px(540.)));
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            for _ in 0..6 {
+                v.change_zoom(1, w, cx);
+            }
+        })
+    });
+    show_notes(&view, cx, &[&"a long note\n".repeat(20)]);
+    cx.update(|w, cx| view.update(cx, |v, cx| v.edit_note(0, false, w, cx)));
+    advance_animation(cx, 32);
+    let viewport = cx.debug_bounds("Notes viewport").unwrap();
+    let input = cx.debug_bounds("Note text input").unwrap();
+    let actions = cx.debug_bounds("Note editor actions").unwrap();
+    for bounds in [input, actions] {
+        assert!(
+            bounds.top() >= viewport.top()
+                && bounds.bottom() <= viewport.bottom()
+                && bounds.left() >= viewport.left()
+                && bounds.right() <= viewport.right(),
+            "{bounds:?} outside {viewport:?}"
+        );
+    }
+    assert!(input.size.width > px(100.) && input.right() <= actions.left());
 }
 
 fn delete_from(cx: &mut VisualTestContext, actions: &'static str) {
@@ -141,7 +256,7 @@ fn deleting_inline_removes_highlights_before_the_last_panel_card_exits(
     let (data, view, cx) = open_view(&repo, cx);
     cx.simulate_resize(size(px(1440.), px(900.)));
     show_notes(&view, cx, &["only"]);
-    let line = cx.update(|_, cx| view.read(cx).anchors[0].unwrap().1);
+    let line = cx.update(|_, cx| range_anchor(view.read(cx).anchors[0].unwrap()).1);
     assert!(cx.update(|_, cx| {
         !view
             .read(cx)
@@ -304,7 +419,7 @@ pub(super) fn assert_refresh_blocks_notes(
     let anchor = v.inline_draft;
     assert_eq!(v.draft.as_ref().unwrap().0, Some(0));
     assert_eq!(v.draft_row.is_some(), anchor.is_some());
-    let (file, line, _) = v.anchors[0].unwrap();
+    let (file, line, _) = range_anchor(v.anchors[0].unwrap());
     let start = Pos {
         file,
         side: Side::Source,
@@ -366,7 +481,7 @@ fn refresh_moves_a_new_draft_and_preserves_undo(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     cx.update(|_, cx| {
         let v = view.read(cx);
-        let (file, line, _) = v.inline_draft.unwrap();
+        let (file, line, _) = range_anchor(v.inline_draft.unwrap());
         assert_eq!(file, 1);
         assert_eq!(v.review.files[file].lines[line].new, Some(2));
         assert_eq!(v.rows[v.draft_row.unwrap()], Row::Draft(file));
@@ -613,7 +728,8 @@ fn refresh_preserves_inline_and_panel_edits_while_replacing_the_diff(
             assert_eq!(v.draft.as_ref().unwrap().0, Some(0));
             assert_eq!(v.ui.note.read(cx).value().as_str(), "new edits");
             let anchor = v.anchors[0].unwrap();
-            assert_eq!(v.review.files[anchor.0].lines[anchor.1].new, Some(2));
+            let (file, first, _) = range_anchor(anchor);
+            assert_eq!(v.review.files[file].lines[first].new, Some(2));
             assert_eq!(v.inline_draft, inline.then_some(anchor));
             assert_eq!(v.draft_row.is_some(), inline);
             assert_eq!(v.state.notes.len(), 2);
@@ -930,7 +1046,7 @@ fn only_explicit_note_reveals_survive_inline_editing(cx: &mut gpui::TestAppConte
     show_notes(&view, cx, &["saved", "other"]);
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
-            let (_, line, _) = v.anchors[0].unwrap();
+            let (_, line, _) = range_anchor(v.anchors[0].unwrap());
             let revealed = |v: &Viewer| {
                 v.projection(0)
                     .is_none_or(|d| d.material(Side::Source, line))
@@ -991,7 +1107,7 @@ fn cancelling_a_whitespace_draft_keeps_the_find_result_visible(cx: &mut gpui::Te
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
             assert_eq!(v.hits.len(), 1);
-            let first = v.inline_draft.unwrap().1;
+            let first = range_anchor(v.inline_draft.unwrap()).1;
             let second = v.hits[0].first;
             let visible = |v: &Viewer, line| {
                 v.projection(0)
@@ -1117,7 +1233,8 @@ fn refresh_draft_follows_consecutive_renames_and_reordering(cx: &mut gpui::TestA
         cx.run_until_parked();
         cx.update(|_, cx| {
             let v = view.read(cx);
-            let (file, first, last) = v.inline_draft.expect("draft follows the renamed file");
+            let (file, first, last) =
+                range_anchor(v.inline_draft.expect("draft follows the renamed file"));
             assert_eq!(file, expected);
             assert_eq!(v.review.files[file].before, Path::new("file00.txt"));
             assert_eq!(v.review.files[file].path, Path::new(to));
@@ -1158,4 +1275,228 @@ fn restart_requires_a_saved_review_and_no_open_note(cx: &mut gpui::TestAppContex
             assert!(v.prepare_restart(cx));
         })
     });
+}
+
+#[test]
+fn deleted_file_note_opens_the_original_snapshot_after_restore() {
+    let repo = repository();
+    let root = repo.path();
+    let path = root.join("removed.txt");
+    fs::write(&path, "original\n").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "topic"]);
+    fs::remove_file(&path).unwrap();
+    commit(root, "delete");
+    let review = git::compare(root, "topic", "main").unwrap();
+    let note = Note::for_file(&review, 0);
+
+    run(root, &["restore", "--source=main", "--", "removed.txt"]);
+    commit(root, "restore");
+    let updated = git::compare(root, "topic", "main").unwrap();
+    let anchor = note.locate(&updated);
+    assert!(anchor.is_none());
+    fs::write(&path, "local edits\n").unwrap();
+    let target = crate::editor::EditorTarget::from_note(&updated, &note, anchor);
+    let data = tempfile::tempdir().unwrap();
+    assert_eq!(target.line, 1);
+    let snapshot = target.resolve(data.path()).unwrap();
+    assert_eq!(fs::read_to_string(snapshot).unwrap(), "original\n");
+    assert_eq!(note.side, Side::Base);
+    assert_eq!(note.rev, review.base);
+}
+
+#[gpui::test]
+fn file_notes_stack_above_code_and_survive_refresh(cx: &mut gpui::TestAppContext) {
+    use crate::annotations::Anchor;
+    let repo = panels::comparison(1);
+    let (data, view, cx) = open_view(&repo, cx);
+    let click = |cx: &mut VisualTestContext, id| {
+        let bounds = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("Missing {id}"));
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.run_until_parked();
+    };
+    let header = cx.debug_bounds("card-title-0").unwrap();
+    let add = cx.debug_bounds("add-file-note-0").unwrap();
+    assert!(add.right() <= cx.debug_bounds("open-file-0").unwrap().left());
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.toggle_file(0);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    for (i, text) in ["First concern", "Second concern"].into_iter().enumerate() {
+        click(cx, "add-file-note-0");
+        let editor = cx.debug_bounds("Diff note editor").unwrap();
+        assert_eq!(editor.left() - header.left(), px(4.));
+        assert_eq!(header.right() - editor.right(), px(4.));
+        if i == 1 {
+            let first = cx.debug_bounds("inline-note-card-0").unwrap();
+            assert_eq!(editor.top() - first.bottom(), px(4.));
+        }
+        cx.simulate_input(text);
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.inline_draft, Some(Anchor::File(0)));
+                assert_eq!(v.rows[i + 1], Row::Draft(0));
+                assert!(v.selection.is_none());
+                v.begin_file_note(0, w, cx);
+                assert_eq!(v.ui.note.read(cx).value().as_str(), text);
+                v.save_note(w, cx);
+            })
+        });
+        cx.run_until_parked();
+    }
+    let saved = State::load(data.path()).unwrap();
+    assert_eq!(saved.notes.len(), 2);
+    assert!(saved.notes.iter().all(|note| note.whole_file));
+    fs::write(repo.path().join("file00.txt"), "Entirely new content\n").unwrap();
+    commit(repo.path(), "rewrite");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    for split in [true, false] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.switch_layout(split, cx);
+                assert_eq!(v.anchors, [Some(Anchor::File(0)); 2]);
+                assert_eq!(
+                    &v.rows[..3],
+                    &[Row::Header(0), Row::Note(0, 0), Row::Note(0, 1)]
+                );
+                assert!(v.note_index.ranges(0, 0, None).is_empty());
+                assert_eq!(
+                    v.state.notes[1].format(&v.review, v.anchors[1]),
+                    "File: file00.txt\nReviewer note: Second concern"
+                );
+            })
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("inline-note-card-0").unwrap();
+        let second = cx.debug_bounds("inline-note-card-1").unwrap();
+        assert_eq!(first.left() - header.left(), px(4.));
+        assert_eq!(header.right() - first.right(), px(4.));
+        assert_eq!(first.top() - header.bottom(), px(4.));
+        assert_eq!(second.top() - first.bottom(), px(4.));
+        assert_eq!(
+            cx.debug_bounds("row-3").unwrap().top() - second.bottom(),
+            px(4.)
+        );
+    }
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.resolve_note(1, cx);
+            v.toggle_file(0);
+            assert!(!v.rows.contains(&Row::Note(0, 0)));
+            v.go_to_note(1, w, cx);
+            assert_eq!(
+                v.pending_reveal,
+                Some(crate::viewer::DiffReveal::Visible(0))
+            );
+            assert!(v.state.notes[1].resolved);
+            assert_eq!(v.rows[1], Row::Note(0, 0));
+            assert!(!v.rows.contains(&Row::Note(0, 1)));
+        })
+    });
+}
+
+#[gpui::test]
+fn panel_centers_the_requested_card_even_when_notes_share_lines(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(3);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(1520.), px(660.)));
+    show_notes(&view, cx, &["First", &"Longer note. ".repeat(24)]);
+    for split in [true, false] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let at = |line| Pos {
+                    file: 0,
+                    side: Side::Source,
+                    line: v.review.files[0]
+                        .lines
+                        .iter()
+                        .position(|l| l.new == Some(line))
+                        .unwrap(),
+                    byte: 1,
+                };
+                let note = Note::from_range(&v.review, at(1), at(40)).unwrap();
+                for n in &mut v.state.notes {
+                    *n = Note {
+                        comment: n.comment.clone(),
+                        ..note.clone()
+                    };
+                }
+                v.anchors();
+                v.switch_layout(split, cx);
+                v.rebuild();
+            })
+        });
+        cx.run_until_parked();
+        for i in [1, 0, 1] {
+            cx.update(|w, cx| view.update(cx, |v, cx| v.go_to_note(i, w, cx)));
+            cx.run_until_parked();
+            let pane = cx.debug_bounds("Diff pane").unwrap();
+            if split {
+                let divider = cx.debug_bounds("Note divider").unwrap();
+                assert_eq!(divider.left(), pane.center().x);
+                assert_eq!(divider.size.width, px(1.));
+                assert!(cx.update(|_, cx| {
+                    let v = view.read(cx);
+                    v.rows.iter().enumerate().any(|(index, row)| {
+                        matches!(row, Row::Note(..))
+                            && v.scroll.bounds_for_item(index).is_some_and(|b| {
+                                b.top() == divider.top() && b.bottom() == divider.bottom()
+                            })
+                    })
+                }));
+            }
+            let card = cx
+                .debug_bounds(if i == 1 {
+                    "inline-note-card-1"
+                } else {
+                    "inline-note-card-0"
+                })
+                .unwrap();
+            let expected = pane.center().y + px(crate::cards::HEADER_HEIGHT / 2.);
+            assert!(
+                (card.center().y - expected).abs() <= px(2.),
+                "note {i} split {split} {card:?} expected {expected:?}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn stacked_range_notes_keep_one_scaled_gap_while_editing(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(1720.), px(980.)));
+    show_notes(&view, cx, &["first", "second"]);
+    for (split, theme) in [(true, "GitHub Light"), (false, "GitHub Dark")] {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.state.theme = theme.into();
+                v.set_theme(w, cx);
+                v.change_zoom(1, w, cx);
+                v.switch_layout(split, cx);
+            })
+        });
+        cx.run_until_parked();
+        let gap = cx.update(|_, cx| view.read(cx).state.zoom.px(4.));
+        let pane = cx.debug_bounds("Diff pane").unwrap();
+        let first = cx.debug_bounds("inline-note-card-0").unwrap();
+        let second = cx.debug_bounds("inline-note-card-1").unwrap();
+        assert!((pane.right() - first.right() - gap).abs() <= px(1.));
+        assert!((second.top() - first.bottom() - gap).abs() <= px(1.));
+        cx.update(|w, cx| view.update(cx, |v, cx| v.edit_note(1, true, w, cx)));
+        cx.run_until_parked();
+        let first = cx.debug_bounds("inline-note-card-0").unwrap();
+        let editor = cx.debug_bounds("Diff note editor").unwrap();
+        assert!((editor.left() - first.left()).abs() <= px(1.));
+        assert!((editor.right() - first.right()).abs() <= px(1.));
+        assert!((editor.top() - first.bottom() - gap).abs() <= px(1.));
+        cx.update(|w, cx| view.update(cx, |v, cx| v.cancel_note(w, cx)));
+        cx.run_until_parked();
+    }
 }

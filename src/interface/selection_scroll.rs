@@ -277,7 +277,8 @@ pub(super) enum InputFrame {
         padding: Rems,
     },
     Note {
-        available: Option<Pixels>,
+        available: Pixels,
+        inline: bool,
         outgoing: bool,
         disabled: bool,
         scroll: ScrollHandle,
@@ -297,6 +298,10 @@ struct InputLayout {
     input: AnyElement,
     line_height: Pixels,
     cap: Pixels,
+}
+
+pub(super) fn note_input_inset() -> Pixels {
+    gpui_component::Size::Medium.input_py() + px(1.)
 }
 
 impl ScrollableInput {
@@ -323,35 +328,38 @@ impl ScrollableInput {
             }
             InputFrame::Note {
                 available,
+                inline,
                 outgoing,
                 disabled,
                 ..
             } => {
                 let theme = Theme::global(cx);
-                let padding = gpui_component::Size::Medium.input_py();
-                let line_height = w.rem_size() * 1.25;
-                let cap = line_height * 6.;
-                let cap = available
-                    .map_or(cap, |h| cap.min(h - (padding + px(1.)) * 2.))
-                    .max(px(1.));
+                let inset = note_input_inset();
+                let line_height = dp(NOTE_LINE_HEIGHT).to_pixels(w.rem_size());
+                let minimum = if inline { px(1.) } else { line_height };
+                let cap = (available - inset * 2.).clamp(minimum, line_height * 6.);
+                let focused = !disabled && self.field.read(cx).focus_handle(cx).is_focused(w);
                 let radius = 12.;
                 let frame = div()
                     .w_full()
+                    .min_w_0()
                     .rounded(dp(radius))
                     .bg(if disabled {
                         theme.muted
+                    } else if inline {
+                        rgb(self.colors.surface(Surface::INPUT)).into()
                     } else {
                         theme.background
                     })
-                    .py(padding)
+                    .py(inset - px(1.))
                     .border_1()
-                    .border_color(
-                        if !disabled && self.field.read(cx).focus_handle(cx).is_focused(w) {
-                            theme.ring
-                        } else {
-                            theme.input
-                        },
-                    )
+                    .border_color(if inline {
+                        rgb(self.colors.input_border(focused)).into()
+                    } else if focused {
+                        theme.ring
+                    } else {
+                        theme.input
+                    })
                     .when(theme.shadow, |s| s.shadow_xs());
                 InputLayout {
                     name: "Note text input",
@@ -484,6 +492,18 @@ impl InputViewport {
     }
 }
 
+pub(super) fn scroll_to_reveal(scroll: &ScrollHandle, bounds: Bounds<Pixels>) -> bool {
+    let viewport = scroll.bounds();
+    let delta = if bounds.top() < viewport.top() || bounds.size.height > viewport.size.height {
+        bounds.top() - viewport.top()
+    } else if bounds.bottom() > viewport.bottom() {
+        bounds.bottom() - viewport.bottom()
+    } else {
+        return false;
+    };
+    scroll_by(scroll, delta)
+}
+
 pub(super) fn scroll_by(scroll: &ScrollHandle, delta: Pixels) -> bool {
     let offset = scroll.offset();
     let y = (offset.y - delta).clamp(-scroll.max_offset().height, px(0.));
@@ -492,4 +512,41 @@ pub(super) fn scroll_by(scroll: &ScrollHandle, delta: Pixels) -> bool {
     }
     scroll.set_offset(point(offset.x, y));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InputFrame, InputState, Palette, ScrollableInput, THEMES};
+    use gpui::{AppContext, Focusable, ScrollHandle, Styled, px, rgb};
+
+    #[gpui::test]
+    fn inline_note_field_matches_find_in_both_focus_states(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.add_empty_window().update(|w, cx| {
+            let field = cx.new(|cx| InputState::new(w, cx));
+            for focused in [false, true] {
+                if focused {
+                    w.focus(&field.read(cx).focus_handle(cx));
+                }
+                for name in THEMES {
+                    let p = Palette::new(name, false);
+                    let input = ScrollableInput {
+                        field: field.clone(),
+                        colors: p.for_dialog(),
+                        frame: InputFrame::Note {
+                            available: px(200.),
+                            inline: true,
+                            outgoing: false,
+                            disabled: false,
+                            scroll: ScrollHandle::new(),
+                        },
+                    };
+                    let mut frame = input.layout(w, cx).container;
+                    assert_eq!(frame.style().background, Some(rgb(p.layer).into()));
+                    let border = if focused { p.accent } else { p.layer };
+                    assert_eq!(frame.style().border_color, Some(rgb(border).into()));
+                }
+            }
+        });
+    }
 }

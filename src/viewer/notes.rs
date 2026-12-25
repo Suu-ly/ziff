@@ -25,7 +25,10 @@ impl NoteExit {
 }
 
 // Capture the updated revision, path and surrounding context for a new note.
-fn relocated_selection(review: &Review, note: &Note, (file, first, last): Anchor) -> Option<Note> {
+fn relocated_selection(review: &Review, note: &Note, anchor: Anchor) -> Option<Note> {
+    let Anchor::Lines(file, first, last) = anchor else {
+        return Some(Note::for_file(review, anchor.file()));
+    };
     let pos = |line, byte| Pos {
         file,
         side: note.side,
@@ -42,11 +45,38 @@ fn relocated_selection(review: &Review, note: &Note, (file, first, last): Anchor
 }
 
 impl Viewer {
+    pub(super) fn note_row(&self, index: usize, anchor: Anchor) -> Option<usize> {
+        let card = Row::Note(anchor.file(), index);
+        if let Some(row) = self.rows.iter().position(|r| *r == card) {
+            return Some(row);
+        }
+        // Resolved notes have no inline card. Keep their original destination.
+        match anchor {
+            Anchor::File(file) => self.rows.iter().position(|row| *row == Row::Header(file)),
+            Anchor::Lines(file, first, _) => self.rows.iter().position(|row| {
+                matches!(row, Row::Code(f, a, b)
+                    if *f == file && (*a == Some(first) || *b == Some(first)))
+            }),
+        }
+    }
+
+    // Each card owns its top gap. Only the last card adds a bottom gap.
+    pub(crate) fn note_bottom_inset(&self, row: usize) -> f32 {
+        match self.rows.get(row + 1) {
+            Some(Row::Note(..) | Row::Draft(_)) => 0.,
+            _ => FLOATING_INSET,
+        }
+    }
+
+    pub(crate) fn split_note(&self, file: usize, note: &Note) -> bool {
+        !note.whole_file && self.state.split && !self.review.files[file].whole()
+    }
+
     // Changing groups hides the editor with its file. Keep the draft and undo
     // history alive, and never reveal a file from a different group.
     pub(crate) fn visible_inline_draft(&self) -> Option<Anchor> {
         self.inline_draft
-            .filter(|&(file, _, _)| self.groups.filter.includes(file))
+            .filter(|a| self.groups.filter.includes(a.file()))
     }
 
     // Keep the input entity (including its undo history) alive. Only remap the
@@ -59,7 +89,7 @@ impl Viewer {
             return;
         };
         if self.inline_draft.is_some_and(|previous| previous != anchor) {
-            self.collapsed.remove(&anchor.0);
+            self.collapsed.remove(&anchor.file());
         }
         self.draft = Some((index, note));
         self.inline_draft = self.inline_draft.map(|_| anchor);
@@ -74,7 +104,7 @@ impl Viewer {
             return None;
         }
         let Some(index) = *index else {
-            let previous_file = self.inline_draft?.0;
+            let previous_file = self.inline_draft?.file();
             let file = match mapped {
                 Some(mapping) => mapping.file_by_path(previous_file)?,
                 None => previous_file,
@@ -103,7 +133,7 @@ impl Viewer {
             return None;
         }
         let original = if note.origin.is_some() {
-            note.locate_in_file(&self.review, anchor.0)?
+            note.locate_in_file(&self.review, anchor.file())?
         } else {
             note.locate(&self.review)?
         };
@@ -112,7 +142,7 @@ impl Viewer {
 
     pub(super) fn rebuild_notes(&mut self, cx: &mut Context<Self>) {
         let changed = self.sync_draft_reveal(FilterChange::Preferences);
-        if let Some((file, _, last)) = self.visible_inline_draft() {
+        if let Some(Anchor::Lines(file, _, last)) = self.visible_inline_draft() {
             // The editor follows the last line. Keep folds inside the selection intact.
             self.reveal_original(file, last..last + 1);
         }
@@ -153,7 +183,7 @@ impl Viewer {
     }
 
     fn prepare_inline_draft(&mut self, anchor: Anchor, change: FilterChange) {
-        let (file, _, _) = anchor;
+        let file = anchor.file();
         let hidden = self.shown.binary_search(&file).is_err();
         if hidden && matches!(change, FilterChange::NewComparison) {
             self.draft = None;

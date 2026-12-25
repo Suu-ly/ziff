@@ -64,12 +64,12 @@ impl EditorTarget {
         anchor: Option<crate::annotations::Anchor>,
     ) -> Self {
         let base = note.side == crate::store::Side::Base;
-        if let Some((fi, _, _)) = anchor {
+        if let Some(target) = anchor {
             return Self::from_review(
                 review,
-                &review.files[fi],
+                &review.files[target.file()],
                 base,
-                note.location(review, anchor).first,
+                note.location(review, anchor).first.max(1),
             );
         }
         Self {
@@ -79,7 +79,7 @@ impl EditorTarget {
             historical: true,
             revision: note.rev.clone(),
             path: note.path.clone(),
-            line: note.first,
+            line: note.first.max(1),
         }
     }
     #[cfg(test)]

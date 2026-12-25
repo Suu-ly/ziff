@@ -44,7 +44,7 @@ impl Viewer {
                 column()
                     .flex_shrink_0()
                     .px_2()
-                    .pt(dp(if i == 0 { 8. } else { 4. }))
+                    .when(i > 0, |row| row.pt_1())
                     .when(i + 1 == panel.commands.len(), |row| row.pb_2())
                     .child(
                         self.shortcut_row(i, cmd, panel, w, cx)

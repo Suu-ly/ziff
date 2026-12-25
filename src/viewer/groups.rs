@@ -328,22 +328,29 @@ impl Viewer {
         }
     }
 
-    fn select_group(&mut self, id: usize, cx: &mut Context<Self>) {
-        if id == self.groups.active() {
-            return;
-        }
+    fn activate_group(&mut self, id: usize, cx: &mut Context<Self>) {
         self.groups.filter.active = id;
         self.group_tabs
             .update(cx, |tabs, cx| tabs.activate(Some(self.groups.index()), cx));
-        self.refresh_group(true, cx);
     }
 
-    pub(super) fn follow_note_group(&mut self, file: usize, cx: &mut Context<Self>) {
-        let id = self.groups.owner(file);
+    fn select_group(&mut self, id: usize, cx: &mut Context<Self>) {
         if id != self.groups.active() {
-            self.groups.visit(id);
-            self.select_group(id, cx);
+            self.activate_group(id, cx);
+            self.refresh_group(true, cx);
         }
+    }
+
+    pub(super) fn follow_note_group(&mut self, file: usize, cx: &mut Context<Self>) -> bool {
+        let id = self.groups.owner(file);
+        if id == self.groups.active() {
+            return false;
+        }
+        self.groups.visit(id);
+        self.activate_group(id, cx);
+        // Note navigation supplies its own destination instead of the first file.
+        self.refilter(cx);
+        true
     }
 
     pub(super) fn on_group_tab(

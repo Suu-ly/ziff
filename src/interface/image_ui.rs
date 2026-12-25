@@ -12,7 +12,7 @@ impl Viewer {
         };
         let id = ("svg-toggle", file);
         let p = self.colors;
-        if to_preview && self.inline_draft.is_some_and(|(fi, _, _)| fi == file) {
+        if to_preview && !self.can_preview_svg(file) {
             return button_frame(id)
                 .size(dp(ICON_BUTTON_SIZE))
                 .map(disabled_style::block_parent)
@@ -27,7 +27,7 @@ impl Viewer {
         }
         let button = icon_control(id, action, glyph, false, p);
         let button = self
-            .header_control(Location::Diff(file), button, cx, move |v, cx| {
+            .header_control(Location::Diff(file), button, cx, move |v, _, cx| {
                 v.set_svg_mode(file, to_preview, cx);
             })
             .debug_selector(move || format!("svg-{name}-{file}"));
@@ -46,7 +46,7 @@ impl Viewer {
             ("Show SVG text", Symbol::AlignLeft)
         };
         let button = icon_control("file-svg-toggle", action, icon, false, self.colors);
-        self.header_control(Location::Tab(tab), button, cx, move |v, cx| {
+        self.header_control(Location::Tab(tab), button, cx, move |v, _, cx| {
             v.set_file_svg_text(!text, cx);
         })
     }
@@ -72,7 +72,7 @@ impl Viewer {
         };
         let button = icon_control(id, action, icon, false, self.colors);
         header.child(
-            self.header_control(location, button, cx, move |v, cx| {
+            self.header_control(location, button, cx, move |v, _, cx| {
                 if v.previews.playback(location, pair) == Some(paused) {
                     v.previews.toggle(location, cx.background_executor().now());
                 }

@@ -1,3 +1,4 @@
+use crate::annotations::Anchor;
 use crate::git::{File, Line, Review};
 use anyhow::{Context, Result, anyhow};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -403,6 +404,8 @@ pub struct Pos {
 pub struct Note {
     #[serde(skip)]
     pub(crate) row_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_file: bool,
     pub repo: PathBuf,
     pub source: String,
     pub target: String,
@@ -446,6 +449,43 @@ impl Note {
                 session.is_none_or(|s| s.target == o.id.target && s.provider == o.id.provider)
             })
     }
+    pub fn for_file(r: &Review, file: usize) -> Self {
+        let file = &r.files[file];
+        let side = if file.status == 'D' {
+            Side::Base
+        } else {
+            Side::Source
+        };
+        Self::for_file_side(r, file, side)
+    }
+    fn for_file_side(r: &Review, file: &File, side: Side) -> Self {
+        let (rev, path) = match side {
+            Side::Base => (&r.base, &file.before),
+            Side::Source => (&r.head, &file.path),
+        };
+        Self {
+            row_id: None,
+            whole_file: true,
+            repo: r.root.clone(),
+            source: r.source.clone(),
+            target: r.target.clone(),
+            rev: rev.clone(),
+            path: path.clone(),
+            origin: None,
+            base_is_target: r.pins.exact() && side == Side::Base,
+            side,
+            first: 0,
+            last: 0,
+            start_col: 0,
+            end_col: 0,
+            excerpt: String::new(),
+            full_lines: Vec::new(),
+            preceding: None,
+            following: None,
+            comment: String::new(),
+            resolved: false,
+        }
+    }
     pub fn from_range(r: &Review, a: Pos, b: Pos) -> Option<Self> {
         if (a.file, a.side) != (b.file, b.side) {
             return None;
@@ -487,23 +527,7 @@ impl Note {
                 .map(|l| l.text.to_string())
         };
         Some(Self {
-            row_id: None,
-            repo: r.root.clone(),
-            source: r.source.clone(),
-            target: r.target.clone(),
-            origin: None,
-            base_is_target: r.pins.exact() && a.side == Side::Base,
-            rev: if a.side == Side::Base {
-                r.base.clone()
-            } else {
-                r.head.clone()
-            },
-            path: if a.side == Side::Base {
-                f.before.clone()
-            } else {
-                f.path.clone()
-            },
-            side: a.side,
+            whole_file: false,
             first,
             last,
             start_col: a.byte,
@@ -512,11 +536,17 @@ impl Note {
             full_lines,
             preceding: nearby(first.saturating_sub(1)),
             following: nearby(last + 1),
-            comment: String::new(),
-            resolved: false,
+            ..Self::for_file_side(r, f, a.side)
         })
     }
-    pub fn locate(&self, r: &Review) -> Option<(usize, usize, usize)> {
+    pub fn locate(&self, r: &Review) -> Option<Anchor> {
+        if self.whole_file {
+            return r
+                .files
+                .iter()
+                .position(|f| f.path == self.path)
+                .map(Anchor::File);
+        }
         let fi = r.files.iter().position(|f| {
             if self.side == Side::Base {
                 f.before == self.path
@@ -526,15 +556,14 @@ impl Note {
         })?;
         self.locate_in_file(r, fi)
     }
-    pub(crate) fn locate_in_file(
-        &self,
-        r: &Review,
-        fi: usize,
-    ) -> Option<crate::annotations::Anchor> {
+    pub(crate) fn locate_in_file(&self, r: &Review, fi: usize) -> Option<Anchor> {
         if self.origin.as_ref().is_some_and(|o| o.outdated) {
             return None;
         }
         let f = r.files.get(fi)?;
+        if self.whole_file {
+            return Some(Anchor::File(fi));
+        }
         let (rev, path) = match self.side {
             Side::Base => (&r.base, &f.before),
             Side::Source => (&r.head, &f.path),
@@ -573,16 +602,12 @@ impl Note {
                     }
             });
         let (_, chunk) = matches.next()?;
-        let found = (fi, chunk[0].0, chunk.last()?.0);
+        let found = Anchor::Lines(fi, chunk[0].0, chunk.last()?.0);
         matches.next().is_none().then_some(found)
     }
-    pub fn location<'a>(
-        &'a self,
-        review: &'a Review,
-        anchor: Option<crate::annotations::Anchor>,
-    ) -> NoteLocation<'a> {
+    pub fn location<'a>(&'a self, review: &'a Review, anchor: Option<Anchor>) -> NoteLocation<'a> {
         let is_base = self.side == Side::Base;
-        if let Some((fi, a, b)) = anchor {
+        if let Some(Anchor::Lines(fi, a, b)) = anchor {
             let f = &review.files[fi];
             if let (Some(first), Some(last)) =
                 (self.side.number(&f.lines[a]), self.side.number(&f.lines[b]))
@@ -602,13 +627,20 @@ impl Note {
             base: is_base.then_some((&self.target, &self.rev, self.base_is_target)),
         }
     }
-    pub fn format(&self, r: &Review, anchor: Option<crate::annotations::Anchor>) -> String {
+    pub fn format(&self, r: &Review, anchor: Option<Anchor>) -> String {
         let NoteLocation {
             path,
             first,
             last,
             base,
         } = self.location(r, anchor);
+        if self.whole_file {
+            return format!(
+                "File: {}\nReviewer note: {}",
+                path.display(),
+                self.attributed_comment()
+            );
+        }
         let range = if first == last {
             first.to_string()
         } else {

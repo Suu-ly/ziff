@@ -213,6 +213,7 @@ enum Item {
     Open,
     Path,
     FileView,
+    RevealAll,
     Find,
     Note,
     Copy,
@@ -397,6 +398,13 @@ impl Viewer {
         if word.is_some() {
             items.push(Item::Definition);
         }
+        if !self.files.enabled
+            && self.incoming.is_none()
+            && let Subject::File(file) = origin.subject()
+            && self.has_hidden_lines(file)
+        {
+            items.push(Item::RevealAll);
+        }
         if !self.files.enabled && self.can_edit_groups() {
             if matches!(origin, MenuOrigin::Folder(_)) {
                 items.clear();
@@ -491,6 +499,11 @@ impl Viewer {
                 }
             }
             Item::Open => self.open_target(menu.target, cx),
+            Item::RevealAll => {
+                if let Subject::File(file) = menu.origin.subject() {
+                    self.reveal_all_lines(file, cx);
+                }
+            }
             Item::FileView => {
                 if let Some(destination) = menu.file_view {
                     self.open_in_file_view(destination, w, cx);
@@ -586,6 +599,7 @@ impl Viewer {
                     Item::Open => ("Open in Editor", Symbol::Open),
                     Item::Path => ("Copy File Path", Symbol::Copy),
                     Item::FileView => ("Open in File View", Symbol::File),
+                    Item::RevealAll => ("Reveal all lines", Symbol::Eye),
                     Item::Find => ("Find", Symbol::Find),
                     Item::Note => ("Add Note", Symbol::AddNote),
                     Item::Copy => ("Copy", Symbol::Copy),

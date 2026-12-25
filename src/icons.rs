@@ -54,6 +54,7 @@ tabler_icons! {
     Close => ("x", 16),
     CategoryPlus => ("category-plus", 16),
     Plus => ("plus", 16),
+    Eye => ("eye", 16),
     FoldDown => ("fold-down", 16),
     FoldUp => ("fold-up", 16),
     FolderOpen => ("folder", 16),

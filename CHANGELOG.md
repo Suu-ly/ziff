@@ -1,5 +1,11 @@
 # Ziff changelog
 
+## 2.0.2 — 2026-12-25
+
+- Choose **Add note** in a diff header to comment on the whole file. You can save multiple notes above the first line. Switching between SVG preview and source keeps your draft.
+- Right-click a diff header, its code or its sidebar entry and choose **Reveal all lines** to expand every hidden section in that file.
+- The Notes panel now centers the selected note in the diff, even when several notes share the same lines or you switch review groups. Editing scrolls only as needed to keep the field and actions visible at high zoom.
+
 ## 2.0.1 — 2026-12-25
 
 - The Notes badge now fits the count using your chosen font and zoom level. Single digits stay circular, and longer counts expand without changing height.

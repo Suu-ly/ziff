@@ -2036,6 +2036,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     assert_eq!(comment.left() - card.left(), px(12.));
     assert_eq!(card.right() - comment.right(), px(12.));
     assert_eq!(card.bottom() - actions.bottom(), px(12.));
+    assert_eq!(actions.top() - comment.bottom(), px(12.));
     click(cx, "Edit");
     cx.simulate_keystrokes("cmd-a");
     cx.simulate_input("Rename both constants.");
@@ -4395,7 +4396,10 @@ fn folded_context_and_persisted_annotation(cx: &mut gpui::TestAppContext) {
     });
     let fresh = git::compare(root, "feature", "main").unwrap();
     let note = State::load(data.path()).unwrap().notes.remove(0);
-    assert_eq!(note.locate(&fresh), Some((0, first, last)));
+    assert_eq!(
+        note.locate(&fresh),
+        Some(crate::annotations::Anchor::Lines(0, first, last))
+    );
     assert_eq!(fresh.files[0].gaps[1].hidden.len(), 58);
     use crate::viewer::Page;
     let snippet: String = crate::syntax::FONT_SAMPLE
@@ -4518,6 +4522,8 @@ fn folded_context_and_persisted_annotation(cx: &mut gpui::TestAppContext) {
             let card = cx.debug_bounds(card_id).unwrap();
             let fields = cx.debug_bounds("Note editor fields").unwrap();
             assert!(card.contains(&fields.center()));
+            let viewport = cx.debug_bounds("Notes viewport").unwrap();
+            assert!(fields.top() >= viewport.top() && fields.bottom() <= viewport.bottom());
             let replacement = format!("Edited at {width}");
             cx.simulate_keystrokes("cmd-a");
             cx.simulate_input(&replacement);
@@ -5590,7 +5596,7 @@ fn check_find_frames(
     let (release, gate) = async_channel::bounded(1);
     let original = cx.update(|_, cx| {
         view.update(cx, |v, _| {
-            v.find_frames = Some(Vec::new());
+            v.scroll_frames = Some(Vec::new());
             v.find_gate = Some(gate);
             v.document_scroll().logical_scroll_top()
         })
@@ -5618,7 +5624,7 @@ fn check_find_frames(
     set(cx, "");
     cx.update(|_, cx| {
         view.update(cx, |v, _| {
-            let frames = v.find_frames.take().unwrap();
+            let frames = v.scroll_frames.take().unwrap();
             assert!(frames.len() >= 5);
             for frame in frames {
                 assert_eq!(frame.item_ix, original.item_ix, "{short}");
@@ -5629,7 +5635,7 @@ fn check_find_frames(
             }
         })
     });
-    cx.update(|_, cx| view.update(cx, |v, _| v.find_frames = Some(vec![original])));
+    cx.update(|_, cx| view.update(cx, |v, _| v.scroll_frames = Some(vec![original])));
     set(cx, "source_118");
     cx.update(|_, cx| {
         view.update(cx, |v, _| {
@@ -5640,7 +5646,7 @@ fn check_find_frames(
                     && (a.offset_in_item - b.offset_in_item).abs() <= gpui::px(1.)
             };
             let mut moved = false;
-            for frame in v.find_frames.take().unwrap() {
+            for frame in v.scroll_frames.take().unwrap() {
                 moved |= same(frame, final_pos);
                 assert!(
                     same(frame, if moved { final_pos } else { original }),

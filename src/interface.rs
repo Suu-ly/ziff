@@ -46,6 +46,10 @@ use gpui_component::{
 };
 use std::ops::Range;
 
+const NOTE_ACTION_GAP: f32 = 12.;
+const NOTE_LINE_HEIGHT: f32 = 20.;
+const BUTTON_HEIGHT: f32 = 32.;
+
 pub fn row() -> Div {
     div().flex().items_center()
 }
@@ -381,7 +385,7 @@ pub fn button_body(
     cx: &App,
 ) -> Stateful<Div> {
     frame
-        .h(dp(32.))
+        .h(dp(BUTTON_HEIGHT))
         .px_3()
         .text_color(rgb(color))
         .debug_selector(|| text.to_string())
@@ -1490,6 +1494,11 @@ impl Viewer {
                                 self.diff_row(ix, w, cx)
                             }))
                         })
+                        .when(
+                            !self.files.enabled
+                                && matches!(self.pending_reveal, Some(DiffReveal::Note(_))),
+                            |pane| pane.child(self.note_positioner(cx)),
+                        )
                         .when(!self.files.enabled, |pane| {
                             pane.child(
                                 list(
@@ -1815,7 +1824,7 @@ impl Viewer {
         location: Location,
         button: Stateful<Div>,
         cx: &Context<Self>,
-        action: impl Fn(&mut Viewer, &mut Context<Viewer>) + 'static,
+        action: impl Fn(&mut Viewer, &mut Window, &mut Context<Viewer>) + 'static,
     ) -> Stateful<Div> {
         let document = self.document_target(match location {
             Location::Diff(_) => WorkspaceMode::Diff,
@@ -1829,7 +1838,7 @@ impl Viewer {
                     v.header_press = Some(target);
                 }),
             )
-            .on_click(cx.listener(move |v, event: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |v, event: &ClickEvent, w, cx| {
                 cx.stop_propagation();
                 if matches!(event, ClickEvent::Mouse(_)) && v.header_press.take() != Some(target) {
                     return;
@@ -1839,7 +1848,7 @@ impl Viewer {
                     Location::Tab(_) => document.current(v),
                 };
                 if valid {
-                    action(v, cx);
+                    action(v, w, cx);
                     cx.notify();
                 }
             }))
@@ -1913,7 +1922,7 @@ impl Viewer {
                                 )
                                 .child(identity),
                             cx,
-                            move |v, _| v.toggle_file(fi),
+                            move |v, _, _| v.toggle_file(fi),
                         ),
                     )
                     .child(list_button(
@@ -1932,6 +1941,22 @@ impl Viewer {
                             )
                         }
                     })
+                    .child(
+                        self.header_control(
+                            location,
+                            icon_control(
+                                ("add-file-note", fi),
+                                "Add note",
+                                Symbol::AddNote,
+                                false,
+                                p,
+                            )
+                            .debug_selector(move || format!("add-file-note-{fi}")),
+                            cx,
+                            move |v, w, cx| v.begin_file_note(fi, w, cx),
+                        )
+                        .map(|button| list_button(button, !self.files.enabled)),
+                    )
                     .child(
                         self.editor_button(("open", fi), location, cx, move |v, cx| {
                             v.open_file(fi, cx)
@@ -1955,7 +1980,7 @@ impl Viewer {
             false,
             self.colors,
         );
-        self.header_control(location, button, cx, open)
+        self.header_control(location, button, cx, move |v, _, cx| open(v, cx))
     }
 
     fn review_checkbox(&self, file: usize, cx: &Context<Self>) -> Stateful<Div> {
@@ -1990,7 +2015,7 @@ impl Viewer {
                         ))
                     }),
             );
-        self.header_control(Location::Diff(file), button, cx, move |v, cx| {
+        self.header_control(Location::Diff(file), button, cx, move |v, _, cx| {
             if v.reviewed.contains(&file) == checked {
                 v.toggle_reviewed(file, cx);
             }
@@ -2046,7 +2071,7 @@ impl Viewer {
                     .gap_1()
                     .px_3()
                     .py(dp(DIFF_BAND_PADDING))
-                    .bg(rgb(p.surface(Surface::HiddenLines)))
+                    .bg(rgb(p.gap_surface()))
                     .when(reveal_all, |r| r.child(action(gap.direction)))
                     .when(!reveal_all && (gap.has_previous || !gap.has_next), |r| {
                         r.child(action(RevealFrom::Above))
@@ -2070,12 +2095,18 @@ impl Viewer {
                 },
                 p.dim,
             )),
-            Row::Note(_, i) => {
-                self.annotation_block(fi, self.state.notes[i].side, self.inline_note(i, cx))
-            }
-            Row::Draft(_) => base
-                .h(self.draft_height + self.state.zoom.px(2. * FLOATING_INSET))
-                .bg(rgb(p.bg)),
+            Row::Note(_, i) => self.annotation_block(ix, i, cx),
+            Row::Draft(_) => self
+                .annotation_row(
+                    self.draft
+                        .as_ref()
+                        .is_some_and(|(_, n)| self.split_note(fi, n)),
+                )
+                .h(self.draft_height
+                    + self
+                        .state
+                        .zoom
+                        .px(FLOATING_INSET + self.note_bottom_inset(ix))),
             Row::End(_) => div()
                 .w_full()
                 .pb(dp(gap_after(ix + 1, self.rows.len())))
@@ -2238,7 +2269,7 @@ impl Viewer {
             self.note_index.ranges(fi, li, represented_side)
         };
         if !files
-            && let Some((file, first, last)) = self.inline_draft
+            && let Some(crate::annotations::Anchor::Lines(file, first, last)) = self.inline_draft
             && file == fi
             && let Some((None, n)) = &self.draft
             && represented_side.is_none_or(|side| side == n.side)
@@ -2909,7 +2940,7 @@ impl Viewer {
         available: Pixels,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let p = self.colors;
+        let p = self.colors.for_dialog();
         let zoom = self.state.zoom;
         // The normal card has 24 pt of inset, two 12 pt gaps, a 20 pt
         // location, and 32 pt actions. Keep the actions reachable at high zoom.
@@ -2927,26 +2958,36 @@ impl Viewer {
             .bg(rgb(p.panel))
             .when(!compact, |card| {
                 let location = n.location(&self.review, self.inline_draft);
+                let name = location
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let title = if n.whole_file {
+                    format!("Note on {name}")
+                } else {
+                    format!("Note on {name}:{}–{}", location.first, location.last)
+                };
                 card.child(
-                    label(
-                        format!(
-                            "Note on {}:{}–{}",
-                            location.path.display(),
-                            location.first,
-                            location.last
-                        ),
-                        p.accent,
-                    )
-                    .id("note-location")
-                    .line_height(dp(20.))
-                    .truncate()
-                    .debug_selector(|| "Note location".into()),
+                    label(title, p.accent)
+                        .id("note-location")
+                        .line_height(dp(20.))
+                        .truncate()
+                        .debug_selector(|| "Note location".into()),
                 )
             })
             .child(self.note_editor(Some(input_cap), cx))
     }
     fn note_editor(&self, input_cap: Option<Pixels>, cx: &Context<Self>) -> Stateful<Div> {
-        let p = self.colors;
+        let p = if input_cap.is_some() {
+            self.colors.for_dialog()
+        } else {
+            self.colors
+        };
+        let (editor, available) = match input_cap {
+            Some(height) => (column(), height),
+            None => self.panel_editor_layout(cx),
+        };
         let outgoing = input_cap.filter(|_| self.files.enabled);
         let target = notes_ui::NoteTarget::new(self, input_cap.is_some());
         let editable = self.can_edit_notes();
@@ -2960,11 +3001,11 @@ impl Viewer {
             button_body(button_frame("save-note"), "Save note".into(), p.text, cx)
                 .map(disabled_style::filled(p))
         };
-        column()
+        editor
             .id("note-editor-fields")
             .key_context("NoteEditor")
             .debug_selector(|| "Note editor fields".into())
-            .gap(dp(12.))
+            .gap(dp(NOTE_ACTION_GAP))
             .on_action(cx.listener(move |v, _: &SaveNote, w, cx| {
                 if !editable || !v.can_edit_notes() || !target.editing(v) {
                     return;
@@ -2992,7 +3033,8 @@ impl Viewer {
                 field: self.ui.note.clone(),
                 colors: p,
                 frame: selection_scroll::InputFrame::Note {
-                    available: input_cap,
+                    available,
+                    inline: input_cap.is_some(),
                     outgoing: outgoing.is_some(),
                     disabled: !editable,
                     scroll: self.ui.note_scroll.clone(),
@@ -3000,6 +3042,7 @@ impl Viewer {
             })
             .child(
                 row()
+                    .flex_shrink_0()
                     .gap_2()
                     .id(("note-form-actions", self.note_revision))
                     .debug_selector(|| "Note editor actions".into())

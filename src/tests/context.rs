@@ -343,3 +343,54 @@ fn incoming_tree_opens_only_after_the_requested_comparison_succeeds(cx: &mut gpu
         assert!(v.files.text().is_some());
     });
 }
+
+#[gpui::test]
+fn reveal_all_lines_only_expands_the_clicked_file(cx: &mut gpui::TestAppContext) {
+    use crate::viewer::Row;
+    let repo = repository();
+    let root = repo.path();
+    let text = (1..=120).map(|i| format!("line {i}\n")).collect::<String>();
+    let paths = [root.join("a.txt"), root.join("b.txt")];
+    for path in &paths {
+        fs::write(path, &text).unwrap();
+    }
+    commit(root, "base");
+    run(root, &["switch", "-qc", "topic"]);
+    for path in &paths {
+        fs::write(
+            path,
+            text.replace("line 25\n", "one\n")
+                .replace("line 90\n", "two\n"),
+        )
+        .unwrap();
+    }
+    commit(root, "changes");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let whitespace = cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(
+            v.rows
+                .iter()
+                .filter(|r| matches!(r, Row::Gap(0, _)))
+                .count(),
+            3
+        );
+        v.state.show_whitespace
+    });
+    menu(cx, "card-title-0", MouseButton::Right);
+    let item = cx.debug_bounds("Context Reveal all lines").unwrap();
+    cx.simulate_click(item.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.state.show_whitespace, whitespace);
+        assert!(!v.rows.iter().any(|r| matches!(r, Row::Gap(0, _))));
+        assert_eq!(
+            v.rows
+                .iter()
+                .filter(|r| matches!(r, Row::Gap(1, _)))
+                .count(),
+            3
+        );
+    });
+}

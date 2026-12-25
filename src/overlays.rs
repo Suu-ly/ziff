@@ -1,6 +1,6 @@
 use crate::{
     cards::{CardFrame, mask_corners},
-    viewer::{FLOATING_INSET, Row, Viewer},
+    viewer::{DiffReveal, FLOATING_INSET, Row, Viewer},
 };
 use gpui::{prelude::*, *};
 
@@ -54,7 +54,7 @@ impl Viewer {
                             sticky,
                             endpoint,
                             v.scroll.clone(),
-                            v.reveal_line.take(),
+                            v.pending_reveal.take(),
                             cards,
                             v.colors.panel,
                         )
@@ -73,7 +73,7 @@ impl Viewer {
                     pinned = Some(header);
                     content_top = y + height;
                 }
-                if let Some(ix) = reveal {
+                if let Some(DiffReveal::Visible(ix)) = reveal {
                     if let Some(bounds) = scroll.bounds_for_item(ix) {
                         let delta = if bounds.top() < content_top
                             || bounds.size.height > viewport.bottom() - content_top
@@ -93,7 +93,7 @@ impl Viewer {
                             offset_in_item: px(0.),
                         });
                         view.update(cx, |v, cx| {
-                            v.reveal_line = Some(ix);
+                            v.pending_reveal = Some(DiffReveal::Visible(ix));
                             cx.notify();
                         });
                         w.request_animation_frame();
@@ -207,7 +207,7 @@ impl Viewer {
         #[cfg(test)]
         if !before_list {
             let top = self.document_scroll().logical_scroll_top();
-            if let Some(frames) = &mut self.find_frames {
+            if let Some(frames) = &mut self.scroll_frames {
                 frames.push(top);
             }
         }
@@ -238,7 +238,7 @@ impl Viewer {
                 w.with_element_namespace("find-measure", |w| {
                     let mut y = origin.y;
                     for index in row..=measure.last_row {
-                        let mut element = self.search_row_element(index, w, cx);
+                        let mut element = self.document_row_element(index, w, cx);
                         let height = element.layout_as_root(available_space, w, cx).height;
                         if index == row || index == measure.last_row {
                             element.prepaint_at(point(origin.x, y), w, cx);
@@ -308,24 +308,15 @@ impl Viewer {
             self.center_match = None;
             return;
         }
-        let mut offset = midpoint - origin.y - inset - available / 2.;
-        let mut top = row;
-        while offset < px(0.) && top > 0 {
-            top -= 1;
-            offset += (!before_list)
-                .then(|| self.document_scroll().bounds_for_item(top))
-                .flatten()
-                .map(|b| b.size.height)
-                .unwrap_or_else(|| {
-                    self.search_row_element(top, w, cx)
-                        .layout_as_root(available_space, w, cx)
-                        .height
-                });
-        }
-        let offset = ListOffset {
-            item_ix: top,
-            offset_in_item: offset.max(px(0.)),
-        };
+        let offset = offset_from_row(row, midpoint - origin.y - inset - available / 2., |index| {
+            self.row_height(
+                index,
+                (!before_list).then_some(self.document_scroll()),
+                available_space,
+                w,
+                cx,
+            )
+        });
         if before_list {
             self.center_match = None;
             self.document_scroll().scroll_to(offset);
@@ -334,7 +325,72 @@ impl Viewer {
         }
     }
 
-    fn search_row_element(&self, index: usize, w: &Window, cx: &Context<Self>) -> AnyElement {
+    // Place this canvas before the list so its first prepaint uses the destination
+    // offset, measured at the final width of the newly selected group.
+    pub(crate) fn note_positioner(&self, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        canvas(
+            move |viewport, w, cx| {
+                view.update(cx, |v, cx| {
+                    if let Some(DiffReveal::Note(row)) = v.pending_reveal {
+                        v.pending_reveal = None;
+                        v.position_note(row, viewport, w, cx);
+                    }
+                });
+            },
+            |_, _, _, _| (),
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn position_note(
+        &self,
+        row: usize,
+        viewport: Bounds<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let space = size(
+            AvailableSpace::Definite(viewport.size.width),
+            AvailableSpace::MinContent,
+        );
+        let mut height = |index| self.row_height(index, None, space, w, cx);
+        let header = self.state.zoom.px(crate::cards::HEADER_HEIGHT);
+        let above = match self.rows[row] {
+            Row::Note(..) => {
+                // Center the card itself even when its bottom gap belongs to the next row.
+                let extra = self
+                    .state
+                    .zoom
+                    .px(FLOATING_INSET - self.note_bottom_inset(row));
+                header + ((viewport.size.height - header - height(row) - extra) / 2.).max(px(0.))
+            }
+            Row::Header(_) => px(0.),
+            _ => header,
+        };
+        self.scroll.scroll_to(offset_from_row(row, -above, height));
+    }
+
+    fn row_height(
+        &self,
+        index: usize,
+        scroll: Option<&ListState>,
+        space: Size<AvailableSpace>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Pixels {
+        scroll
+            .and_then(|list| list.bounds_for_item(index))
+            .map(|b| b.size.height)
+            .unwrap_or_else(|| {
+                self.document_row_element(index, w, cx)
+                    .layout_as_root(space, w, cx)
+                    .height
+            })
+    }
+
+    fn document_row_element(&self, index: usize, w: &Window, cx: &Context<Self>) -> AnyElement {
         if self.files.enabled {
             self.source_row(index, cx)
         } else {
@@ -404,6 +460,22 @@ impl Viewer {
     }
 }
 
+// A virtual list may not have measured the rows above an offscreen destination.
+fn offset_from_row(
+    mut row: usize,
+    mut offset: Pixels,
+    mut height: impl FnMut(usize) -> Pixels,
+) -> ListOffset {
+    while offset < px(0.) && row > 0 {
+        row -= 1;
+        offset += height(row);
+    }
+    ListOffset {
+        item_ix: row,
+        offset_in_item: offset.max(px(0.)),
+    }
+}
+
 // The list owns a spacer at the draft's natural location. This layer owns the
 // only input, so crossing a viewport edge never detaches its editing session.
 fn prepaint_draft(
@@ -413,10 +485,10 @@ fn prepaint_draft(
     cx: &mut App,
 ) -> Option<(AnyElement, Bounds<Pixels>)> {
     let (mut editor, frame, anchor) = view.update(cx, |v, cx| {
-        let (file, _, _) = v.visible_inline_draft()?;
+        let file = v.visible_inline_draft()?.file();
         let (_, note) = v.draft.as_ref()?;
         let inset = v.state.zoom.px(FLOATING_INSET);
-        let split = v.state.split && !v.review.files[file].whole();
+        let split = v.split_note(file, note);
         let column = if split {
             viewport.size.width / 2.
         } else {

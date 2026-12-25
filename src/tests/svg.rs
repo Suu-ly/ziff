@@ -200,8 +200,30 @@ fn svg_cards_toggle_individually_and_find_reveals_text(cx: &mut gpui::TestAppCon
             v.go_to_note(0, w, cx);
             assert!(!v.previews.showing(1));
             assert!(v.rows.contains(&Row::Note(1, 0)));
+            v.edit_note(0, true, w, cx);
+            v.set_svg_mode(1, true, cx);
+            assert!(!v.previews.showing(1));
+            assert!(v.rows.contains(&Row::Draft(1)));
         })
     });
+}
+
+#[gpui::test]
+fn svg_toggle_preserves_a_whole_file_note_draft(cx: &mut gpui::TestAppContext) {
+    let repo = setup();
+    let (_data, view, cx) = open_view(&repo, cx);
+    click(cx, "add-file-note-0");
+    cx.simulate_input("Check the colors");
+    for (button, preview) in [("svg-Text-0", false), ("svg-Preview-0", true)] {
+        click(cx, button);
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.previews.showing(0), preview);
+            assert_eq!(v.rows.contains(&Row::Image(0)), preview);
+            assert_eq!(v.rows[1], Row::Draft(0));
+            assert_eq!(v.ui.note.read(cx).value().as_str(), "Check the colors");
+        });
+    }
 }
 
 #[gpui::test]

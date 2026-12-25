@@ -73,6 +73,12 @@ pub enum Page {
     Notes,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiffReveal {
+    Visible(usize),
+    Note(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
     Header(usize),
     Info(usize),
@@ -215,7 +221,7 @@ pub struct Viewer {
     pub sidebar_focus: FocusHandle,
     pub(crate) tree_focus: FocusHandle,
     pub notes_scroll: ScrollHandle,
-    pub editing_card: ScrollAnchor,
+    pub(crate) reveal_panel_edit: Option<u64>,
     pub resolved_slide: Slide,
     pub resolved_height: Pixels,
     pub(crate) note_revision: u64,
@@ -248,7 +254,7 @@ pub struct Viewer {
     pub selection_drag: Option<crate::selection::SelectionDrag>,
     pub(crate) code_surface: crate::interface::selection_scroll::CodeSurface,
     pub selection_point: Rc<Cell<Option<Point<Pixels>>>>,
-    pub reveal_line: Option<usize>,
+    pub(crate) pending_reveal: Option<DiffReveal>,
     pub copied: HashMap<Option<usize>, u64>,
     copy_sequence: u64,
     pub shown: Vec<usize>,
@@ -296,7 +302,7 @@ pub struct Viewer {
     pub(crate) search_generation: Arc<AtomicU64>,
     pub search_options: Options,
     #[cfg(test)]
-    pub find_frames: Option<Vec<ListOffset>>,
+    pub scroll_frames: Option<Vec<ListOffset>>,
     #[cfg(test)]
     pub file_frames: Option<Vec<Option<(crate::snapshot::TabId, ListOffset)>>>,
     #[cfg(test)]
@@ -581,7 +587,6 @@ impl Viewer {
         let recent_tabs_slide = Slide::switch(state.cycle_recent_tabs);
         let reviewed_slide = Slide::switch(state.show_reviewed);
         let preset_slides = state.presets.map(|hidden| Slide::switch(!hidden));
-        let notes_scroll = ScrollHandle::new();
         let tools_dir = profile_root.as_ref().unwrap_or(&data_dir);
         let language_servers = crate::lsp::LanguageAdapter::ALL
             .into_iter()
@@ -644,8 +649,8 @@ impl Viewer {
             sidebar_slide: Slide::panel(true),
             sidebar_focus: cx.focus_handle(),
             tree_focus: cx.focus_handle().tab_stop(true),
-            notes_scroll: notes_scroll.clone(),
-            editing_card: ScrollAnchor::for_handle(notes_scroll),
+            notes_scroll: ScrollHandle::new(),
+            reveal_panel_edit: None,
             resolved_slide: Slide::filters(),
             resolved_height: px(0.),
             note_revision: 0,
@@ -681,7 +686,7 @@ impl Viewer {
             selection_drag: None,
             code_surface: Default::default(),
             selection_point: Default::default(),
-            reveal_line: None,
+            pending_reveal: None,
             copied: HashMap::new(),
             copy_sequence: 0,
             reviewed: HashSet::new(),
@@ -732,7 +737,7 @@ impl Viewer {
             search_generation: Default::default(),
             search_options: Default::default(),
             #[cfg(test)]
-            find_frames: None,
+            scroll_frames: None,
             #[cfg(test)]
             file_frames: None,
             #[cfg(test)]
@@ -1290,7 +1295,7 @@ impl Viewer {
         self.selection = None;
         self.selection_drag = None;
         self.selection_point.set(None);
-        self.reveal_line = None;
+        self.pending_reveal = None;
         self.reset_reveals();
         self.active_file = None;
         if self.files.enabled {
@@ -1431,7 +1436,7 @@ impl Viewer {
 
     fn display_filtered(&mut self, change: FilterChange, cx: &mut Context<Self>) {
         self.sync_draft_reveal(change);
-        if let Some((file, first, last)) = self.visible_inline_draft() {
+        if let Some(Anchor::Lines(file, first, last)) = self.visible_inline_draft() {
             self.reveal_original(file, first..last + 1);
         }
         self.rebuild();
@@ -1595,16 +1600,18 @@ impl Viewer {
         }
         changed
     }
-    fn projects_note(&self, (file, first, last): Anchor) -> bool {
+    fn projects_note(&self, anchor: Anchor) -> bool {
+        let Anchor::Lines(file, first, last) = anchor else {
+            return false;
+        };
         self.note_projection.as_ref().is_some_and(|projection| {
             projection.file == file && projection.range == (first..last + 1)
         })
     }
-    fn note_projection_for(
-        &self,
-        (file, first, last): Anchor,
-        side: Side,
-    ) -> Option<RangeProjection> {
+    fn note_projection_for(&self, anchor: Anchor, side: Side) -> Option<RangeProjection> {
+        let Anchor::Lines(file, first, last) = anchor else {
+            return None;
+        };
         let range = first..last + 1;
         let f = &self.review.files[file];
         if !self.state.show_whitespace
@@ -1742,10 +1749,10 @@ impl Viewer {
                 .iter()
                 .rev()
                 .copied()
-                .find(|row| matches!(row, Row::Code(..)));
+                .find(|row| matches!(row, Row::Code(..) | Row::Header(_)));
             offset = px(0.);
         }
-        self.reveal_line = None;
+        self.pending_reveal = None;
         let range = changed_file.map(|file| {
             self.rows.partition_point(|r| r.file() < file)
                 ..self.rows.partition_point(|r| r.file() <= file)
@@ -1780,9 +1787,11 @@ impl Viewer {
             self.rows = rows;
             self.scroll.reset(self.rows.len());
         }
-        self.draft_row = self
-            .inline_draft
-            .and_then(|(file, _, _)| self.rows.iter().position(|r| *r == Row::Draft(file)));
+        self.draft_row = self.inline_draft.and_then(|anchor| {
+            self.rows
+                .iter()
+                .position(|r| *r == Row::Draft(anchor.file()))
+        });
         if let Some(anchor) = anchor {
             let ix = self
                 .rows
@@ -1810,10 +1819,12 @@ impl Viewer {
     }
     pub fn go_to_note(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.cancel_definition();
-        let Some(anchor @ (file, first, last)) = self.anchors.get(index).copied().flatten() else {
+        let Some(anchor) = self.anchors.get(index).copied().flatten() else {
             return;
         };
-        self.follow_note_group(file, cx);
+        let file = anchor.file();
+        self.center_match = None;
+        let switched = self.follow_note_group(file, cx);
         // Explicit navigation takes ownership even when the draft already revealed this file.
         self.draft_reveal = None;
         let previous = self.note_file.replace(file);
@@ -1825,7 +1836,9 @@ impl Viewer {
         }
         let mut expanded = self.collapsed.remove(&file);
         let projection_changed = self.update_note_projection(anchor, self.state.notes[index].side);
-        expanded |= self.reveal_original(file, first..last + 1);
+        if let Anchor::Lines(_, first, last) = anchor {
+            expanded |= self.reveal_original(file, first..last + 1);
+        }
         expanded |= projection_changed;
         if file_set_changed || expanded {
             self.rebuild();
@@ -1838,10 +1851,12 @@ impl Viewer {
         }
         self.active_file = Some(file);
         self.reveal_in_tree(file);
-        // The overlay measures the sticky header and only scrolls an obscured anchor.
-        self.reveal_line = self.rows.iter().position(|row| {
-            matches!(row, Row::Code(f, a, b)
-            if *f == file && (*a == Some(first) || *b == Some(first)))
+        self.pending_reveal = self.note_row(index, anchor).map(|row| {
+            if switched || matches!(self.rows[row], Row::Note(..)) {
+                DiffReveal::Note(row)
+            } else {
+                DiffReveal::Visible(row)
+            }
         });
         cx.notify();
     }
@@ -1876,7 +1891,7 @@ impl Viewer {
             (Row::Code(f, a, b), Some(l)) => f == fi && (a == Some(l) || b == Some(l)),
             _ => false,
         });
-        self.reveal_line = index.filter(|_| li.is_some());
+        self.pending_reveal = index.filter(|_| li.is_some()).map(DiffReveal::Visible);
         if let Some(ix) = index {
             self.scroll.scroll_to(ListOffset {
                 item_ix: ix,
@@ -1885,6 +1900,32 @@ impl Viewer {
         }
         cx.notify()
     }
+    pub(crate) fn has_hidden_lines(&self, file: usize) -> bool {
+        !self.previews.showing(file)
+            && self
+                .projection(file)
+                .map_or(&self.review.files[file].gaps, |diff| &diff.gaps)
+                .iter()
+                .any(|gap| !gap.hidden.is_empty())
+    }
+
+    pub(crate) fn reveal_all_lines(&mut self, file: usize, cx: &mut Context<Self>) {
+        if !self.has_hidden_lines(file) {
+            return;
+        }
+        self.collapsed.remove(&file);
+        let top = self.scroll.logical_scroll_top();
+        let first = match self.rows.get(top.item_ix).copied() {
+            Some(Row::Gap(f, id)) if f == file => Some(self.gaps_mut(file)[id].hidden.start),
+            _ => None,
+        };
+        for gap in self.gaps_mut(file) {
+            gap.reveal_range(gap.hidden.clone());
+        }
+        self.rebuild_after_expansion(file, first);
+        cx.notify();
+    }
+
     pub fn expand_gap(
         &mut self,
         fi: usize,
@@ -1902,27 +1943,34 @@ impl Viewer {
         }
         let first = gap.hidden.start;
         gap.expand(from);
-        let removed = gap.hidden.is_empty();
+        let keep_first =
+            at_gap && (gap.hidden.is_empty() || matches!(from, git::RevealFrom::Above));
+        self.rebuild_after_expansion(fi, keep_first.then_some(first));
+        cx.notify();
+    }
+
+    fn rebuild_after_expansion(&mut self, file: usize, first: Option<usize>) {
+        let top = self.scroll.logical_scroll_top();
+        self.rebuild_file(file);
+        let Some(first) = first else { return };
         let first = self
-            .projection(fi)
+            .projection(file)
             .and_then(|d| d.unified[first].0.or(d.unified[first].1))
             .unwrap_or(first);
-        self.rebuild_file(fi);
-        if at_gap
-            && (removed || matches!(from, git::RevealFrom::Above))
-            && let Some(ix) = self.rows.iter().position(
-                |r| matches!(r, Row::Code(f, Some(line), _) if *f == fi && *line == first),
-            )
-        {
+        if let Some(ix) = self.rows.iter().position(
+            |r| matches!(r, Row::Code(f, a, b) if *f == file && (*a == Some(first) || *b == Some(first))),
+        ) {
             self.scroll.scroll_to(ListOffset {
                 item_ix: ix,
                 offset_in_item: top.offset_in_item,
             });
         }
-        cx.notify();
+    }
+    pub(crate) fn can_preview_svg(&self, file: usize) -> bool {
+        !matches!(self.inline_draft, Some(Anchor::Lines(fi, ..)) if fi == file)
     }
     pub(crate) fn set_svg_mode(&mut self, file: usize, preview: bool, cx: &mut Context<Self>) {
-        if self.inline_draft.is_some_and(|(fi, _, _)| fi == file) {
+        if preview && !self.can_preview_svg(file) {
             return;
         }
         let changed = if preview {
@@ -2261,6 +2309,18 @@ impl Viewer {
             && self.review_load.is_none()
     }
 
+    pub(crate) fn begin_file_note(&mut self, file: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit_notes() {
+            return;
+        }
+        if self.draft.is_some() {
+            self.warn("Save or cancel the current note before adding another.", cx);
+            return;
+        }
+        self.collapsed.remove(&file);
+        let note = Note::for_file(&self.review, file);
+        self.start_draft(None, note, Some(Anchor::File(file)), w, cx);
+    }
     pub fn begin_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(range) = self.selection {
             self.begin_range_note(range, w, cx);
@@ -2275,7 +2335,7 @@ impl Viewer {
         if self.can_edit_notes()
             && let Some(note) = Note::from_range(&self.review, a, b)
         {
-            let anchor = (a.file, a.line.min(b.line), a.line.max(b.line));
+            let anchor = Anchor::Lines(a.file, a.line.min(b.line), a.line.max(b.line));
             self.start_draft(None, note, Some(anchor), w, cx);
         }
     }
@@ -2295,9 +2355,6 @@ impl Viewer {
         };
         let anchor = if inline { location } else { None };
         self.start_draft(Some(index), note.clone(), anchor, w, cx);
-        if anchor.is_none() {
-            self.editing_card.scroll_to(w, cx);
-        }
     }
     fn start_draft(
         &mut self,
@@ -2324,6 +2381,7 @@ impl Viewer {
         let update_diff = self.inline_draft.is_some() || anchor.is_some();
         self.inline_draft = anchor;
         self.note_revision += 1;
+        self.reveal_panel_edit = anchor.is_none().then_some(self.note_revision);
         self.draft = Some((index, note));
         self.selected_diff = None;
         self.selection = None;
@@ -2331,11 +2389,9 @@ impl Viewer {
         if update_diff {
             self.rebuild_notes(cx);
         }
-        if let Some((fi, _, _)) = anchor
-            && let Some(ix) = self.rows.iter().position(|r| *r == Row::Draft(fi))
-        {
+        if let Some(ix) = self.draft_row {
             self.scroll.scroll_to_reveal_item(ix);
-            self.reveal_line = Some(ix);
+            self.pending_reveal = Some(DiffReveal::Visible(ix));
         }
         self.ui.note.update(cx, |s, cx| s.focus(w, cx));
         cx.notify();
