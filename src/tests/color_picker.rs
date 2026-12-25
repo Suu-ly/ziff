@@ -397,8 +397,11 @@ fn theme_round_trip_remembers_each_setting_and_hidden_channels(cx: &mut gpui::Te
         background: ColorChoice::Hsl(dark),
     };
     State {
-        repo: repo.path().to_owned(),
-        interface_colors: colors,
+        preferences: crate::store::Preferences {
+            repo: repo.path().to_owned(),
+            interface_colors: colors,
+            ..Default::default()
+        },
         ..Default::default()
     }
     .save(data.path())

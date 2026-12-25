@@ -406,7 +406,7 @@ fn refresh_discards_only_drafts_without_a_unique_matching_selection(cx: &mut gpu
             show_notes(&view, cx, &["saved"]);
             cx.update(|w, cx| {
                 view.update(cx, |v, cx| {
-                    v.save();
+                    v.save_review(crate::store::Change::Notes);
                     v.edit_note(0, case == "ambiguous", w, cx);
                 })
             });
@@ -549,7 +549,7 @@ fn refresh_preserves_inline_and_panel_edits_while_replacing_the_diff(
         show_notes(&view, cx, &["first", "second"]);
         cx.update(|w, cx| {
             view.update(cx, |v, cx| {
-                v.save();
+                v.save_review(crate::store::Change::Notes);
                 v.edit_note(0, inline, w, cx);
             })
         });
@@ -1024,6 +1024,7 @@ fn replacing_the_diff_discards_filtered_inline_edits(cx: &mut gpui::TestAppConte
                 v.state.show_whitespace = show_whitespace;
                 v.refilter(cx);
                 v.save();
+                v.save_review(crate::store::Change::Notes);
                 assert!(v.shown.is_empty());
                 v.go_to_note(0, w, cx);
                 v.edit_note(0, true, w, cx);

@@ -18,6 +18,8 @@ use std::{path::PathBuf, sync::Arc};
 
 #[cfg(feature = "test-support")]
 pub use crate::launcher::test_migrated_launcher;
+#[cfg(feature = "test-support")]
+pub use crate::store::test_saved_review;
 
 /// Schedule a startup hook once the viewer window is ready. Hooks run in
 /// registration order, before any asynchronous installation prompts.

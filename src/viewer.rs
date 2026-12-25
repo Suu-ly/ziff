@@ -337,14 +337,12 @@ pub struct Viewer {
     saved_repo: PathBuf,
     generation: usize,
     _subscriptions: Vec<Subscription>,
-    pub(crate) recovery: Option<crate::store::Recovery>,
-    recovery_prompt: bool,
-    profile_root: Option<PathBuf>,
+    storage: crate::store::Storage,
 }
 pub(crate) struct Startup {
     data_dir: PathBuf,
     profile_root: Option<PathBuf>,
-    loaded: Result<State, crate::store::LoadFailure>,
+    loaded: crate::store::Profile,
     checkout: Option<PathBuf>,
     integration: Option<Integration>,
 }
@@ -365,8 +363,9 @@ impl Startup {
         config: crate::AppConfig,
     ) -> Self {
         let integration = config.integration;
-        let (data_dir, loaded) =
-            crate::store::load_profile(&root, integration.as_ref().map(|i| i.provider.as_ref()));
+        let provider = integration.as_ref().map(|i| i.provider.as_ref());
+        let data_dir = crate::store::profile_directory(&root, provider);
+        let loaded = crate::store::Profile::open(&data_dir, Some(&root), provider);
         // Keep existing language server installations available across editions.
         Self {
             data_dir,
@@ -380,7 +379,11 @@ impl Startup {
     #[cfg(test)]
     pub(crate) fn temporary(data_dir: PathBuf, integration: Option<Integration>) -> Self {
         Self {
-            loaded: State::load(&data_dir),
+            loaded: crate::store::Profile::open(
+                &data_dir,
+                None,
+                integration.as_ref().map(|i| i.provider.as_ref()),
+            ),
             profile_root: None,
             data_dir,
             checkout: None,
@@ -402,7 +405,11 @@ impl Viewer {
             checkout,
             mut integration,
         } = startup;
-        let (mut state, recovery) = recovery::session(loaded, &data_dir, integration.as_ref());
+        let crate::store::Profile {
+            mut state,
+            storage,
+            warnings,
+        } = loaded;
         if let Some(i) = &mut integration {
             state.shortcuts.enable(i.ui.command());
             i.ui.attach(
@@ -590,6 +597,7 @@ impl Viewer {
             if v.filter_save.take().is_some() {
                 v.save();
             }
+            v.storage.finish();
             v.hover.sessions.shutdown();
             async {}
         }));
@@ -765,11 +773,15 @@ impl Viewer {
             saved_repo,
             generation: 0,
             _subscriptions: subscriptions,
-            recovery,
-            recovery_prompt: false,
-            profile_root,
+            storage,
         };
-        this.show_recovery();
+        for warning in warnings {
+            if this.storage.durable() {
+                this.warn(warning, cx);
+            } else {
+                this.toasts.error(&warning);
+            }
+        }
         this.set_theme(window, cx);
         window.focus(&this.focus);
         if !this.state.repo.as_os_str().is_empty() {
@@ -924,9 +936,9 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         self.commit_swatches();
-        let previous = &mut self.state.interface_colors[setting];
+        let previous = &mut self.state.preferences.interface_colors[setting];
         if choice == ColorChoice::Theme && *previous != ColorChoice::Theme {
-            self.state.remembered_colors[setting] = *previous;
+            self.state.preferences.remembered_colors[setting] = *previous;
         }
         self.color_pickers[setting as usize]
             .motion
@@ -954,25 +966,12 @@ impl Viewer {
             self.warn("Save or cancel your note before restarting.", cx);
             return false;
         }
-        if self.persist().is_err() {
+        if !self.storage.durable() || self.persist().is_err() {
             self.warn("Could not save your review. Restart cancelled.", cx);
             return false;
         }
         self.filter_save.take();
         true
-    }
-    fn persist(&mut self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.can_save(), "Saved review data is unavailable");
-        self.state.save(&self.data_dir)?;
-        self.saved_repo.clone_from(&self.state.repo);
-        Ok(())
-    }
-    pub fn save(&mut self) {
-        if self.can_save()
-            && let Err(e) = self.persist()
-        {
-            self.report_error(format!("Could not save review data: {e}"));
-        }
     }
     pub fn reload(&mut self, source: String, target: String, cx: &mut Context<Self>) {
         self.reload_revisions(
@@ -1179,7 +1178,9 @@ impl Viewer {
                 .map(|anchor| anchor.map(&review, &index, current));
             Ok::<_, anyhow::Error>((review, index, mapped))
         });
+        let loading = self.storage.loading();
         cx.spawn(async move |this, cx| {
+            let _loading = loading;
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 if generation != this.generation {
@@ -1267,6 +1268,12 @@ impl Viewer {
             self.blame = None;
             self.blame_cache.reset_view();
         }
+        if let Err(e) = self
+            .storage
+            .activate(&mut self.state, &review, self.session.as_ref())
+        {
+            self.review_failure(e);
+        }
         self.reviewed = self.state.reviewed.matching(&review);
         self.check_started.clear();
         self.hover.accept_revision(&review);
@@ -1324,7 +1331,10 @@ impl Viewer {
             self.active_file = self.shown.first().copied();
         }
         // Switching revisions in the same repository changes no stored preference.
-        if groups_changed || self.saved_repo != self.state.repo {
+        if groups_changed {
+            self.save_review(crate::store::Change::ReconciledGroups);
+        }
+        if self.saved_repo != self.state.repo {
             self.save();
         }
     }
@@ -1438,9 +1448,6 @@ impl Viewer {
         self.save();
     }
     pub fn toggle_reviewed(&mut self, file: usize, cx: &mut Context<Self>) {
-        if !self.can_save() {
-            return;
-        }
         let checked = self.reviewed.insert(file);
         if checked && self.state.show_reviewed {
             self.check_started
@@ -1455,7 +1462,9 @@ impl Viewer {
         if !self.state.show_reviewed {
             self.refilter(cx);
         }
-        self.save();
+        self.save_review(crate::store::Change::Check(crate::store::path_key(
+            &self.review.files[file].path,
+        )));
         cx.notify();
     }
 
@@ -2242,7 +2251,7 @@ impl Viewer {
         .detach()
     }
     pub(crate) fn can_edit_notes(&self) -> bool {
-        self.can_save() && self.can_navigate_notes()
+        self.can_navigate_notes()
     }
     pub(crate) fn can_navigate_notes(&self) -> bool {
         !self.files.enabled
@@ -2351,9 +2360,6 @@ impl Viewer {
         cx.notify();
     }
     pub fn resolve_note(&mut self, i: usize, cx: &mut Context<Self>) {
-        if !self.can_save() {
-            return;
-        }
         let was_resolved = self.state.notes[i].resolved;
         self.state.notes[i].resolved = !was_resolved;
         if let Some(origin) = &mut self.state.notes[i].origin {
@@ -2376,7 +2382,7 @@ impl Viewer {
         self.notes_changed(cx);
     }
     fn notes_changed(&mut self, cx: &mut Context<Self>) {
-        self.save();
+        self.save_review(crate::store::Change::Notes);
         self.update_notes(cx);
     }
     fn update_notes(&mut self, cx: &mut Context<Self>) {

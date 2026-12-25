@@ -395,7 +395,7 @@ fn cli_batches_and_manual_edits_share_one_version_and_save_atomically(
         "stale_groups"
     );
     let current = send(cx, list(&initial));
-    let stored = fs::read(data.path().join("review.json")).unwrap();
+    let stored = fs::read(data.path().join("reviews.sqlite")).unwrap();
     for invalid in [
         json!([{"name":"Extra","files":[0]},{"id":1,"files":["file00.txt"]}]),
         json!([{"name":"Extra","files":[0,999]}]),
@@ -409,13 +409,16 @@ fn cli_batches_and_manual_edits_share_one_version_and_save_atomically(
         );
     }
     assert_eq!(send(cx, list(&initial)), current);
-    assert_eq!(fs::read(data.path().join("review.json")).unwrap(), stored);
+    assert_eq!(
+        fs::read(data.path().join("reviews.sqlite")).unwrap(),
+        stored
+    );
     fs::rename(
-        data.path().join("review.json"),
-        data.path().join("previous.json"),
+        data.path().join("reviews.sqlite"),
+        data.path().join("previous.sqlite"),
     )
     .unwrap();
-    fs::create_dir(data.path().join("review.json")).unwrap();
+    fs::create_dir(data.path().join("reviews.sqlite")).unwrap();
     assert_eq!(
         send(cx, apply(&current, move_file()))["error"]["code"],
         "save_failed"

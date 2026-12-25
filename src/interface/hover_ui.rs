@@ -1,5 +1,4 @@
 use super::*;
-use crate::store::RecoveryAction;
 mod layout;
 use layout::{MeasuredToast, ToastViewport};
 use std::{cell::Cell, rc::Rc};
@@ -17,8 +16,6 @@ enum ToastTarget {
 enum ToastAction {
     Settings(crate::lsp::LanguageAdapter),
     ShowWhitespace(usize),
-    RevealProfile(usize),
-    Recover(usize, RecoveryAction),
 }
 
 impl ToastAction {
@@ -26,20 +23,15 @@ impl ToastAction {
         let (id, label) = match self {
             Self::Settings(_) => ("open-server-settings", "Open Settings"),
             Self::ShowWhitespace(_) => ("reveal-indentation", "Show whitespace"),
-            Self::RevealProfile(_) => ("reveal-profile", "Show in Finder"),
-            Self::Recover(_, action) => ("recover-profile", action.label()),
         };
-        let primary = matches!(self, Self::Recover(..));
         if exiting {
             // Keep the same geometry without any focus or pointer handlers.
-            let color = p.control_text(primary);
+            let color = p.control_text(false);
             return button_body(button_frame(label), label.into(), color, cx);
         }
-        button(id, label, primary, p, cx, move |v, w, cx| match self {
+        button(id, label, false, p, cx, move |v, w, cx| match self {
             Self::Settings(adapter) => v.reveal_server(adapter, w, cx),
             Self::ShowWhitespace(id) => v.reveal_indentation(id, cx),
-            Self::RevealProfile(id) => v.reveal_profile(id, cx),
-            Self::Recover(id, _) => v.recover_profile(id, w, cx),
         })
     }
 }
@@ -153,11 +145,14 @@ struct ToastScroll {
 }
 
 impl ToastScroll {
-    fn offset(w: &mut Window) -> Rc<Cell<Pixels>> {
+    fn offset(w: &mut Window, newest: usize) -> Rc<Cell<Pixels>> {
         w.with_global_id("toast-offset".into(), |id, w| {
-            w.with_element_state(id, |old: Option<Rc<Cell<Pixels>>>, _| {
-                let offset = old.unwrap_or_default();
-                (offset.clone(), offset)
+            w.with_element_state(id, |old: Option<(usize, Rc<Cell<Pixels>>)>, _| {
+                let (last, offset) = old.unwrap_or_default();
+                if newest > last {
+                    offset.set(px(0.));
+                }
+                (offset.clone(), (last.max(newest), offset))
             })
         })
     }
@@ -386,7 +381,7 @@ impl Viewer {
     fn toast_card(&self, frame: ToastFrame, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
         let id = frame.id;
         let severity = match frame.kind {
-            ToastKind::Error | ToastKind::Recovery => Severity::Error,
+            ToastKind::Error => Severity::Error,
             ToastKind::Success => Severity::Success,
             ToastKind::Warning
             | ToastKind::Definition
@@ -403,17 +398,6 @@ impl Viewer {
         let body = ToastTarget::Review(id).body(message, frame.exiting, p, cx);
         let action = |a: ToastAction| a.button(frame.exiting, p, cx);
         let body = match frame.kind {
-            ToastKind::Recovery => body.when_some(self.recovery.as_ref(), |s, r| {
-                let actions = row()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap_1()
-                    .when(r.action == RecoveryAction::Retry, |s| {
-                        s.child(action(ToastAction::RevealProfile(id)))
-                    })
-                    .child(action(ToastAction::Recover(id, r.action)));
-                s.gap_2().child(actions)
-            }),
             ToastKind::Indentation => body
                 .debug_selector(|| "Indentation toast".into())
                 .gap_2()
@@ -451,6 +435,11 @@ impl Viewer {
                 ElementId::from(("server-slide", frame.adapter as usize)),
             ));
         }
+        let newest = toasts
+            .iter()
+            .map(|frame| frame.id)
+            .max()
+            .unwrap_or_default();
         cards.extend(toasts.into_iter().map(|frame| {
             let key = ElementId::from(("review-toast", frame.id));
             let progress = frame.progress;
@@ -498,7 +487,7 @@ impl Viewer {
                     });
                     toasts.push(toast);
                 }
-                let offset = ToastScroll::offset(w);
+                let offset = ToastScroll::offset(w, newest);
                 let stack = viewport.place(&measured, offset.get());
                 offset.set(stack.offset);
                 let mut elements = Vec::with_capacity(toasts.len());
@@ -832,7 +821,10 @@ mod tests {
     fn server_actions_center_on_the_name_and_detail(cx: &mut TestAppContext) {
         let data = tempfile::tempdir().unwrap();
         store::State {
-            repo: data.path().into(),
+            preferences: crate::store::Preferences {
+                repo: data.path().into(),
+                ..Default::default()
+            },
             ..Default::default()
         }
         .save(data.path())

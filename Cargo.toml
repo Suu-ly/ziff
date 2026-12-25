@@ -60,6 +60,7 @@ tree-sitter-python = { version = "0.25", default-features = false }
 tree-sitter-md = { version = "0.5", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 git2 = { version = "0.20", default-features = false }
+rusqlite = { version = "0.38", features = ["bundled", "backup"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

@@ -477,12 +477,7 @@ mod tests {
             path: path.into(),
             range: Position { line: 0, utf16: 6 }..Position { line: 0, utf16: 9 },
         };
-        State {
-            repo: data.path().into(),
-            ..Default::default()
-        }
-        .save(data.path())
-        .unwrap();
+        State::for_repo(data.path()).save(data.path()).unwrap();
         cx.update(gpui_component::init);
         let (view, cx) = cx.add_window_view(|w, cx| Viewer::new(data.path().into(), w, cx));
         cx.run_until_parked();

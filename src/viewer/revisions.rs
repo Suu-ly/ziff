@@ -354,7 +354,11 @@ impl Viewer {
             }
             anyhow::ensure!(active.strong_count() > 0, "Branch discovery cancelled");
             let discovery = git::discover_branches(&root, &previous)?;
-            Ok((BranchSnapshot::new(discovery.heads, refs), discovery.failed))
+            Ok((
+                BranchSnapshot::new(discovery.heads, refs),
+                discovery.failed,
+                discovery.verified,
+            ))
         });
         cx.spawn(async move |this, cx| {
             let discovered = work.await;
@@ -362,6 +366,10 @@ impl Viewer {
                 if token.strong_count() == 0 {
                     return;
                 }
+                let discovered = discovered.map(|(snapshot, failed, verified)| {
+                    v.storage.discovery(v.branch_cache.root.clone(), verified);
+                    (snapshot, failed)
+                });
                 v.branch_cache
                     .complete(discovered, cx.background_executor().now());
                 v.accept_discovery(cx);

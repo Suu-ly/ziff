@@ -380,7 +380,7 @@ mod tests {
             .find(|p| p.retained != u128::MAX)
             .unwrap();
         let new_row = PageRows::new(&trimmed.key.source, trimmed.key.start + 1);
-        assert_eq!(fill_view(&mut pages, &[new_row.clone()]), 1);
+        assert_eq!(fill_view(&mut pages, std::slice::from_ref(&new_row)), 1);
         assert!(
             !pages
                 .line(&new_row.key.source, new_row.key.start + 1)

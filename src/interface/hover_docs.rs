@@ -482,12 +482,9 @@ mod tests {
         &mut gpui::VisualTestContext,
     ) {
         let data = tempfile::tempdir().unwrap();
-        crate::store::State {
-            repo: data.path().into(),
-            ..Default::default()
-        }
-        .save(data.path())
-        .unwrap();
+        crate::store::State::for_repo(data.path())
+            .save(data.path())
+            .unwrap();
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::fonts::register(cx).unwrap();

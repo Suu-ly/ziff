@@ -655,9 +655,12 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
     );
     let data = tempfile::tempdir().unwrap();
     State {
-        repo: root.into(),
-        exclude: "*.rs".into(),
-        ..State::default()
+        preferences: crate::store::Preferences {
+            repo: root.into(),
+            exclude: "*.rs".into(),
+            ..Default::default()
+        },
+        ..Default::default()
     }
     .save(data.path())
     .unwrap();
@@ -1544,12 +1547,7 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let tools = crate::lsp::tests::mock_server(data.path());
     let log = data.path().join("mock-server.log");
-    State {
-        repo: root.into(),
-        ..Default::default()
-    }
-    .save(data.path())
-    .unwrap();
+    State::for_repo(root).save(data.path()).unwrap();
     cx.update(|cx| {
         crate::fonts::register(cx).unwrap();
         gpui_component::init(cx);

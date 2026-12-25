@@ -12,13 +12,13 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize, Hash, Eq, PartialEq)]
 pub struct ImportId {
     pub provider: String,
-    checkout: PathBuf,
+    pub(crate) checkout: PathBuf,
     pub target: Target,
     thread: String,
     comment: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     pub id: ImportId,
     pub author: String,
@@ -163,6 +163,7 @@ impl Position {
             Side::Base => self.old_commit_id.as_ref().unwrap_or(&review.base),
         };
         Some(Note {
+            row_id: None,
             repo: review.root.clone(),
             source: review.source.clone(),
             target: review.target.clone(),
@@ -229,8 +230,8 @@ impl Snapshot {
     }
 }
 
-/// Only update fields still controlled by the provider. Local deletions survive re-import.
-pub fn import_notes(state: &mut State, incoming: Vec<Note>) {
+/// Apply provider updates after local overrides and report whether the result changed.
+pub fn import_notes(state: &mut State, incoming: Vec<Note>) -> bool {
     let indices: HashMap<_, _> = state
         .notes
         .iter()
@@ -248,6 +249,7 @@ pub fn import_notes(state: &mut State, incoming: Vec<Note>) {
         if let Some(&i) = indices.get(&origin.id) {
             let old = &state.notes[i];
             let previous = old.origin.as_ref().unwrap();
+            note.row_id = old.row_id;
             if old.comment != previous.original {
                 note.comment.clone_from(&old.comment);
             }
@@ -262,9 +264,13 @@ pub fn import_notes(state: &mut State, incoming: Vec<Note>) {
     // Fill existing imported slots in thread order so replies stay grouped.
     // Indices of unrelated local notes and other reviews remain stable.
     slots.sort_unstable();
+    if slots.iter().map(|&i| &state.notes[i]).eq(&updated) {
+        return false;
+    }
     let mut updated = updated.into_iter();
     for slot in slots {
         state.notes[slot] = updated.next().unwrap();
     }
     state.notes.extend(updated);
+    true
 }

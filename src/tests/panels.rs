@@ -20,7 +20,7 @@ pub(super) fn comparison(files: usize) -> tempfile::TempDir {
 }
 
 #[gpui::test]
-fn saved_review_error_shows_file_reason_and_session_impact(cx: &mut gpui::TestAppContext) {
+fn saved_review_repair_shows_the_automatic_result(cx: &mut gpui::TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let path = data.path().join("review.json");
     let invalid = r#"{"split":"side"}"#;
@@ -28,17 +28,15 @@ fn saved_review_error_shows_file_reason_and_session_impact(cx: &mut gpui::TestAp
 
     let (view, cx) = open_profile(data.path(), None, cx);
 
-    assert!(cx.debug_bounds("Error toast 1").is_some());
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
-            let message = &v.review_toasts(cx)[0].message;
-            assert!(message.contains("saved settings, notes, or review progress"));
-            assert!(message.contains("local saving is disabled"));
-            assert!(message.contains(path.to_str().unwrap()));
-            assert!(message.contains("expected a boolean"));
-            assert!(!v.can_save());
-        });
+            let toasts = v.review_toasts(cx);
+            assert_eq!(toasts.len(), 1);
+            assert!(toasts[0].message.contains("repaired review.json"));
+            assert!(toasts[0].message.contains("Reset split"));
+        })
     });
+    assert!(State::load(data.path()).unwrap().split);
     assert_eq!(fs::read_to_string(path).unwrap(), invalid);
 }
 
@@ -475,7 +473,7 @@ fn animation_settings_settle_running_motion_and_persist(cx: &mut gpui::TestAppCo
         })
     });
     cx.run_until_parked();
-    let prefs = State::load(data.path()).unwrap().animations;
+    let prefs = State::load(data.path()).unwrap().preferences.animations;
     assert!(!prefs.side && !prefs.workspace && !prefs.floating);
     cx.simulate_keystrokes("cmd-w");
     cx.run_until_parked();
@@ -946,7 +944,7 @@ fn invalid_repository_toast_persists_until_dismissed_and_can_recur(cx: &mut gpui
 fn save_and_editor_errors_stack_independently_of_success(cx: &mut gpui::TestAppContext) {
     let repo = comparison(1);
     let (data, view, cx) = open_view(&repo, cx);
-    let path = data.path().join("review.json");
+    let path = data.path().join("preferences.json");
     fs::rename(&path, data.path().join("original.json")).unwrap();
     fs::create_dir(&path).unwrap();
     cx.update(|_, cx| {
@@ -1255,7 +1253,7 @@ fn tall_toast_stack_scrolls_to_every_close_button(cx: &mut gpui::TestAppContext)
 #[gpui::test]
 fn upper_warning_exits_within_its_slot_while_lower_one_is_paused(cx: &mut gpui::TestAppContext) {
     let repo = comparison(1);
-    let (_, view, cx) = open_view(&repo, cx);
+    let (_data, view, cx) = open_view(&repo, cx);
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.warn("First", cx);

@@ -547,6 +547,88 @@ fn open_remote_review(cx: &mut gpui::VisualTestContext) {
 }
 
 #[gpui::test]
+fn leaving_review_for_same_branches_previews_the_branch_groups(cx: &mut gpui::TestAppContext) {
+    let (upstream, checkout) = remote_review_checkout();
+    let data = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(checkout.path()).unwrap();
+    let source = "origin/remote-topic";
+    let target = "origin/main";
+    let legacy = serde_json::json!({
+        "repo": root,
+        "groups": [[{"Branches": {"root":root, "source":source, "target":target}},
+            {"last_id":1, "named":[{"id":1,"name":"Payments"}], "assignments":{"file00.txt":1}}]]
+    });
+    fs::write(data.path().join("review.json"), legacy.to_string()).unwrap();
+    let (view, cx) = open_profile(data.path(), fixture(upstream.path()), cx);
+    open_remote_review(cx);
+    let (release, gate) = async_channel::bounded(1);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.session.is_some());
+            assert_eq!(
+                (v.review.source.as_str(), v.review.target.as_str()),
+                (source, target)
+            );
+            assert_eq!(v.groups.owner(0), crate::groups::UNASSIGNED);
+            v.comparison_gate = Some(gate);
+            v.pick_revision(PickerKind::Branch(RefSide::Target), w, cx);
+            let index = v.review.refs.iter().position(|r| r.name == target).unwrap();
+            v.choose_result(index, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.tree_ready());
+        assert!(!v.tree_files().contains(&0));
+    });
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.session.is_none());
+        assert_eq!(v.groups.active(), crate::groups::UNASSIGNED);
+        assert_eq!(v.groups.owner(0), 1);
+        assert!(!v.shown.contains(&0));
+    });
+}
+
+#[gpui::test]
+fn unchanged_comment_refresh_allows_another_session_to_save(cx: &mut gpui::TestAppContext) {
+    let (upstream, checkout) = remote_review_checkout();
+    let (data, view, cx) = open_with(&checkout, fixture(upstream.path()), cx);
+    open_remote_review(cx);
+    let mut other = Profile::open(data.path(), None, None);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.session.is_some());
+            other
+                .storage
+                .activate(&mut other.state, &v.review, v.session.as_ref())
+                .unwrap();
+            assert_eq!(other.state.notes.len(), 1);
+            v.refresh(cx);
+        })
+    });
+    cx.run_until_parked();
+    other.state.notes[0].resolved = true;
+    other
+        .storage
+        .write(&mut other.state, Change::Notes)
+        .unwrap();
+    assert!(State::load(data.path()).unwrap().notes[0].resolved);
+
+    // A real import in the now-stale window must still respect the other edit.
+    fs::write(upstream.path().join("new-comment"), "").unwrap();
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(view.read(cx).state.notes.len(), 2));
+    let saved = State::load(data.path()).unwrap();
+    assert_eq!(saved.notes.len(), 1);
+    assert!(saved.notes[0].resolved);
+}
+
+#[gpui::test]
 fn external_refresh_rebinds_a_panel_edit_when_imports_shift(cx: &mut gpui::TestAppContext) {
     let (upstream, checkout) = remote_review_checkout();
     let (data, view, cx) = open_with(&checkout, fixture(upstream.path()), cx);
@@ -1409,17 +1491,25 @@ fn imported_threads_follow_side_and_survive_local_changes() {
         ("c", "updated"),
         ("d", "new reply"),
     ]);
-    for _ in 0..2 {
-        import_notes(
+    for expected_change in [true, false] {
+        let changed = import_notes(
             &mut state,
             next.notes(&review, "fixture", &target(1), "Review 1"),
         );
+        assert_eq!(changed, expected_change);
     }
     assert_eq!(state.notes.len(), 3);
     assert!(state.notes[0].resolved);
     assert_eq!(state.notes[0].comment, "local");
     assert_eq!(state.notes[1].comment, "updated");
     assert_eq!(state.notes[2].comment, "new reply");
+    let reordered = snapshot(&[("d", "new reply"), ("c", "updated")]);
+    assert!(import_notes(
+        &mut state,
+        reordered.notes(&review, "fixture", &target(1), "Review 1"),
+    ));
+    assert_eq!(state.notes[1].comment, "new reply");
+    assert_eq!(state.notes[2].comment, "updated");
 }
 
 #[test]
@@ -1435,6 +1525,8 @@ fn profiles_import_once_in_either_order_without_rewriting_legacy_data() {
     id["comment"] = json!("deleted");
     let legacy =
         json!({"theme":"Monokai","shortcuts":{"MergeRequest":"cmd-shift-n","Notes":"cmd-n"},
+        "groups":[[{"MergeRequest":{"provider":"fixture","target":target(20)}},
+            {"last_id":2,"named":[{"id":2,"name":"Private"}],"assignments":{"a.rs":2}}]],
         "notes":[local,imported],"deleted_imports":[id]})
         .to_string();
     for private_first in [false, true] {
@@ -1453,6 +1545,7 @@ fn profiles_import_once_in_either_order_without_rewriting_legacy_data() {
         };
         let other = load_profile(&root, Some(&alternate)).1.unwrap();
         assert_eq!(other.notes.len(), 1);
+        assert!(other.groups.is_empty());
         assert!(other.deleted_imports.is_empty());
         assert!(
             !serde_json::to_string(&other.shortcuts)
@@ -1468,6 +1561,7 @@ fn profiles_import_once_in_either_order_without_rewriting_legacy_data() {
             assert_eq!(state.theme, "Monokai");
             assert_eq!(state.notes[0].comment, "local");
             assert_eq!(state.shortcuts.hint(Key::Notes), "⌘N");
+            assert_eq!(state.groups.is_empty(), !private);
             if private {
                 state.shortcuts.enable(TestUi.command());
                 assert_eq!(state.shortcuts.hint(Key::External), "⇧⌘N");
@@ -1489,8 +1583,22 @@ fn profiles_import_once_in_either_order_without_rewriting_legacy_data() {
                         .contains("External")
                 );
             }
-            state.notes[0].comment = private.to_string();
-            state.save(&dir).unwrap();
+            let mut profile = crate::store::Profile::open(&dir, None, None);
+            let review = git::Review {
+                root: "/repo".into(),
+                source: "topic".into(),
+                target: "main".into(),
+                ..Default::default()
+            };
+            profile
+                .storage
+                .activate(&mut profile.state, &review, None)
+                .unwrap();
+            profile.state.notes[0].comment = private.to_string();
+            profile
+                .storage
+                .write(&mut profile.state, crate::store::Change::Notes)
+                .unwrap();
         }
         for private in [true, false] {
             assert_eq!(
@@ -1503,16 +1611,19 @@ fn profiles_import_once_in_either_order_without_rewriting_legacy_data() {
 }
 
 #[test]
-fn invalid_legacy_state_can_be_repaired_and_retried() {
+fn invalid_legacy_state_starts_fresh_once() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("Ziff");
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("review.json"), "{").unwrap();
     let (dir, result) = load_profile(&root, None);
-    assert!(result.is_err());
-    assert!(!dir.join("review.json").exists());
+    assert_eq!(result.unwrap().theme, State::default().theme);
+    assert!(dir.join("reviews.sqlite").is_file());
     fs::write(root.join("review.json"), r#"{"theme":"Monokai"}"#).unwrap();
-    assert_eq!(load_profile(&root, None).1.unwrap().theme, "Monokai");
+    assert_eq!(
+        load_profile(&root, None).1.unwrap().theme,
+        State::default().theme
+    );
 }
 
 #[test]
@@ -1657,17 +1768,9 @@ fn recovery_migrates_only_owned_imports_and_never_changes_legacy_data() {
         json!({"notes":[local,invalid,imported],"deleted_imports":[foreign,deleted]}).to_string();
     fs::write(&path, &legacy).unwrap();
     let (dir, loaded) = load_profile(&root, Some(&provider));
-    let (state, recovery) = loaded.err().unwrap().prepare(&dir, Some(&provider));
-    assert!(!dir.join("review.json").exists());
-    assert!(recovery.preview().contains("notes at positions 2"));
-    assert!(
-        recovery
-            .preview()
-            .contains("deleted comment IDs at positions 1")
-    );
-    let backup = recovery.publish(&state, &dir).unwrap();
+    assert_eq!(loaded.unwrap().notes.len(), 2);
+    assert!(dir.join("preferences.json").is_file());
     assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
-    assert_eq!(fs::read_to_string(backup).unwrap(), legacy);
     let saved = load_profile(&root, Some(&provider)).1.unwrap();
     assert_eq!(saved.notes.len(), 2);
     assert!(saved.notes[0].origin.is_none());

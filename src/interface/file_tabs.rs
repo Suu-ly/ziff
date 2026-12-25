@@ -114,12 +114,7 @@ impl FileTabStrip {
         self.activate(files.active, cx);
     }
 
-    pub(crate) fn set_groups(
-        &mut self,
-        groups: &crate::viewer::GroupView,
-        editable: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_groups(&mut self, groups: &crate::viewer::GroupView, cx: &mut Context<Self>) {
         self.activation = groups.version;
         self.tabs.clear();
         if groups.visible() {
@@ -133,7 +128,7 @@ impl FileTabStrip {
                 focus: cx.focus_handle(),
                 group: format!("group-tab-{id}").into(),
                 icon: TabIcon::Group {
-                    closable: editable && id != crate::groups::UNASSIGNED,
+                    closable: id != crate::groups::UNASSIGNED,
                 },
             }));
         }

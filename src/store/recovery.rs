@@ -1,177 +1,169 @@
-//! Recover a readable profile without publishing anything until the reviewer agrees.
+//! Pure legacy and preferences decoding. Publishing a repair belongs to the profile loader.
 use super::*;
 use crate::{
     groups::{Group, Groups, Scope, UNASSIGNED},
     integration::{ImportId, ReviewProvider},
 };
-use anyhow::ensure;
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 
-pub(crate) struct LoadFailure {
-    path: PathBuf,
-    bytes: Option<Vec<u8>>,
-    reason: anyhow::Error,
+pub(super) struct Decoded {
+    pub state: State,
+    pub notice: Option<String>,
 }
 
-impl std::fmt::Debug for LoadFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LoadFailure")
-            .field("path", &self.path)
-            .field("reason", &self.reason)
-            .finish_non_exhaustive()
+pub(super) enum Source<'a> {
+    Preferences,
+    Combined,
+    Previous(Option<&'a dyn ReviewProvider>),
+}
+
+// Consume the pairs before a JSON map can silently discard repeated keys.
+struct Fields<'a> {
+    changes: &'a mut Vec<String>,
+    root: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for Fields<'_> {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
     }
 }
 
-impl LoadFailure {
-    pub(super) fn access(path: &Path, reason: anyhow::Error) -> Self {
-        Self {
-            path: path.to_owned(),
-            bytes: None,
-            reason,
-        }
+impl<'de> Visitor<'de> for Fields<'_> {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON profile data")
     }
-
-    pub(super) fn invalid(path: PathBuf, bytes: Vec<u8>, reason: anyhow::Error) -> Self {
-        Self {
-            path,
-            bytes: Some(bytes),
-            reason,
-        }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
     }
-
-    pub(crate) fn prepare(
-        self,
-        dir: &Path,
-        provider: Option<&dyn ReviewProvider>,
-    ) -> (State, Recovery) {
-        let mut recovery = Recovery {
-            path: self.path,
-            original: self.bytes,
-            diagnostic: format!("{:#}", self.reason),
-            action: RecoveryAction::Retry,
-            changes: Vec::new(),
-        };
-        let Some(bytes) = &recovery.original else {
-            return (State::default(), recovery);
-        };
-        let Ok(mut data @ Value::Object(_)) = serde_json::from_slice(bytes) else {
-            recovery.action = RecoveryAction::StartFresh;
-            return (State::default(), recovery);
-        };
-        if recovery.path != dir.join("review.json") {
-            data = profiles::migrate(data, provider.filter(|p| p.owns_legacy_reviews()));
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Value, S::Error> {
+        let mut items = vec![];
+        while let Some(v) = seq.next_element_seed(Fields {
+            changes: self.changes,
+            root: false,
+        })? {
+            items.push(v);
         }
-        match repair(
-            data,
-            provider.map(ReviewProvider::id),
-            &mut recovery.changes,
-        ) {
-            Ok(state) => {
-                recovery.action = RecoveryAction::Repair;
-                (state, recovery)
+        Ok(Value::Array(items))
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+        let mut data = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value = map.next_value_seed(Fields {
+                changes: self.changes,
+                root: false,
+            })?;
+            let Some(old) = data.get_mut(&key) else {
+                data.insert(key, value);
+                continue;
+            };
+            self.changes.push(format!("Repaired repeated {key}"));
+            if self.root
+                && matches!(
+                    key.as_str(),
+                    "notes" | "groups" | "reviewed" | "deleted_imports"
+                )
+            {
+                if let Value::Array(mut incoming) = value {
+                    if let Value::Array(previous) = old {
+                        previous.append(&mut incoming);
+                    } else {
+                        *old = Value::Array(incoming);
+                    }
+                }
+            } else if let (Value::Object(a), Value::Object(b)) = (&mut *old, &value) {
+                for (k, v) in b {
+                    a.entry(k).or_insert_with(|| v.clone());
+                }
+            } else if old.is_null() || (self.root && valid_setting(&key, &value)) {
+                *old = value;
             }
-            Err(e) => {
-                // An unexpected schema cannot safely be replaced with defaults.
-                recovery.diagnostic = format!("Could not validate the repaired data. {e}");
-                (State::default(), recovery)
-            }
         }
+        Ok(Value::Object(data))
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RecoveryAction {
-    Repair,
-    StartFresh,
-    Retry,
-}
-
-impl RecoveryAction {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Repair => "Repair",
-            Self::StartFresh => "Start fresh",
-            Self::Retry => "Retry",
-        }
-    }
-}
-
-pub(crate) struct Recovery {
-    pub path: PathBuf,
-    pub action: RecoveryAction,
-    pub diagnostic: String,
-    original: Option<Vec<u8>>,
-    changes: Vec<String>,
-}
-
-impl Recovery {
-    pub fn preview(&self) -> String {
-        let summary = match self.action {
-            RecoveryAction::Repair => self.changes.join("\n"),
-            RecoveryAction::StartFresh => "The new profile will use default settings and have no saved notes, groups or review progress.".into(),
-            RecoveryAction::Retry => return String::new(),
-        };
-        format!(
-            "{summary}\n\nZiff will keep a backup of {} before saving the new profile.",
-            self.path.display()
-        )
-    }
-
-    fn verify_source(&self, original: &[u8]) -> Result<()> {
-        ensure!(
-            fs::read(&self.path)? == original,
-            "The original file changed. Retry to load the latest version."
-        );
-        Ok(())
-    }
-
-    pub fn publish(&self, state: &State, dir: &Path) -> Result<PathBuf> {
-        self.publish_with_backup(state, dir, backup_original)
-    }
-
-    fn publish_with_backup(
-        &self,
-        state: &State,
-        dir: &Path,
-        backup: impl FnOnce(&Path, &[u8]) -> Result<PathBuf>,
-    ) -> Result<PathBuf> {
-        ensure!(
-            self.action != RecoveryAction::Retry,
-            "Reload the profile before saving."
-        );
-        let original = self.original.as_deref().context("Missing original file")?;
-        let destination = dir.join("review.json");
-        let legacy = self.path != destination;
-        ensure!(
-            !legacy || !destination.try_exists()?,
-            "A profile already exists. Retry to load it."
-        );
-        self.verify_source(original)?;
-
-        let staged = state.stage(dir)?;
-        serde_json::from_reader::<_, State>(staged.reopen()?)
-            .context("Could not validate the new profile")?;
-        let backup = backup(dir, original).context("Could not back up review.json")?;
-        // Check again after the potentially slow writes. An import must never
-        // replace a profile another process created in the meantime.
-        self.verify_source(original)?;
-        if legacy {
-            staged.persist_noclobber(destination)?;
+pub(super) fn decode(bytes: &[u8], source: Source<'_>, owner: Option<&str>) -> Result<Decoded> {
+    use serde::Deserializer;
+    let mut reader = serde_json::Deserializer::from_slice(bytes);
+    let mut changes = Vec::new();
+    let parsed = (&mut reader)
+        .deserialize_map(Fields {
+            changes: &mut changes,
+            root: true,
+        })
+        .and_then(|fields| reader.end().map(|_| fields));
+    let prefs = matches!(source, Source::Preferences);
+    let Some(mut data) = parsed.ok().filter(Value::is_object) else {
+        let message = if prefs {
+            "Ziff restored default preferences because preferences.json was malformed. Review data was left alone."
         } else {
-            staged.persist(destination)?;
-        }
-        Ok(backup)
+            "Ziff couldn’t read review.json and started fresh. The original file was preserved."
+        };
+        return Ok(Decoded {
+            state: State::default(),
+            notice: Some(message.into()),
+        });
+    };
+    for key in ["version", "schema_version"] {
+        anyhow::ensure!(
+            data.get(key)
+                .is_none_or(|v| v.as_u64().is_some_and(|n| n <= 1)),
+            "Unsupported profile version"
+        );
     }
-}
-
-fn backup_original(dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
-    let mut file = tempfile::Builder::new()
-        .prefix("review.json.")
-        .suffix(".bak")
-        .tempfile_in(dir)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    Ok(file.keep()?.1)
+    if let Source::Previous(provider) = source {
+        data = profiles::migrate(data, provider);
+    }
+    if prefs {
+        let fields = data.as_object_mut().unwrap();
+        for key in ["notes", "groups", "reviewed", "deleted_imports"] {
+            if fields.remove(key).is_some() {
+                changes.push(format!("Removed unexpected {key}"));
+            }
+        }
+    }
+    let state = repair(data, owner, &mut changes)?;
+    let notice = if changes.is_empty() {
+        None
+    } else {
+        let name = if prefs {
+            "preferences.json"
+        } else {
+            "review.json"
+        };
+        let mut summary = changes
+            .iter()
+            .take(3)
+            .map(|s| s.chars().take(100).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(". ");
+        if changes.len() > 3 {
+            summary.push_str(&format!(" and {} more repairs", changes.len() - 3));
+        }
+        Some(format!(
+            "Ziff repaired {name} and kept the original. {summary}."
+        ))
+    };
+    Ok(Decoded { state, notice })
 }
 
 fn repair(mut data: Value, provider: Option<&str>, changes: &mut Vec<String>) -> Result<State> {
@@ -193,7 +185,47 @@ fn repair(mut data: Value, provider: Option<&str>, changes: &mut Vec<String>) ->
             _ => repair_setting(name, value, &defaults[name], changes),
         }
     }
-    Ok(serde_json::from_value(data)?)
+    let mut state: State = serde_json::from_value(data)?;
+    consolidate(&mut state, changes);
+    Ok(state)
+}
+
+// Repeated arrays can contain more than one entry for a single database key.
+fn consolidate(state: &mut State, changes: &mut Vec<String>) {
+    use std::collections::HashMap;
+    let mut imported = HashSet::new();
+    state.notes.retain(|n| {
+        if let Some(origin) = &n.origin
+            && !imported.insert(origin.id.clone())
+        {
+            changes.push("Skipped a duplicate imported comment".into());
+            return false;
+        }
+        true
+    });
+    let mut lists = HashMap::new();
+    for list in std::mem::take(&mut state.reviewed.0) {
+        let key = (list.repo.clone(), list.source.clone(), list.target.clone());
+        let entries = &mut state.reviewed.0;
+        let index = *lists.entry(key).or_insert(entries.len());
+        if let Some(original) = entries.get_mut(index) {
+            changes.push("Combined repeated checklists".into());
+            original.files.extend(list.files);
+        } else {
+            entries.push(list);
+        }
+    }
+    let mut scopes = HashMap::new();
+    for (scope, groups) in std::mem::take(&mut state.groups.0) {
+        let entries = &mut state.groups.0;
+        let index = *scopes.entry(scope.clone()).or_insert(entries.len());
+        if let Some((_, old)) = entries.get_mut(index) {
+            changes.push("Combined repeated group lists".into());
+            old.merge_recovered(groups);
+        } else {
+            entries.push((scope, groups));
+        }
+    }
 }
 
 fn owned(owner: &str, provider: Option<&str>) -> bool {
@@ -244,7 +276,7 @@ fn repair_setting(name: &str, value: &mut Value, default: &Value, changes: &mut 
                 }
             }
             if items.len() > PRESETS.len() {
-                changes.push("Remove extra filter presets".into());
+                changes.push("Removed extra filter presets".into());
             }
             *value = repaired;
         }
@@ -263,7 +295,7 @@ fn retain_records(
 ) {
     let Some(items) = value.as_array_mut() else {
         *value = json!([]);
-        changes.push(format!("Exclude unreadable {label}"));
+        changes.push(format!("Excluded unreadable {label}"));
         return;
     };
     let mut index = 0;
@@ -279,7 +311,7 @@ fn retain_records(
     });
     if !skipped.is_empty() {
         changes.push(format!(
-            "Exclude {label} at positions {}",
+            "Excluded {label} at positions {}",
             skipped.join(", ")
         ));
     }
@@ -292,7 +324,7 @@ fn repair_checklist(list: &mut Value, changes: &mut Vec<String>) -> bool {
     files.retain(|path, version| {
         let keep = valid::<ReviewedVersion>(version);
         if !keep {
-            changes.push(format!("Exclude review check for {path}"));
+            changes.push(format!("Excluded review check for {path}"));
         }
         keep
     });
@@ -337,20 +369,20 @@ fn repair_groups(list: &mut Value, provider: Option<&str>, changes: &mut Vec<Str
         .is_none_or(|id| id < *last as u64)
     {
         groups.insert("last_id".into(), json!(last));
-        changes.push("Restore group ID counter".into());
+        changes.push("Restored group ID counter".into());
     }
     match groups.get_mut("assignments").and_then(Value::as_object_mut) {
         Some(paths) => paths.retain(|path, owner| {
             let keep = usize::deserialize(&*owner)
                 .is_ok_and(|id| ids.contains(&id) && !ambiguous.contains(&id));
             if !keep {
-                changes.push(format!("Exclude group assignment for {path}"));
+                changes.push(format!("Excluded group assignment for {path}"));
             }
             keep
         }),
         None => {
             groups.insert("assignments".into(), json!({}));
-            changes.push("Exclude unreadable group assignments".into());
+            changes.push("Excluded unreadable group assignments".into());
         }
     }
     valid::<(Scope, Groups)>(list)
@@ -412,50 +444,5 @@ mod tests {
         ] {
             assert!(preview.contains(name), "{preview}");
         }
-    }
-
-    #[test]
-    fn failed_backup_or_conflicting_publication_leaves_source_untouched() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("Ziff");
-        fs::create_dir(&root).unwrap();
-        let path = root.join("review.json");
-        let original = b"{\"split\":4}";
-        fs::write(&path, original).unwrap();
-        let (dir, loaded) = load_profile(&root, None);
-        let (state, recovery) = loaded.err().unwrap().prepare(&dir, None);
-        let destination = dir.join("review.json");
-        let failed = recovery.publish_with_backup(&state, &dir, |_, _| anyhow::bail!("No space"));
-        assert!(failed.unwrap_err().to_string().contains("back up"));
-        assert_eq!(fs::read(&path).unwrap(), original);
-        assert!(!destination.exists());
-
-        let conflict = recovery.publish_with_backup(&state, &dir, |dir, bytes| {
-            let backup = backup_original(dir, bytes)?;
-            fs::write(&destination, b"concurrent profile")?;
-            Ok(backup)
-        });
-        assert!(conflict.is_err());
-        assert_eq!(fs::read(&path).unwrap(), original);
-        assert_eq!(fs::read(&destination).unwrap(), b"concurrent profile");
-        assert!(recovery.publish(&state, &dir).is_err());
-    }
-
-    #[test]
-    fn source_is_checked_again_after_backup() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("review.json");
-        fs::write(&path, b"{").unwrap();
-        let (state, recovery) = State::load(tmp.path())
-            .err()
-            .unwrap()
-            .prepare(tmp.path(), None);
-        let result = recovery.publish_with_backup(&state, tmp.path(), |dir, bytes| {
-            let backup = backup_original(dir, bytes)?;
-            fs::write(&path, b"updated")?;
-            Ok(backup)
-        });
-        assert!(result.unwrap_err().to_string().contains("changed"));
-        assert_eq!(fs::read(&path).unwrap(), b"updated");
     }
 }

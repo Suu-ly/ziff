@@ -787,12 +787,7 @@ mod tests {
         let (_a, a) = fixture(&[("old.rs", "")]);
         let (_b, b) = fixture(&[("latest.rs", "")]);
         let (offline, retry) = fixture(&[("retry.rs", "")]);
-        State {
-            repo: data.path().into(),
-            ..Default::default()
-        }
-        .save(data.path())
-        .unwrap();
+        State::for_repo(data.path()).save(data.path()).unwrap();
         cx.update(gpui_component::init);
         let (view, cx) = cx.add_window_view(|w, cx| Viewer::new(data.path().into(), w, cx));
         cx.run_until_parked();

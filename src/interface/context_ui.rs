@@ -620,9 +620,7 @@ impl Viewer {
                         r.child(Symbol::Disclosure.icon(p.dim))
                     })
                     .when(!enabled, |r| {
-                        let reason = if !self.can_save() {
-                            "Restore local saving in Settings to add a note"
-                        } else if self.can_edit_notes() {
+                        let reason = if self.can_edit_notes() {
                             "Select a range on one side to add a note"
                         } else {
                             "Wait for the refresh to finish to add a note"

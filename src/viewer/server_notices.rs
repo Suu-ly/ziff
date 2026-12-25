@@ -30,7 +30,6 @@ pub(crate) enum ServerMessage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToastKind {
     Error,
-    Recovery,
     Warning,
     Success,
     Definition,
@@ -41,7 +40,7 @@ pub(crate) enum ToastKind {
 impl ToastKind {
     fn duration(self) -> Option<Duration> {
         match self {
-            Self::Error | Self::Recovery | Self::Filter | Self::Indentation => None,
+            Self::Error | Self::Filter | Self::Indentation => None,
             Self::Warning => Some(DISPLAY_TIME),
             Self::Success => Some(Duration::from_secs(4)),
             Self::Definition => Some(Duration::from_secs(3)),
@@ -275,19 +274,6 @@ pub(crate) struct Toasts {
 }
 
 impl Toasts {
-    pub(super) fn set_recovery(&mut self, message: Option<SharedString>) {
-        self.messages.retain(|_, t| t.kind != ToastKind::Recovery);
-        if let Some(message) = message {
-            self.insert(ToastKind::Recovery, message);
-        }
-    }
-
-    pub(super) fn active_recovery(&self, id: usize) -> bool {
-        self.messages.get(&id).is_some_and(|toast| {
-            toast.kind == ToastKind::Recovery && toast.clock.phase == Phase::Showing
-        })
-    }
-
     fn insert(&mut self, kind: ToastKind, message: SharedString) {
         self.next += 1;
         let clock = ToastClock {

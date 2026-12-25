@@ -33,10 +33,10 @@ pub const PRESETS: [(&str, &str); 5] = [
     ),
 ];
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ReviewedFiles(Vec<BranchChecklist>);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct BranchChecklist {
     repo: PathBuf,
     source: String,
@@ -44,7 +44,7 @@ struct BranchChecklist {
     files: BTreeMap<String, ReviewedVersion>,
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct ReviewedVersion {
     original_path: String,
     objects_and_modes: String,
@@ -159,9 +159,36 @@ impl Animations {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+/// The viewer keeps the current comparison alongside its independent preferences.
+/// Flattening preserves the original, combined review.json input format.
+#[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
+    #[serde(flatten)]
+    pub preferences: Preferences,
+    pub notes: Vec<Note>,
+    #[serde(skip_serializing_if = "HashSet::is_empty")]
+    pub deleted_imports: HashSet<crate::integration::ImportId>,
+    pub reviewed: ReviewedFiles,
+    #[serde(skip_serializing_if = "crate::groups::SavedGroups::is_empty")]
+    pub(crate) groups: crate::groups::SavedGroups,
+}
+
+impl std::ops::Deref for State {
+    type Target = Preferences;
+    fn deref(&self) -> &Preferences {
+        &self.preferences
+    }
+}
+impl std::ops::DerefMut for State {
+    fn deref_mut(&mut self) -> &mut Preferences {
+        &mut self.preferences
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
     pub repo: PathBuf,
     pub theme: String,
     pub zoom: crate::zoom::Zoom,
@@ -181,16 +208,10 @@ pub struct State {
     pub include: String,
     pub exclude: String,
     pub presets: [bool; 5],
-    pub notes: Vec<Note>,
-    #[serde(skip_serializing_if = "HashSet::is_empty")]
-    pub deleted_imports: HashSet<crate::integration::ImportId>,
-    pub reviewed: ReviewedFiles,
-    #[serde(skip_serializing_if = "crate::groups::SavedGroups::is_empty")]
-    pub(crate) groups: crate::groups::SavedGroups,
     pub show_reviewed: bool,
     pub show_whitespace: bool,
 }
-impl Default for State {
+impl Default for Preferences {
     fn default() -> Self {
         Self {
             repo: PathBuf::new(),
@@ -211,10 +232,6 @@ impl Default for State {
             include: String::new(),
             exclude: DEFAULT_EXCLUDE.into(),
             presets: [true, true, true, true, true],
-            notes: vec![],
-            deleted_imports: Default::default(),
-            reviewed: ReviewedFiles::default(),
-            groups: Default::default(),
             show_reviewed: true,
             show_whitespace: false,
         }
@@ -229,65 +246,56 @@ pub(crate) fn diffuse_support(dir: &Path) -> Option<PathBuf> {
     dir.ends_with("Ziff").then(|| dir.with_file_name("Diffuse"))
 }
 
-fn migrate_saved_review(dir: &Path) -> Result<()> {
-    let Some(diffuse) = diffuse_support(dir) else {
-        return Ok(());
-    };
-    let destination = dir.join("review.json");
-    if destination.try_exists()? {
-        return Ok(());
-    }
-    for previous in [diffuse, dir.with_file_name("Wallet Diff Viewer")] {
-        match fs::File::open(previous.join("review.json")) {
-            Ok(input) => return import_review(input, dir),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
-}
-
-fn import_review(mut input: impl std::io::Read, dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir)?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    std::io::copy(&mut input, temp.as_file_mut())?;
-    temp.as_file().sync_all()?;
-    match temp.persist_noclobber(dir.join("review.json")) {
-        Ok(_) => Ok(()),
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e.into()),
-    }
-}
+mod database;
+mod maintenance;
 mod profiles;
 mod recovery;
+mod storage;
+#[cfg(test)]
+mod tests;
+pub(crate) use database::Change;
+pub(crate) use profiles::directory as profile_directory;
+#[cfg(test)]
 pub(crate) use profiles::load_profile;
-pub(crate) use recovery::{LoadFailure, Recovery, RecoveryAction};
+pub(crate) use storage::{Profile, Storage};
 
+/// Read the persisted profile without opening a viewer or migrating legacy data.
+#[cfg(feature = "test-support")]
+pub fn test_saved_review(dir: &Path) -> Result<serde_json::Value> {
+    Ok(serde_json::to_value(database::read_all(dir)?)?)
+}
+
+#[cfg(test)]
 impl State {
-    pub fn load(dir: &Path) -> Result<Self, LoadFailure> {
-        let path = dir.join("review.json");
-        migrate_saved_review(dir).map_err(|e| LoadFailure::access(&path, e))?;
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| LoadFailure::invalid(path, bytes, e.into())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(LoadFailure::access(&path, e.into())),
+    pub fn for_repo(repo: &Path) -> Self {
+        Self {
+            preferences: Preferences {
+                repo: repo.to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
+
+    /// Fixtures use the legacy format until opened by the real profile loader.
     pub fn save(&self, dir: &Path) -> Result<()> {
-        self.stage(dir)?.persist(dir.join("review.json"))?;
+        fs::create_dir_all(dir)?;
+        fs::write(dir.join("review.json"), serde_json::to_vec(self)?)?;
         Ok(())
     }
 
-    fn stage(&self, dir: &Path) -> Result<tempfile::NamedTempFile> {
-        fs::create_dir_all(dir)?;
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(temp.as_file_mut(), self)?;
-        temp.flush()?;
-        temp.as_file().sync_all()?;
-        Ok(temp)
+    pub fn load(dir: &Path) -> Result<Self> {
+        if dir.join("reviews.sqlite").is_file() {
+            return database::read_all(dir);
+        }
+        match fs::read(dir.join("review.json")) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+            Err(e) => Err(e.into()),
+        }
     }
 }
+
 fn compile(value: &str) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
     let mut begin = 0;
@@ -391,8 +399,10 @@ pub struct Pos {
     pub line: usize,
     pub byte: usize,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {
+    #[serde(skip)]
+    pub(crate) row_id: Option<i64>,
     pub repo: PathBuf,
     pub source: String,
     pub target: String,
@@ -477,6 +487,7 @@ impl Note {
                 .map(|l| l.text.to_string())
         };
         Some(Self {
+            row_id: None,
             repo: r.root.clone(),
             source: r.source.clone(),
             target: r.target.clone(),

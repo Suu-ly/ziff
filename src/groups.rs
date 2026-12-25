@@ -15,7 +15,7 @@ use std::{
 pub(crate) const UNASSIGNED: usize = 0;
 pub(crate) const UNASSIGNED_NAME: &str = "Unassigned";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Scope {
     MergeRequest {
         provider: String,
@@ -46,7 +46,7 @@ impl Scope {
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(transparent)]
-pub(crate) struct SavedGroups(Vec<(Scope, Groups)>);
+pub(crate) struct SavedGroups(pub(crate) Vec<(Scope, Groups)>);
 
 impl SavedGroups {
     pub fn is_empty(&self) -> bool {
@@ -135,6 +135,35 @@ impl Groups {
             name: name.into(),
         });
         Ok(self.last_id)
+    }
+
+    /// Repair two lists for the same scope. IDs are local to each list.
+    pub(crate) fn merge_recovered(&mut self, other: Groups) {
+        self.last_id = self.last_id.max(other.last_id);
+        let mut mapping = HashMap::new();
+        for group in other.named {
+            let id = if let Some(same) = self
+                .named
+                .iter()
+                .find(|g| g.name.eq_ignore_ascii_case(&group.name))
+            {
+                same.id
+            } else if self.named.iter().any(|g| g.id == group.id) {
+                let Ok(id) = self.create(&group.name) else {
+                    continue;
+                };
+                id
+            } else {
+                self.named.push(group.clone());
+                group.id
+            };
+            mapping.insert(group.id, id);
+        }
+        for (path, id) in other.assignments {
+            if let Some(mapped) = mapping.get(&id) {
+                self.assignments.entry(path).or_insert(*mapped);
+            }
+        }
     }
 
     pub fn close(&mut self, id: usize) {

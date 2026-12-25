@@ -113,9 +113,8 @@ impl NoteAction {
             // Both operations discard an edit on the affected note. During
             // refresh only Cancel may dismiss the read-only draft.
             Self::Resolve | Self::Delete => {
-                viewer.can_save()
-                    && (viewer.can_navigate_notes()
-                        || !matches!(&viewer.draft, Some((Some(i), _)) if *i == index))
+                viewer.can_navigate_notes()
+                    || !matches!(&viewer.draft, Some((Some(i), _)) if *i == index)
             }
         }
     }

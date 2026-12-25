@@ -284,7 +284,9 @@ impl Viewer {
             })();
             (session, result)
         });
+        let loading = self.storage.loading();
         cx.spawn(async move |this, cx| {
+            let _loading = loading;
             let (session, result) = task.await;
             if token.strong_count() == 0 {
                 return;
@@ -390,7 +392,9 @@ impl Viewer {
             multiple: false,
             prompt: Some(format!("Choose checkout for {}", target.repo).into()),
         });
+        let loading = self.storage.loading();
         cx.spawn(async move |this, cx| {
+            let _loading = loading;
             let choice = pick.await;
             let _ = this.update(cx, |v, cx| {
                 if token.strong_count() == 0 {
@@ -460,13 +464,14 @@ impl Viewer {
             }
             w.focus(&self.focus);
         }
-        if self.can_save() {
-            integration::import_notes(&mut self.state, notes);
-        } else if !notes.is_empty() {
-            self.warn(
-                "Comment imports are paused. Refresh after restoring local saving.",
-                cx,
-            );
+        if let Err(e) = self
+            .storage
+            .activate(&mut self.state, &review, Some(&session))
+        {
+            self.review_failure(e);
+        }
+        if !notes.is_empty() && integration::import_notes(&mut self.state, notes) {
+            self.save_review(crate::store::Change::ImportedNotes);
         }
         self.copied.clear();
         if unchanged {
@@ -492,7 +497,6 @@ impl Viewer {
             self.session = Some(session);
             self.install_comparison(review, mapped, cx);
         }
-        self.save();
         if comments_missing {
             self.warn(
                 "The review opened, but comments could not be loaded. Refresh to retry.",

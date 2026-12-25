@@ -1,6 +1,6 @@
 mod language_styles;
 mod tokens;
-pub(crate) use tokens::{DISABLED_CONTENT_OPACITY, Surface, dialog_backdrop, separator_color};
+pub(crate) use tokens::{Surface, dialog_backdrop, separator_color};
 
 pub const THEMES: &[&str] = &[
     "GitHub · System",

@@ -211,7 +211,37 @@ impl RemoteBranch {
     }
 }
 
+/// An origin can be repointed while retaining its remote name and tracking
+/// refs. Keep credentials and raw URLs out of the persisted review identity.
+pub(crate) fn remote_identity(root: &Path, name: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let repo = git2::Repository::open(root).ok()?;
+    let remote = repo.find_remote(name).ok()?;
+    let expected = format!("refs/heads/*:refs/remotes/{name}/*");
+    let specs = remote.fetch_refspecs().ok()?;
+    if specs.len() != 1
+        || specs.get(0)?.trim_start_matches('+') != expected
+        || repo
+            .remotes()
+            .ok()?
+            .iter()
+            .flatten()
+            .any(|other| other.starts_with(&format!("{name}/")))
+    {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(name.as_bytes());
+    hash.update([0]);
+    hash.update(remote.url_bytes());
+    Some(format!("{:x}", hash.finalize()))
+}
+
+pub(crate) type VerifiedHeads =
+    std::collections::HashMap<String, std::collections::HashSet<String>>;
+
 pub struct Discovery {
+    pub verified: VerifiedHeads,
     pub heads: std::sync::Arc<[Branch]>,
     pub failed: Vec<String>,
 }
@@ -222,22 +252,34 @@ pub fn discover_branches(root: &Path, previous: &[Branch]) -> Result<Discovery> 
     let listings: Vec<_> = remotes
         .par_lines()
         .map(|remote| {
-            (
-                remote,
-                value(root, &["ls-remote", "--heads", "--refs", "--", remote]),
-            )
+            let identity = remote_identity(root, remote);
+            let result = value(root, &["ls-remote", "--heads", "--refs", "--", remote]);
+            let unchanged =
+                identity.filter(|id| remote_identity(root, remote).as_ref() == Some(id));
+            (remote, unchanged, result)
         })
         .collect();
-    Ok(collect_heads(previous, listings))
-}
-
-fn collect_heads(previous: &[Branch], listings: Vec<(&str, Result<String>)>) -> Discovery {
+    let mut verified = std::collections::HashMap::new();
     let mut failed = vec![];
     let mut heads = Vec::new();
-    for (remote, listing) in listings {
+    for (remote, identity, listing) in listings {
         match listing {
             Ok(listing) => {
-                heads.extend(listing.lines().filter_map(|line| remote_head(remote, line)))
+                let start = heads.len();
+                heads.extend(listing.lines().filter_map(|line| remote_head(remote, line)));
+                // Only a complete, fresh listing can establish a remote deletion.
+                if let Some(identity) = identity
+                    && heads.len() - start == listing.lines().count()
+                    && heads[start..].iter().all(|b| {
+                        matches!(b.tip.len(), 40 | 64)
+                            && b.tip.bytes().all(|c| c.is_ascii_hexdigit())
+                    })
+                {
+                    verified.insert(
+                        identity,
+                        heads[start..].iter().map(|b| b.full.clone()).collect(),
+                    );
+                }
             }
             Err(_) => {
                 failed.push(remote.to_owned());
@@ -252,10 +294,11 @@ fn collect_heads(previous: &[Branch], listings: Vec<(&str, Result<String>)>) -> 
     }
     heads.sort_by(|a, b| a.name.cmp(&b.name));
     heads.dedup_by(|a, b| a.full == b.full);
-    Discovery {
+    Ok(Discovery {
+        verified,
         heads: heads.into(),
         failed,
-    }
+    })
 }
 
 pub fn merge_branches(

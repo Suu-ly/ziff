@@ -72,12 +72,7 @@ fn open_with<'a>(
     &'a mut gpui::VisualTestContext,
 ) {
     let data = tempfile::tempdir().unwrap();
-    State {
-        repo: repo.as_ref().into(),
-        ..Default::default()
-    }
-    .save(data.path())
-    .unwrap();
+    State::for_repo(repo.as_ref()).save(data.path()).unwrap();
     let (view, cx) = open_profile(data.path(), integration, cx);
     (data, view, cx)
 }
@@ -886,12 +881,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         ],
     );
     let data = tempfile::tempdir().unwrap();
-    State {
-        repo: root.to_owned(),
-        ..State::default()
-    }
-    .save(data.path())
-    .unwrap();
+    State::for_repo(root).save(data.path()).unwrap();
     cx.update(|cx| {
         crate::fonts::register(cx).unwrap();
         gpui_component::init(cx);
@@ -2425,12 +2415,7 @@ fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
     fs::rename(root.join("old-zone"), root.join("z-new-zone")).unwrap();
     commit(root, "modify and move");
     let data = tempfile::tempdir().unwrap();
-    State {
-        repo: root.to_owned(),
-        ..Default::default()
-    }
-    .save(data.path())
-    .unwrap();
+    State::for_repo(root).save(data.path()).unwrap();
     cx.update(|cx| {
         crate::fonts::register(cx).unwrap();
         gpui_component::init(cx);
@@ -3079,15 +3064,18 @@ fn first_comparison_uses_the_saved_layout_while_loading(cx: &mut gpui::TestAppCo
         let data = tempfile::tempdir().unwrap();
         let missing = expected == "Couldn’t load comparison";
         State {
-            repo: if missing {
-                root.join("missing")
-            } else {
-                root.into()
+            preferences: crate::store::Preferences {
+                repo: if missing {
+                    root.join("missing")
+                } else {
+                    root.into()
+                },
+                theme: theme.into(),
+                split,
+                exclude: exclude.into(),
+                ..Default::default()
             },
-            theme: theme.into(),
-            split,
-            exclude: exclude.into(),
-            ..State::default()
+            ..Default::default()
         }
         .save(data.path())
         .unwrap();
@@ -3503,9 +3491,12 @@ fn narrow_file_trees_scroll_only_vertically(cx: &mut gpui::TestAppContext) {
     commit(root, "Add files");
     let data = tempfile::tempdir().unwrap();
     State {
-        repo: root.into(),
-        sidebar_width: 220.,
-        zoom: crate::zoom::Zoom::default().stepped(1).stepped(1),
+        preferences: crate::store::Preferences {
+            repo: root.into(),
+            sidebar_width: 220.,
+            zoom: crate::zoom::Zoom::default().stepped(1).stepped(1),
+            ..Default::default()
+        },
         ..Default::default()
     }
     .save(data.path())
@@ -3709,12 +3700,7 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
         run(root, &["branch", &format!("review-{i:02}")]);
     }
     let data = tempfile::tempdir().unwrap();
-    State {
-        repo: root.into(),
-        ..State::default()
-    }
-    .save(data.path())
-    .unwrap();
+    State::for_repo(root).save(data.path()).unwrap();
     cx.update(|cx| {
         crate::fonts::register(cx).unwrap();
         gpui_component::init(cx);
@@ -4307,8 +4293,11 @@ fn folded_context_and_persisted_annotation(cx: &mut gpui::TestAppContext) {
     fs::write(root.join("src/after.ts"), "uncommitted").unwrap();
     let data = tempfile::tempdir().unwrap();
     State {
-        split: false,
-        repo: root.into(),
+        preferences: crate::store::Preferences {
+            split: false,
+            repo: root.into(),
+            ..Default::default()
+        },
         ..Default::default()
     }
     .save(data.path())
@@ -4413,6 +4402,7 @@ fn folded_context_and_persisted_annotation(cx: &mut gpui::TestAppContext) {
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             let mut outdated = note.clone();
+            outdated.row_id = None;
             outdated.path = "retired.ts".into();
             outdated.excerpt = "old code".into();
             let a = Pos {
@@ -4440,7 +4430,7 @@ fn folded_context_and_persisted_annotation(cx: &mut gpui::TestAppContext) {
             removed.resolved = true;
             v.state.notes.extend([other, outdated, removed]);
             v.anchors();
-            v.save();
+            v.save_review(crate::store::Change::Notes);
             cx.notify();
         })
     });
@@ -4666,13 +4656,24 @@ fn ziff_prefers_diffuse_to_wallet_and_keeps_its_own_changes() {
     let wallet = temp.path().join("Wallet Diff Viewer");
     State::default().save(&wallet).unwrap();
     let previous = State {
-        theme: "Dracula".into(),
-        ..State::default()
+        preferences: crate::store::Preferences {
+            theme: "Dracula".into(),
+            ..Default::default()
+        },
+        ..Default::default()
     };
     previous.save(&diffuse).unwrap();
-    assert_eq!(State::load(&ziff).unwrap().theme, previous.theme);
-    State::default().save(&ziff).unwrap();
-    assert_eq!(State::load(&ziff).unwrap().theme, State::default().theme);
+    let (dir, loaded) = load_profile(&ziff, None);
+    assert_eq!(loaded.unwrap().theme, previous.theme);
+    let mut profile = Profile::open(&dir, Some(&ziff), None);
+    profile
+        .storage
+        .save_preferences(&Preferences::default())
+        .unwrap();
+    assert_eq!(
+        load_profile(&ziff, None).1.unwrap().theme,
+        State::default().theme
+    );
     assert_eq!(State::load(&diffuse).unwrap().theme, previous.theme);
 }
 
@@ -4684,13 +4685,26 @@ fn migrate_legacy_review_once() {
     fs::create_dir(&old).unwrap();
     let json = serde_json::json!({"theme": "Monokai", "notes":[{"repo":"/repo","source":"feature","target":"main","rev":"abc","path":"a.rs","side":"Source","first":1,"last":1,"start_col":0,"end_col":1,"excerpt":"x","full_lines":["x"],"preceding":null,"following":null,"comment":"Keep this note","resolved":false}]});
     fs::write(old.join("review.json"), json.to_string()).unwrap();
-    let mut state = State::load(&new).unwrap();
+    let dir = profile_directory(&new, None);
+    let Profile {
+        mut state,
+        mut storage,
+        ..
+    } = Profile::open(&dir, Some(&new), None);
+    let review = git::Review {
+        root: "/repo".into(),
+        source: "feature".into(),
+        target: "main".into(),
+        ..Default::default()
+    };
+    storage.activate(&mut state, &review, None).unwrap();
     assert_eq!(state.notes[0].comment, "Keep this note");
     assert_eq!(state.theme, "Monokai");
     state.notes.clear();
     state.zoom = state.zoom.stepped(1);
-    state.save(&new).unwrap();
-    let saved = State::load(&new).unwrap();
+    storage.write(&mut state, Change::Notes).unwrap();
+    storage.save_preferences(&state.preferences).unwrap();
+    let saved = load_profile(&new, None).1.unwrap();
     assert!(saved.notes.is_empty());
     assert_eq!(saved.zoom.factor(), 1.1);
     assert_eq!(State::load(&old).unwrap().notes.len(), 1);
@@ -4816,12 +4830,7 @@ fn whitespace_changes_in_both_layouts(cx: &mut gpui::TestAppContext) {
     commit(root, "head");
 
     let data = tempfile::tempdir().unwrap();
-    State {
-        repo: root.into(),
-        ..Default::default()
-    }
-    .save(data.path())
-    .unwrap();
+    State::for_repo(root).save(data.path()).unwrap();
     cx.update(|cx| {
         crate::fonts::register(cx).unwrap();
         gpui_component::init(cx);
@@ -5005,12 +5014,7 @@ fn diff_context_menu_and_floating_find(cx: &mut gpui::TestAppContext) {
     fs::remove_file(root.join("gone.ts")).unwrap();
     commit(root, "rename and edit");
     let data = tempfile::tempdir().unwrap();
-    State {
-        repo: root.into(),
-        ..Default::default()
-    }
-    .save(data.path())
-    .unwrap();
+    State::for_repo(root).save(data.path()).unwrap();
     cx.update(|cx| {
         crate::fonts::register(cx).unwrap();
         gpui_component::init(cx);
@@ -5370,12 +5374,7 @@ fn find_centers_wrapped_words_and_reveals_context(cx: &mut gpui::TestAppContext)
     fs::rename(root.join("old.ts"), root.join("renamed.ts")).unwrap();
     commit(root, "after");
     let data = tempfile::tempdir().unwrap();
-    State {
-        repo: root.into(),
-        ..Default::default()
-    }
-    .save(data.path())
-    .unwrap();
+    State::for_repo(root).save(data.path()).unwrap();
     cx.update(|cx| {
         crate::fonts::register(cx).unwrap();
         gpui_component::init(cx);
@@ -5678,12 +5677,7 @@ fn tree_follows_only_the_final_find_viewport(cx: &mut gpui::TestAppContext) {
     }
     commit(root, "changes");
     let data = tempfile::tempdir().unwrap();
-    State {
-        repo: root.into(),
-        ..Default::default()
-    }
-    .save(data.path())
-    .unwrap();
+    State::for_repo(root).save(data.path()).unwrap();
     cx.update(|cx| {
         crate::fonts::register(cx).unwrap();
         gpui_component::init(cx);
@@ -5895,12 +5889,7 @@ fn symbol_hover_follows_the_pointer_and_revision(cx: &mut gpui::TestAppContext) 
     }
     let data = tempfile::tempdir().unwrap();
     cx.update(|cx| crate::lsp::install::use_test_archive(data.path(), cx));
-    State {
-        repo: root.into(),
-        ..Default::default()
-    }
-    .save(data.path())
-    .unwrap();
+    State::for_repo(root).save(data.path()).unwrap();
     cx.update(|cx| {
         crate::fonts::register(cx).unwrap();
         gpui_component::init(cx);

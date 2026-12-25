@@ -110,10 +110,10 @@ impl Viewer {
                 "The comparison changed. Inspect ziff status before retrying.",
             );
         }
-        if !self.can_save() {
+        if !self.storage.durable() {
             return error(
                 "save_failed",
-                "Local saving is disabled. Open Settings to recover review.json.",
+                "Review changes are in memory only. The command was not applied.",
             );
         }
         let Some(mut note) = position.exact_note(&self.review) else {
@@ -124,7 +124,10 @@ impl Viewer {
         };
         note.comment = message;
         self.state.notes.push(note);
-        if let Err(e) = self.persist() {
+        if let Err(e) = self
+            .storage
+            .write(&mut self.state, crate::store::Change::Notes)
+        {
             self.state.notes.pop();
             return error("save_failed", e);
         }
@@ -212,17 +215,17 @@ impl Viewer {
         if self.group_dialog.is_some() {
             return error("busy", "A group dialog is open");
         }
-        if !self.can_save() {
+        if !self.storage.durable() {
             return error(
                 "save_failed",
-                "Local saving is disabled. Open Settings to recover review.json.",
+                "Review changes are in memory only. The command was not applied.",
             );
         }
         let next = match plan.apply(&self.review, &self.groups.data) {
             Ok(next) => next,
             Err(e) => return error("invalid_group_plan", e),
         };
-        if let Err(e) = self.save_groups(next, cx) {
+        if let Err(e) = self.commit_groups(next, groups::WriteMode::Durable, cx) {
             return error("save_failed", e);
         }
         json!({
@@ -305,7 +308,9 @@ impl Viewer {
                 let task = cx.background_spawn(async move {
                     prepare(open, &directory, provider.as_deref(), &worker)
                 });
+                let loading = self.storage.loading();
                 cx.spawn(async move |this, cx| {
+                    let _loading = loading;
                     let result = task.await;
                     let _ = window.update(cx, |_, w, cx| {
                         let _ = this.update(cx, |v, cx| {

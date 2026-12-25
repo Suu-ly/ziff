@@ -1947,44 +1947,35 @@ impl Viewer {
     fn review_checkbox(&self, file: usize, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.colors;
         let checked = self.reviewed.contains(&file);
-        let tip = if !self.can_save() {
-            "Restore local saving in Settings to edit this review"
-        } else if checked {
+        let tip = if checked {
             "Mark as unreviewed"
         } else {
             "Mark as reviewed"
         };
         let id = ("review-file", file);
-        let button = if self.can_save() {
-            control(id, false, p)
-        } else {
-            disabled_style::block_parent(button_frame(id).opacity(theme::DISABLED_CONTENT_OPACITY))
-        }
-        .size(dp(32.))
-        .debug_selector(move || format!("review-file-{file}"))
-        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
-        .child(
-            row()
-                .size(dp(16.))
-                .justify_center()
-                .rounded(dp(4.))
-                .border_1()
-                .border_color(rgb(if checked {
-                    p.accent_outline(p.surface(Surface::Header))
-                        .unwrap_or(p.accent_fill)
-                } else {
-                    p.dim
-                }))
-                .when(checked, |s| {
-                    s.bg(rgb(p.accent_fill)).child(review_tick(
-                        p.on_accent,
-                        self.check_started.get(&file).copied(),
-                    ))
-                }),
-        );
-        if !self.can_save() {
-            return button;
-        }
+        let button = control(id, false, p)
+            .size(dp(32.))
+            .debug_selector(move || format!("review-file-{file}"))
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
+            .child(
+                row()
+                    .size(dp(16.))
+                    .justify_center()
+                    .rounded(dp(4.))
+                    .border_1()
+                    .border_color(rgb(if checked {
+                        p.accent_outline(p.surface(Surface::Header))
+                            .unwrap_or(p.accent_fill)
+                    } else {
+                        p.dim
+                    }))
+                    .when(checked, |s| {
+                        s.bg(rgb(p.accent_fill)).child(review_tick(
+                            p.on_accent,
+                            self.check_started.get(&file).copied(),
+                        ))
+                    }),
+            );
         self.header_control(Location::Diff(file), button, cx, move |v, cx| {
             if v.reviewed.contains(&file) == checked {
                 v.toggle_reviewed(file, cx);
@@ -2836,19 +2827,6 @@ impl Viewer {
             .px_4()
             .pb_4()
             .gap_4()
-            .when(!self.can_save(), |s| {
-                s.child(row().child(scroll_button(
-                    button(
-                        "show-recovery",
-                        "Saving disabled",
-                        false,
-                        p,
-                        cx,
-                        |v, _, _| v.show_recovery(),
-                    ),
-                    &self.settings_scroll,
-                )))
-            })
             .children(
                 self.integration
                     .as_ref()

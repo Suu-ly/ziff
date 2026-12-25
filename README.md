@@ -53,21 +53,25 @@ Transient warnings stack in the lower-left corner. Each lasts eight seconds. Hov
 - **Choose a swatch** restores the last custom color for that setting, even after switching to **Follow code theme**. Pick one of 10 hues and adjust Lightness and Saturation in 10% steps. **Preview** shows a filled **Note** button and a tinted **Done** option against the window background. Both samples update as you adjust the colors. Click outside or press **Enter** to save. Press **Escape** to undo changes made since opening the picker.
 - **Settings → Diff display** includes **Show whitespace changes**, off by default. Turn it on to include indentation, trailing spaces, and blank-line edits. It also includes **Show folder line counts**, enabled by default. Each folder totals the added and removed lines in files matching the review filters, even when collapsed. Turn on **Show +/− beside line numbers** to add change markers in either diff layout.
 - **Settings → Animations** lets you toggle **Diff / File transitions**, **Floating panels** (including Find and Add note), and **Side panels** (the file tree, Filters, Settings, and Notes) independently. All three are on by default.
-- Settings and annotations live in `~/Library/Application Support/Ziff/Profiles/standard/review.json`.
+- The standard profile lives in `~/Library/Application Support/Ziff/Profiles/standard/`. Each integration has its own profile. Ziff stores preferences and the last checkout in `preferences.json` and review data in `reviews.sqlite`.
 
 Run `ziff` anywhere inside a Git checkout to bring it into review. From another directory, the launcher opens the saved review. **⌘R** toggles Notes. The **View** menu controls the sidebar and zoom (75–200%). **⌘,** toggles Settings. **Ziff → Shortcuts…** opens a panel over the review where you can record, erase, or reset shortcuts. Use ↑ and ↓ to choose a command and Enter to record a new binding. Standard editing commands are available in **Edit**.
 
-On first launch, Ziff copies ordinary settings, reviewed files and local notes from the previous Ziff review.json. Imported discussions and integration shortcuts stay out of the standard profile. If no previous Ziff data exists, Ziff checks Diffuse and then Wallet Diff Viewer. The original file is unchanged. Later launches use only the selected profile. Ziff reuses existing language servers installed by Diffuse. If there is no usable checkout, choose a Git repository in the opening window.
+### Upgrading and recovering a profile
 
-### Recovering a saved review
+Ziff imports the profile’s original `review.json` once and leaves it unchanged. For a new profile it looks for earlier data in Ziff, Diffuse and Wallet Diff Viewer, in that order. Only the integration that owns the old discussions imports them and their shortcuts. Ziff reuses existing language servers installed by Diffuse. If there is no usable checkout, choose a Git repository in the opening window.
 
-If Ziff cannot load `review.json`, you can still browse the checkout, zoom, filter files, switch groups, and open or copy notes. Changes to notes, groups, and reviewed status are disabled until local saving is restored. If you dismiss the warning, select **Settings → Saving disabled** to reopen it.
+Ziff repairs damaged JSON automatically and shows a toast describing the result. It keeps readable settings and records, resets invalid settings and skips unreadable records. If the entire file is malformed, Ziff starts fresh for that file. After migration, resetting preferences leaves reviews intact. Ziff keeps the previous preferences in `preferences.json.bak` when repairing the file.
 
-- **Repair** previews the invalid settings that will reset and the records that will be excluded. Ziff keeps the recoverable notes, groups, and review progress.
-- **Start fresh** is available when Ziff cannot parse the profile. It restores default settings and starts with empty review history.
-- If Ziff cannot read the file, use **Show in Finder** to locate it, then **Retry** after restoring access.
+Ziff takes a verified snapshot of the review database after import. It keeps one rolling backup, `reviews.sqlite.bak`, and refreshes it when the database changes, hourly and on clean exit. If the database is missing or corrupt, Ziff restores the last usable snapshot and reports its time. Changes since that snapshot may be lost. If the backup is also missing or corrupt, Ziff starts with empty reviews. Damaged database files are kept separately in a `damaged-*` directory.
 
-Repair and Start fresh both require confirmation. Ziff saves an exact copy of the original as a uniquely named `review.json.*.bak` in the profile directory before replacing the file. If the original changes or saving fails, Ziff keeps edits disabled and offers **Retry**.
+When storage is locked, inaccessible or from a newer version, Ziff avoids overwriting it. You can keep reviewing in memory. Changes made in memory may be lost when you quit. CLI writes that cannot be saved return `save_failed`.
+
+### Review retention
+
+Ziff expires reviewed-file checkmarks after **60 days** without opening or editing the comparison. Imported checkmarks get the full 60 days from migration. Changing settings and automatically refreshing a comparison do not restart the clock. Inactivity alone keeps notes, groups and the IDs of deleted imported comments.
+
+In the background, Ziff checks for deleted branches. After two successful checks confirm the same branch is gone, Ziff removes the data that belonged only to that branch review, even before 60 days. It skips open and pinned reviews and preserves shared or uncertain records and merge request data. Remote checks reuse fresh branch listings from normal use. Cleanup never fetches, prunes or modifies Git refs.
 
 ## Large comparisons
 

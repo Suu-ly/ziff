@@ -6,6 +6,11 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 
+pub(super) enum WriteMode {
+    Interactive,
+    Durable,
+}
+
 #[derive(Default)]
 pub(super) struct GroupFilter {
     owners: Vec<usize>,
@@ -121,7 +126,7 @@ pub(crate) enum GroupDialog {
 
 impl Viewer {
     pub(crate) fn can_edit_groups(&self) -> bool {
-        self.can_save() && self.groups_ready()
+        self.groups_ready()
     }
 
     pub(crate) fn groups_ready(&self) -> bool {
@@ -135,7 +140,7 @@ impl Viewer {
         let scope = Scope::for_review(&self.review, self.session.as_ref());
         let mut data = self.state.groups.load(&scope);
         let changed = data.reconcile(&self.review);
-        if changed && self.can_save() {
+        if changed {
             self.state.groups.replace(&scope, data.clone());
         }
         self.groups.install(scope, data, &self.review);
@@ -144,15 +149,19 @@ impl Viewer {
     }
 
     fn sync_group_tabs(&mut self, cx: &mut Context<Self>) {
-        self.group_tabs.update(cx, |tabs, cx| {
-            tabs.set_groups(&self.groups, self.can_save(), cx)
-        });
+        self.group_tabs
+            .update(cx, |tabs, cx| tabs.set_groups(&self.groups, cx));
     }
 
-    // The same transaction handles menus and agent batches. Only publish new
-    // membership and advance the version after the profile is safely on disk.
-    pub(super) fn save_groups(&mut self, next: Groups, cx: &mut Context<Self>) -> Result<()> {
-        ensure!(self.can_save(), "Local saving is disabled.");
+    fn save_groups(&mut self, next: Groups, cx: &mut Context<Self>) -> Result<()> {
+        self.commit_groups(next, WriteMode::Interactive, cx)
+    }
+    pub(super) fn commit_groups(
+        &mut self,
+        next: Groups,
+        mode: WriteMode,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         ensure!(
             self.groups_ready(),
             "Wait for the comparison to finish loading."
@@ -162,9 +171,17 @@ impl Viewer {
         }
         let scope = self.groups.scope.clone().expect("mounted comparison");
         let previous = self.state.groups.replace(&scope, next.clone());
-        if let Err(e) = self.persist() {
-            self.state.groups.replace(&scope, previous);
-            return Err(e);
+        match mode {
+            WriteMode::Interactive => self.save_review(crate::store::Change::Groups),
+            WriteMode::Durable => {
+                if let Err(e) = self
+                    .storage
+                    .write(&mut self.state, crate::store::Change::Groups)
+                {
+                    self.state.groups.replace(&scope, previous);
+                    return Err(e);
+                }
+            }
         }
         let old = self.groups.active();
         self.groups.install(scope, next, &self.review);

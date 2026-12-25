@@ -2,10 +2,7 @@ use super::*;
 use crate::integration::{ReviewProvider, Target};
 use serde_json::Value;
 
-pub(crate) fn load_profile(
-    root: &Path,
-    provider: Option<&dyn ReviewProvider>,
-) -> (PathBuf, Result<State, LoadFailure>) {
+pub(crate) fn directory(root: &Path, provider: Option<&dyn ReviewProvider>) -> PathBuf {
     let name = provider.map_or("standard", ReviewProvider::id);
     assert!(
         !name.is_empty()
@@ -14,46 +11,42 @@ pub(crate) fn load_profile(
                 .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
     );
     assert!(provider.is_none() || !name.eq_ignore_ascii_case("standard"));
-    let dir = root.join("Profiles").join(name);
-    let legacy_owner = provider.filter(|p| p.owns_legacy_reviews());
-    let result = initialize(root, &dir, legacy_owner).and_then(|_| State::load(&dir));
-    (dir, result)
+    root.join("Profiles").join(name)
 }
 
-fn initialize(
-    root: &Path,
-    dir: &Path,
-    provider: Option<&dyn ReviewProvider>,
-) -> Result<(), LoadFailure> {
+pub(super) fn legacy_path(dir: &Path, root: Option<&Path>) -> Result<Option<PathBuf>> {
     let saved = dir.join("review.json");
-    if saved
-        .try_exists()
-        .map_err(|e| LoadFailure::access(&saved, e.into()))?
-    {
-        return Ok(());
+    if saved.try_exists()? {
+        return Ok(Some(saved));
     }
-    for previous in [
-        root.to_owned(),
-        root.with_file_name("Diffuse"),
-        root.with_file_name("Wallet Diff Viewer"),
-    ] {
-        let path = previous.join("review.json");
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(LoadFailure::access(&path, e.into())),
-        };
-        // Validate before publishing. The original file remains the rollback copy.
-        let state: State = serde_json::from_slice(&bytes)
-            .map(|data| migrate(data, provider))
-            .and_then(serde_json::from_value)
-            .map_err(|e| LoadFailure::invalid(path, bytes, e.into()))?;
-        let bytes =
-            serde_json::to_vec(&state).map_err(|e| LoadFailure::access(&saved, e.into()))?;
-        return import_review(std::io::Cursor::new(bytes), dir)
-            .map_err(|e| LoadFailure::access(&saved, e));
+    if let Some(root) = root {
+        for previous in [
+            root.to_owned(),
+            root.with_file_name("Diffuse"),
+            root.with_file_name("Wallet Diff Viewer"),
+        ] {
+            let path = previous.join("review.json");
+            if path.try_exists()? {
+                return Ok(Some(path));
+            }
+        }
     }
-    Ok(())
+    Ok(None)
+}
+
+#[cfg(test)]
+pub(crate) fn load_profile(
+    root: &Path,
+    provider: Option<&dyn ReviewProvider>,
+) -> (PathBuf, Result<State>) {
+    let dir = directory(root, provider);
+    let profile = Profile::open(&dir, Some(root), provider);
+    let loaded = if profile.storage.durable() {
+        State::load(&dir)
+    } else {
+        Err(anyhow!("{:?}", profile.warnings))
+    };
+    (dir, loaded)
 }
 
 pub(super) fn migrate(mut data: Value, provider: Option<&dyn ReviewProvider>) -> Value {
@@ -76,7 +69,7 @@ pub(super) fn migrate(mut data: Value, provider: Option<&dyn ReviewProvider>) ->
                     {
                         origin.insert("label".into(), Value::String(p.label(&target)));
                     } else {
-                        // Keep an invalid slot for strict validation and the repair preview.
+                        // Keep an invalid slot for record validation during migration.
                         // Never convert an unowned import into a local note.
                         *note = Value::Null;
                     }
@@ -97,6 +90,9 @@ pub(super) fn migrate(mut data: Value, provider: Option<&dyn ReviewProvider>) ->
         }
     } else if let Some(state) = data.as_object_mut() {
         state.remove("deleted_imports");
+        if let Some(groups) = state.get_mut("groups").and_then(Value::as_array_mut) {
+            groups.retain(|list| list[0].get("MergeRequest").is_none());
+        }
     }
     data
 }

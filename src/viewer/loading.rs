@@ -20,6 +20,7 @@ pub(crate) struct IncomingTree {
     pub paths: ReviewPaths,
     stage: TreeStage,
     group_filter: groups::GroupFilter,
+    checked: HashSet<usize>,
 }
 
 pub(super) fn review_paths(review: &Review) -> ReviewPaths {
@@ -73,9 +74,13 @@ impl IncomingTree {
             self.tree.update(&self.review.files, &[], None);
             return;
         }
-        let reviewed = state.reviewed.matching(&self.review);
-        let (shown, hidden) =
-            filtered_files(&self.review, &reviewed, state, filter, &self.group_filter);
+        let (shown, hidden) = filtered_files(
+            &self.review,
+            &self.checked,
+            state,
+            filter,
+            &self.group_filter,
+        );
         self.hidden_indentation = hidden;
         self.selected = self.selected.filter(|i| shown.binary_search(i).is_ok());
         self.tree.show_whitespace = state.show_whitespace;
@@ -101,8 +106,16 @@ impl Viewer {
         let Ok(filter) = Filter::new(&self.state) else {
             return;
         };
+        // Picker loads leave the merge request, even for the same branch pair.
+        let preview = if self.session.is_none() && self.same_branches(&review) {
+            None
+        } else {
+            self.storage.preview(&review)
+        };
+        let progress = preview.as_ref().unwrap_or(&self.state);
         let mut incoming = IncomingTree {
-            group_filter: self.groups.preview(&self.state, &review),
+            checked: progress.reviewed.matching(&review),
+            group_filter: self.groups.preview(progress, &review),
             paths: review_paths(&review),
             snapshot: None,
             tree: if self.same_branches(&review) {
