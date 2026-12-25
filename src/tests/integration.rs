@@ -114,7 +114,10 @@ impl ReviewProvider for Fixture {
     }
 }
 
-struct TestUi;
+#[derive(Default)]
+struct TestUi {
+    settings_badge: bool,
+}
 impl IntegrationUi for TestUi {
     fn command(&self) -> ReviewCommand {
         ReviewCommand {
@@ -124,6 +127,9 @@ impl IntegrationUi for TestUi {
     }
     fn attach(&mut self, _: ReviewHost, _: &mut App) {}
     fn signed_in(&self, _: &mut App) {}
+    fn settings_badge(&self, _: &App) -> bool {
+        self.settings_badge
+    }
     fn settings(&self, _: Palette, _: &App) -> (&'static str, Div) {
         (
             "Fixture",
@@ -173,7 +179,7 @@ pub(super) fn fixture(path: &Path) -> Option<Integration> {
             legacy_owner: false,
             repo: path.into(),
         }),
-        ui: Box::new(TestUi),
+        ui: Box::new(TestUi::default()),
     })
 }
 
@@ -210,6 +216,45 @@ fn snapshot(posts: &[(&str, &str)]) -> Snapshot {
                 .collect(),
         }]),
     }
+}
+
+#[gpui::test]
+fn header_badges_follow_zoom_and_settings_visibility(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_with(&repo, fixture(repo.path()), cx);
+    assert!(cx.debug_bounds("Settings badge").is_none());
+    assert!(cx.debug_bounds("Open notes badge").is_none());
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.integration.as_mut().unwrap().ui = Box::new(TestUi {
+                settings_badge: true,
+            });
+            cx.notify();
+        })
+    });
+    notes::show_notes(&view, cx, &["Check this line"]);
+    for (keys, factor) in [
+        ("", 1.),
+        ("cmd-- cmd--", 0.75),
+        ("cmd-0 cmd-= cmd-= cmd-= cmd-= cmd-= cmd-=", 2.),
+    ] {
+        if !keys.is_empty() {
+            cx.simulate_keystrokes(keys);
+        }
+        let count = cx.debug_bounds("Open notes badge").unwrap();
+        let dot = cx.debug_bounds("Settings badge").unwrap();
+        let settings = cx.debug_bounds("Settings").unwrap();
+        let diameter = px(16. * factor);
+        assert_eq!(count.size, size(diameter, diameter));
+        assert!(count.right() <= settings.left());
+        assert!((dot.size.width - px(6. * factor)).abs() <= px(0.5));
+        assert!((dot.size.height - px(6. * factor)).abs() <= px(0.5));
+        assert!(dot.left() > settings.center().x && dot.right() < settings.right());
+        assert!(dot.top() > settings.top() && dot.bottom() < settings.center().y);
+    }
+    let dot = cx.debug_bounds("Settings badge").unwrap();
+    cx.simulate_click(dot.center(), Default::default());
+    assert!(cx.update(|_, cx| view.read(cx).page == crate::viewer::Page::Settings));
 }
 
 #[gpui::test]
@@ -1563,7 +1608,7 @@ fn profiles_import_once_in_either_order_without_rewriting_legacy_data() {
             assert_eq!(state.shortcuts.hint(Key::Notes), "⌘N");
             assert_eq!(state.groups.is_empty(), !private);
             if private {
-                state.shortcuts.enable(TestUi.command());
+                state.shortcuts.enable(TestUi::default().command());
                 assert_eq!(state.shortcuts.hint(Key::External), "⇧⌘N");
                 assert_eq!(state.notes[1].comment, "my edit");
                 assert_eq!(
@@ -1630,7 +1675,7 @@ fn invalid_legacy_state_starts_fresh_once() {
 fn registering_a_command_honors_an_existing_user_binding() {
     use crate::shortcuts::{Bindings, Command as Key};
     let mut b: Bindings = serde_json::from_str(r#"{"Notes":"cmd-n"}"#).unwrap();
-    b.enable(TestUi.command());
+    b.enable(TestUi::default().command());
     assert!(b.hint(Key::External).is_empty());
     assert_eq!(b.hint(Key::Notes), "⌘N");
 }

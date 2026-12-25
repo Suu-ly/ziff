@@ -1,5 +1,10 @@
 # Ziff changelog
 
+## 2.0.1 — 2026-12-25
+
+- The Notes badge now fits the count using your chosen font and zoom level. Single digits stay circular, and longer counts expand without changing height.
+- Fixed a faint colored fringe around the Notes badge and the Settings notification dot in light and dark themes.
+
 ## 2.0.0 — 2026-12-25
 
 - Ziff imports your saved reviews into SQLite on first launch and leaves the original `review.json` untouched. Preferences are stored separately. Ziff can restore reviews from its latest verified snapshot if the database becomes unreadable.

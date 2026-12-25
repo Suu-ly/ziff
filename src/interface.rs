@@ -516,6 +516,30 @@ fn pill_outline(ink: u32) -> Div {
         .border_color(rgb(ink))
 }
 
+const BADGE_GAP: f32 = 2.;
+
+fn header_badge(fill: Div, p: Palette) -> Div {
+    // A border over the accent leaves a faint fringe at the anti-aliased outer edge.
+    div()
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(rgb(p.panel))
+        .p(dp(BADGE_GAP))
+        .child(
+            fill.relative()
+                .rounded_full()
+                .bg(rgb(p.accent_fill))
+                .children(p.accent_outline(p.panel).map(pill_outline)),
+        )
+}
+
+fn settings_badge(p: Palette) -> Div {
+    let fill = div()
+        .debug_selector(|| "Settings badge".into())
+        .size(dp(6.));
+    header_badge(fill, p).absolute().top(dp(2.)).right(dp(2.))
+}
+
 fn animated_switch(slide: &crate::motion::Slide, p: Palette) -> Div {
     let progress = slide.value();
     let (track, thumb) = p.switch_colors(progress);
@@ -707,6 +731,31 @@ impl Viewer {
                     .on_click(cx.listener(move |v, _, w, cx| v.pick_revision(kind, w, cx)))
             }))
     }
+    fn notes_badge(&self, count: usize, w: &Window) -> (Div, Pixels) {
+        let zoom = self.state.zoom;
+        let text = SharedString::from(count.to_string());
+        let mut run = w.text_style().to_run(text.len());
+        run.font.family = self.state.interface_font.family().into();
+        run.font.weight = FontWeight::MEDIUM;
+        let size = zoom.px(11.);
+        let height = zoom.px(16.);
+        let padding = zoom.px(4.);
+        let line = w.text_system().shape_line(text.clone(), size, &[run], None);
+        let width = (line.width.ceil() + padding * 2.).max(height);
+        let fill = label(text, self.colors.on_accent)
+            .debug_selector(|| "Open notes badge".into())
+            .w(width)
+            .h(height)
+            .px(padding)
+            .text_center()
+            .whitespace_nowrap()
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(size)
+            .line_height(height);
+        let badge = header_badge(fill, self.colors);
+        (badge, width + zoom.px(2. * BADGE_GAP))
+    }
+
     fn notes_button(&self, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
         const GROUP: &str = "notes-button";
         let p = self.colors;
@@ -721,10 +770,7 @@ impl Viewer {
         };
         let selected = self.page == Page::Notes;
         let tip = self.state.shortcuts.caption(Shortcut::Notes, "Notes");
-        let count_text = count.to_string();
-        let badge_width = dp(18. + 7. * (count_text.len() - 1) as f32);
-        let disc_width = dp(32.);
-        let overlap = dp(8.);
+        let disc_width = self.state.zoom.px(ICON_BUTTON_SIZE);
         let icon = row()
             .id("notes-disc")
             .mt(dp(4.))
@@ -749,11 +795,7 @@ impl Viewer {
             .group(GROUP)
             .items_start()
             .track_focus(&self.notes_button_focus)
-            .w(if count > 0 {
-                disc_width + badge_width - overlap
-            } else {
-                disc_width
-            })
+            .w(disc_width)
             .h(dp(40.))
             .flex_shrink_0()
             .cursor_pointer()
@@ -762,23 +804,9 @@ impl Viewer {
             // GPUI paints a parent's border after its children. Paint the badge as
             // a later sibling of the ring, inside the same pointer and keyboard target.
             .when(count > 0, |s| {
-                s.child(
-                    label(count_text, p.on_accent)
-                        .debug_selector(|| "Open notes badge".into())
-                        .flex_shrink_0()
-                        .ml(-overlap)
-                        .w(badge_width)
-                        .px(dp(3.))
-                        .text_center()
-                        .text_size(dp(10.))
-                        .line_height(dp(12.))
-                        .rounded_full()
-                        .border(dp(2.))
-                        .border_color(rgb(p.panel))
-                        .relative()
-                        .bg(rgb(p.accent_fill))
-                        .children(p.accent_outline(p.panel).map(pill_outline)),
-                )
+                let (badge, width) = self.notes_badge(count, w);
+                let overlap = self.state.zoom.px(14.);
+                s.w(disc_width + width - overlap).child(badge.ml(-overlap))
             })
             .on_click(cx.listener(|v, _, w, cx| {
                 cx.stop_propagation();
@@ -910,21 +938,7 @@ impl Viewer {
                             self.integration
                                 .as_ref()
                                 .is_some_and(|i| i.ui.settings_badge(cx)),
-                            |button| {
-                                button.child(
-                                    div()
-                                        .debug_selector(|| "Settings badge".into())
-                                        .absolute()
-                                        .top(dp(1.))
-                                        .right(dp(1.))
-                                        .size(dp(10.))
-                                        .rounded_full()
-                                        .bg(rgb(p.accent_fill))
-                                        .children(p.accent_outline(p.panel).map(pill_outline))
-                                        .border(dp(2.))
-                                        .border_color(rgb(p.panel)),
-                                )
-                            },
+                            |button| button.child(settings_badge(p)),
                         )
                         .debug_selector(|| "Settings".into()),
                     ),
@@ -3505,6 +3519,16 @@ mod control_tests {
         Palette, control_press, dp, group_corner, hover_style, option_corners, sidebar_indicator,
     };
     use gpui::{Hsla, Styled, rgb};
+
+    #[test]
+    fn badge_gap_paints_only_the_panel_color() {
+        for name in ["GitHub Light", "GitHub Dark"] {
+            let p = Palette::new(name, false);
+            let mut gap = super::header_badge(gpui::div(), p);
+            assert_eq!(gap.style().background, Some(rgb(p.panel).into()));
+            assert_eq!(gap.style().border_color, None);
+        }
+    }
 
     #[test]
     fn only_the_active_tree_resize_indicator_uses_the_sidebar_border() {

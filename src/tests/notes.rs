@@ -2,7 +2,7 @@ use super::*;
 use crate::viewer::{Page, Row, Viewer};
 use gpui::{Entity, VisualTestContext, point, px, size};
 
-fn show_notes(view: &Entity<Viewer>, cx: &mut VisualTestContext, comments: &[&str]) {
+pub(super) fn show_notes(view: &Entity<Viewer>, cx: &mut VisualTestContext, comments: &[&str]) {
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
             let start = Pos {

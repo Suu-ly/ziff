@@ -1981,6 +1981,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     assert_eq!(cx.debug_bounds("Diff pane").unwrap(), pane);
     assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), before_save);
     let single_badge = cx.debug_bounds("Open notes badge").unwrap();
+    assert_eq!(single_badge.size, gpui::size(px(16.), px(16.)));
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
             v.state.notes.resize(12, v.state.notes[0].clone());
@@ -1995,6 +1996,10 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     let disc = cx.debug_bounds("Notes icon surface").unwrap();
     let target = cx.debug_bounds("Notes").unwrap();
     assert!(badge.size.width > single_badge.size.width);
+    assert_eq!(badge.size.height, single_badge.size.height);
+    assert_eq!(badge.left() - disc.center().x, px(4.));
+    assert_eq!(badge.top() - target.top(), px(2.));
+    assert_eq!(target.right() - badge.right(), px(2.));
     assert!(badge.top() < disc.top() && badge.left() < disc.right());
     assert!(
         badge.right() > disc.right() && badge.right() <= target.right(),
