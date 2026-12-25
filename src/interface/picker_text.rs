@@ -105,8 +105,8 @@ impl PickerText {
         let fixed = |value: String, color| self.prepare(self.label(value, color), w);
         match counts {
             Some(Some((added, removed))) => {
-                let added = fixed(format!("+{added}"), p.plus);
-                let removed = fixed(format!("−{removed}"), p.minus);
+                let added = fixed(format!("+{added}"), p.addition().ink);
+                let removed = fixed(format!("−{removed}"), p.deletion().ink);
                 let extent = added.width() + self.zoom.px(8.) + removed.width();
                 (
                     row()

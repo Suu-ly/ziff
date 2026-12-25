@@ -1,6 +1,6 @@
 //! Shared GPUI hover callbacks. Callers own the hit target, group and enabled state.
 use crate::theme::{FilledSurface, Palette};
-use gpui::{Div, Hsla, StyleRefinement, prelude::*, rgb};
+use gpui::{Div, StyleRefinement, prelude::*, rgb};
 
 fn background(color: u32) -> impl FnOnce(StyleRefinement) -> StyleRefinement {
     move |style| style.bg(rgb(color))
@@ -17,9 +17,13 @@ pub(super) fn control(
                 .text_color(rgb(p.tint_hover_ink))
         } else {
             // Composite over the actual parent, which may itself be hovered.
-            style.bg(Hsla::from(rgb(p.text)).opacity(crate::theme::HOVER_OPACITY))
+            style.bg(p.hover_overlay())
         }
     }
+}
+
+pub(super) fn sidebar_indicator(p: Palette) -> impl FnOnce(StyleRefinement) -> StyleRefinement {
+    background(p.sidebar_resize_indicator())
 }
 
 pub(super) fn filled(
@@ -71,6 +75,7 @@ pub(super) fn row_badge(
 mod tests {
     use super::*;
     use crate::theme::THEMES;
+    use gpui::Hsla;
 
     fn check(
         callback: impl FnOnce(StyleRefinement) -> StyleRefinement,

@@ -36,7 +36,7 @@ use crate::{
     icons::Symbol,
     review_state::ReviewState,
     store::{self, Note, PRESETS, Pos, Side},
-    theme::{ColorChoice, ColorSetting, FilledSurface, Palette, THEMES},
+    theme::{self, ColorChoice, ColorSetting, FilledSurface, Palette, Surface, THEMES},
     viewer::*,
 };
 use gpui::{prelude::*, *};
@@ -142,7 +142,7 @@ fn popup_frame(id: impl Into<ElementId>, p: Palette) -> Stateful<Div> {
     column()
         .id(id)
         .overflow_hidden()
-        .bg(rgb(p.panel))
+        .bg(rgb(p.surface(Surface::Dialog)))
         .rounded(dp(POPUP_RADIUS))
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -188,9 +188,9 @@ impl Severity {
 
     fn color(self, p: Palette) -> u32 {
         match self {
-            Self::Success => p.plus,
+            Self::Success => p.success(),
             Self::Warning => p.warning(),
-            Self::Error => p.minus,
+            Self::Error => p.error(),
         }
     }
 }
@@ -307,8 +307,8 @@ fn input(field: &Entity<InputState>, p: Palette, w: &Window, cx: &App) -> Input 
         .focus_bordered(false)
         .rounded_full()
         .border_1()
-        .border_color(rgb(if focused { p.accent } else { p.layer }))
-        .bg(rgb(p.layer))
+        .border_color(rgb(p.input_border(focused)))
+        .bg(rgb(p.surface(Surface::INPUT)))
         .px(dp(INPUT_INSET))
         .py(dp(7.))
         .min_h(dp(36.))
@@ -339,17 +339,17 @@ fn control_press(selected: bool, p: Palette) -> impl FnOnce(StyleRefinement) -> 
                 .bg(rgb(p.tint_pressed))
                 .text_color(rgb(p.tint_pressed_ink))
         } else {
-            style.bg(Hsla::from(rgb(p.accent)).opacity(0.24))
+            style.bg(p.pressed_overlay())
         }
     }
 }
 
 fn control_base(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
     button_shape(id)
-        .text_color(rgb(if selected { p.accent } else { p.text }))
+        .text_color(rgb(p.control_text(selected)))
         .when(selected, |s| s.bg(rgb(p.tint)))
         .active(control_press(selected, p))
-        .focus(move |s| s.border_color(rgb(p.accent)))
+        .focus(move |s| s.border_color(rgb(p.focus_ring())))
 }
 
 pub fn control(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
@@ -369,7 +369,7 @@ fn filled_dialog_control(id: impl Into<ElementId>, selected: bool, p: Palette) -
         control(id, true, p)
     } else {
         control_base(id, false, p)
-            .bg(rgb(p.layer))
+            .bg(rgb(p.surface(Surface::Layer)))
             .hover(hover_style::filled(FilledSurface::Dialog, p))
     }
 }
@@ -402,7 +402,7 @@ pub(crate) fn button(
     cx: &Context<Viewer>,
     click: impl Fn(&mut Viewer, &mut Window, &mut Context<Viewer>) + 'static,
 ) -> Stateful<Div> {
-    let color = if selected { p.accent } else { p.text };
+    let color = p.control_text(selected);
     button_body(control(id, selected, p), text.into(), color, cx).on_click(cx.listener(
         move |v, _, w, cx| {
             cx.stop_propagation();
@@ -415,8 +415,8 @@ fn counter(name: &str, (files, adds, dels): (usize, usize, usize), p: Palette) -
     row()
         .gap_2()
         .child(label(format!("{name}  {files} files"), p.dim))
-        .child(label(format!("+{adds}"), p.plus))
-        .child(label(format!("−{dels}"), p.minus))
+        .child(label(format!("+{adds}"), p.addition().ink))
+        .child(label(format!("−{dels}"), p.deletion().ink))
 }
 const GROUP_INNER_RADIUS: f32 = 8.;
 
@@ -471,6 +471,17 @@ fn choice_row(
         )
 }
 
+fn sidebar_indicator(p: Palette, dragging: bool) -> Stateful<Div> {
+    div()
+        .id("resize-indicator")
+        .debug_selector(|| "Resize indicator".into())
+        .w(dp(2.))
+        .h_full()
+        .rounded_full()
+        .when(dragging, |line| line.bg(rgb(p.sidebar_resize_indicator())))
+        .group_hover("sidebar-divider", hover_style::sidebar_indicator(p))
+}
+
 fn scroll_separator(
     edge: &crate::motion::ScrollEdge,
     scroll: ScrollHandle,
@@ -486,7 +497,7 @@ fn scroll_separator(
                 w.request_animation_frame();
             }
             if opacity > 0. {
-                w.paint_quad(fill(bounds, Hsla::from(rgb(color)).opacity(0.75 * opacity)));
+                w.paint_quad(fill(bounds, theme::separator_color(color).opacity(opacity)));
             }
         },
     )
@@ -507,25 +518,25 @@ fn pill_outline(ink: u32) -> Div {
 
 fn animated_switch(slide: &crate::motion::Slide, p: Palette) -> Div {
     let progress = slide.value();
-    let blend = |off, on| rgb(crate::theme::mix(off, on, (progress * 100.).round() as u32));
+    let (track, thumb) = p.switch_colors(progress);
     row()
         .w(dp(26.))
         .h(dp(15.))
         .px(dp(3.))
         .rounded_full()
-        .bg(blend(p.sidebar_border, p.accent_fill))
+        .bg(rgb(track))
         .child(
             div()
                 .ml(dp(11. * progress))
                 .size(dp(9.))
                 .rounded_full()
-                .bg(blend(p.bg, p.on_accent)),
+                .bg(rgb(thumb)),
         )
 }
 fn file_badge(status: char, p: Palette, size: u8) -> Option<Svg> {
     match status {
-        'A' => Some(Symbol::Added.icon_at(p.plus, size)),
-        'D' => Some(Symbol::Deleted.icon_at(p.minus, size)),
+        'A' => Some(Symbol::Added.icon_at(p.addition().ink, size)),
+        'D' => Some(Symbol::Deleted.icon_at(p.deletion().ink, size)),
         'R' => Some(Symbol::Renamed.icon_at(p.accent, size)),
         _ => None,
     }
@@ -574,9 +585,7 @@ fn icon_control(
         .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
         .child(match glyph {
             Symbol::Loading => spinner(p.text, 16).into_any_element(),
-            _ => glyph
-                .icon(if selected { p.accent } else { p.text })
-                .into_any_element(),
+            _ => glyph.icon(p.control_text(selected)).into_any_element(),
         })
 }
 
@@ -661,10 +670,10 @@ impl Viewer {
                     .when(!leading, |s| s.flex_shrink_0().px_2())
                     .border_1()
                     .border_color(transparent_black())
-                    .focus(move |s| s.border_color(rgb(p.accent)))
+                    .focus(move |s| s.border_color(rgb(p.focus_ring())))
                     .rounded_l(if leading { dp(17.) } else { radius })
                     .rounded_r(if leading { radius } else { dp(17.) })
-                    .bg(rgb(p.layer))
+                    .bg(rgb(p.surface(Surface::Layer)))
                     .cursor_pointer()
                     .hover(hover_style::filled(FilledSurface::Panel, p))
                     .child(
@@ -729,11 +738,11 @@ impl Viewer {
             .group_active(GROUP, control_press(selected, p))
             .border_1()
             .border_color(if self.notes_button_focus.is_focused(w) {
-                rgb(p.accent).into()
+                rgb(p.focus_ring()).into()
             } else {
                 transparent_black()
             })
-            .child(Symbol::Notes.icon(if selected { p.accent } else { p.text }));
+            .child(Symbol::Notes.icon(p.control_text(selected)));
         row()
             .id("notes-tab")
             .debug_selector(|| "Notes".into())
@@ -1064,7 +1073,7 @@ impl Viewer {
                     .h_full()
                     .overflow_hidden()
                     .rounded(dp(16.))
-                    .bg(rgb(p.layer))
+                    .bg(rgb(p.surface(Surface::Layer)))
                     .child(scroll),
             )
             .when(!self.files.enabled, |pane| {
@@ -1129,7 +1138,7 @@ impl Viewer {
                 .tab_stop(!self.files.enabled)
                 .border_1()
                 .border_color(transparent_black())
-                .focus(move |s| s.border_color(rgb(p.accent)))
+                .focus(move |s| s.border_color(rgb(p.focus_ring())))
                 .gap_2()
                 .h(dp(24.))
                 .flex_shrink_0()
@@ -1555,7 +1564,6 @@ impl Viewer {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let resize_width = layout.resize_width;
-        let surface = self.colors.layer;
         div()
             .id("sidebar-resize")
             .debug_selector(|| "Resize sidebar".into())
@@ -1570,16 +1578,7 @@ impl Viewer {
             .flex()
             .justify_start()
             .cursor(CursorStyle::ResizeLeftRight)
-            .child(
-                div()
-                    .id("resize-indicator")
-                    .debug_selector(|| "Resize indicator".into())
-                    .w(dp(2.))
-                    .h_full()
-                    .rounded_full()
-                    .when(self.resize_start.is_some(), |line| line.bg(rgb(surface)))
-                    .group_hover("sidebar-divider", move |line| line.bg(rgb(surface))),
-            )
+            .child(sidebar_indicator(self.colors, self.resize_start.is_some()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, e: &MouseDownEvent, _, cx| {
@@ -1724,7 +1723,7 @@ impl Viewer {
             .occlude()
             .overflow_hidden()
             .rounded(dp(CARD_RADIUS))
-            .bg(rgb(p.side_panel()))
+            .bg(rgb(p.surface(Surface::SidePanel)))
             .when(!dock, |s| {
                 s.shadow(Elevation::Menu.shadows(self.state.zoom))
             })
@@ -1866,7 +1865,7 @@ impl Viewer {
             .id(("card-title", fi))
             .capture_any_mouse_down(DiffLocation::header(self, fi, f.status).secondary_click(cx))
             .debug_selector(|| format!("card-title-{fi}"))
-            .bg(rgb(p.header))
+            .bg(rgb(p.surface(Surface::Header)))
             .rounded_t(dp(CARD_RADIUS))
             .when(closed, |s| s.rounded_b(dp(CARD_RADIUS)))
             .child(
@@ -1959,7 +1958,7 @@ impl Viewer {
         let button = if self.can_save() {
             control(id, false, p)
         } else {
-            disabled_style::block_parent(button_frame(id).opacity(0.38))
+            disabled_style::block_parent(button_frame(id).opacity(theme::DISABLED_CONTENT_OPACITY))
         }
         .size(dp(32.))
         .debug_selector(move || format!("review-file-{file}"))
@@ -1971,7 +1970,8 @@ impl Viewer {
                 .rounded(dp(4.))
                 .border_1()
                 .border_color(rgb(if checked {
-                    p.accent_outline(p.header).unwrap_or(p.accent_fill)
+                    p.accent_outline(p.surface(Surface::Header))
+                        .unwrap_or(p.accent_fill)
                 } else {
                     p.dim
                 }))
@@ -2041,7 +2041,7 @@ impl Viewer {
                     .gap_1()
                     .px_3()
                     .py(dp(DIFF_BAND_PADDING))
-                    .bg(rgb(p.gap_surface()))
+                    .bg(rgb(p.surface(Surface::HiddenLines)))
                     .when(reveal_all, |r| r.child(action(gap.direction)))
                     .when(!reveal_all && (gap.has_previous || !gap.has_next), |r| {
                         r.child(action(RevealFrom::Above))
@@ -2079,10 +2079,14 @@ impl Viewer {
                 if let Some(i) = a.or(b)
                     && f.lines[i].kind == Kind::Hunk
                 {
-                    return base.bg(rgb(p.header)).px_3().py_1().child(
-                        label(f.lines[i].text.clone(), p.dim)
-                            .font_family(self.state.code_font.clone()),
-                    );
+                    return base
+                        .bg(rgb(p.surface(Surface::HUNK_LABEL)))
+                        .px_3()
+                        .py_1()
+                        .child(
+                            label(f.lines[i].text.clone(), p.dim)
+                                .font_family(self.state.code_font.clone()),
+                        );
                 }
                 if self.state.split && !f.whole() {
                     base.child(
@@ -2139,7 +2143,7 @@ impl Viewer {
             .py(dp(2.))
             .pr(dp(if files { 8. } else { 6. }))
             .when(split && side == Side::Source, |s| {
-                s.border_l_1().border_color(rgb(p.header))
+                s.border_l_1().border_color(rgb(p.comparison_divider()))
             });
         let li = match side {
             Side::Base => cells.0,
@@ -2292,8 +2296,8 @@ impl Viewer {
             p.bg
         } else {
             match kind {
-                Kind::Add => p.add_bg,
-                Kind::Delete => p.del_bg,
+                Kind::Add => p.addition().background,
+                Kind::Delete => p.deletion().background,
                 _ => p.bg,
             }
         };
@@ -2323,8 +2327,8 @@ impl Viewer {
             })
             .when(!files && self.state.show_line_signs, |r| {
                 let (mark, color) = match kind {
-                    Kind::Add => ("+", p.plus),
-                    Kind::Delete => ("−", p.minus),
+                    Kind::Add => ("+", p.addition().ink),
+                    Kind::Delete => ("−", p.deletion().ink),
                     _ => ("", p.dim),
                 };
                 r.child(
@@ -2347,8 +2351,13 @@ impl Viewer {
             .min_w_0()
             .whitespace_normal()
             .when(empty_selected, |s| {
-                s.relative()
-                    .child(div().absolute().w(dp(7.)).h(dp(18.)).bg(rgb(p.tint)))
+                s.relative().child(
+                    div()
+                        .absolute()
+                        .w(dp(7.))
+                        .h(dp(18.))
+                        .bg(rgb(p.text_selection())),
+                )
             });
         if !active {
             return base.child(content.child(text));
@@ -2725,7 +2734,7 @@ impl Viewer {
                 .cursor_pointer()
                 .border_1()
                 .border_color(transparent_black())
-                .focus(move |s| s.border_color(rgb(p.accent)))
+                .focus(move |s| s.border_color(rgb(p.focus_ring())))
                 .child(label(title, p.text))
                 .child(div().flex_1())
                 .child(animated_switch(slide, p))
@@ -3084,9 +3093,9 @@ fn styles(
                 .peek()
                 .is_some_and(|(range, _)| range.contains(&left))
             {
-                Some(crate::theme::mix(p.bg, p.find, 50))
+                Some(p.inactive_match())
             } else if selection.as_ref().is_some_and(|r| r.contains(&left)) {
-                Some(p.tint)
+                Some(p.text_selection())
             } else if notes.iter().any(|r| r.contains(&left)) {
                 Some(p.note_bg())
             } else {
@@ -3181,7 +3190,7 @@ impl Viewer {
             .pr_3()
             .py_3()
             .gap_2()
-            .bg(rgb(p.panel))
+            .bg(rgb(p.surface(Surface::Dialog)))
             .shadow(Elevation::Menu.shadows(self.state.zoom))
     }
 
@@ -3514,8 +3523,26 @@ impl Render for Viewer {
 
 #[cfg(test)]
 mod control_tests {
-    use super::{Palette, control_press, dp, group_corner, hover_style, option_corners};
-    use gpui::{Hsla, rgb};
+    use super::{
+        Palette, control_press, dp, group_corner, hover_style, option_corners, sidebar_indicator,
+    };
+    use gpui::{Hsla, Styled, rgb};
+
+    #[test]
+    fn only_the_active_tree_resize_indicator_uses_the_sidebar_border() {
+        for name in ["GitHub Light", "GitHub Dark"] {
+            let p = Palette::new(name, false);
+            let border = Some(rgb(p.sidebar_border).into());
+            assert_eq!(sidebar_indicator(p, false).style().background, None);
+            assert_eq!(
+                hover_style::sidebar_indicator(p)(Default::default()).background,
+                border
+            );
+            assert_eq!(sidebar_indicator(p, true).style().background, border);
+            assert_eq!(p.comparison_divider(), p.header);
+            assert_ne!(p.comparison_divider(), p.sidebar_resize_indicator());
+        }
+    }
 
     #[test]
     fn selected_buttons_have_distinct_hover_and_pressed_styles() {
@@ -3527,6 +3554,11 @@ mod control_tests {
             assert_eq!(
                 plain.background,
                 Some(Hsla::from(rgb(p.text)).opacity(0.08).into())
+            );
+            let unselected_press = control_press(false, p)(Default::default());
+            assert_eq!(
+                unselected_press.background,
+                Some(Hsla::from(rgb(p.accent)).opacity(0.24).into())
             );
             assert_ne!(plain.background, hover.background);
             assert_eq!(hover.background, Some(rgb(p.tint_hover).into()));
@@ -3641,9 +3673,10 @@ class App extends React.Component<Props> {}"#;
         let line = &crate::syntax::highlight_snippet(source, "js")[1];
         let colors = Palette::new("GitHub Dark", true);
         let range = 6..12;
-        let selection = Some(7..9);
-        let matches = [(9..11, true)];
-        let notes = [11..12, 2..3];
+        // Both match types win over selection, which in turn wins over notes.
+        let selection = Some(7..11);
+        let matches = [(8..9, false), (9..11, true)];
+        let notes = [7..12, 2..3];
         let tokens = vec![(range.clone(), 3)];
         let result = styles(
             line,
@@ -3663,7 +3696,12 @@ class App extends React.Component<Props> {}"#;
             assert!(at(i).strikethrough.is_some() && at(i).underline.is_some());
             assert_eq!(at(i).color, Some(gpui::rgb(colors.token(3)).into()));
         }
-        for (i, color) in [(7, colors.tint), (9, colors.find), (11, colors.note_bg())] {
+        for (i, color) in [
+            (7, colors.tint),
+            (8, crate::theme::mix(colors.bg, colors.find, 50)),
+            (9, colors.find),
+            (11, colors.note_bg()),
+        ] {
             assert_eq!(at(i).background_color, Some(gpui::rgb(color).into()));
         }
     }

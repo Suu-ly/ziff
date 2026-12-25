@@ -1,6 +1,6 @@
 use super::*;
 use crate::shortcuts::ColorPickerTab;
-use crate::theme::{Swatch, color_rgb, contrasting_ink, mix};
+use crate::theme::{Swatch, color_rgb, contrasting_ink};
 use selection_scroll::DragCapture;
 use std::rc::Rc;
 
@@ -177,7 +177,7 @@ impl Viewer {
                 }
             }))
             .rounded(dp(PICKER_RADIUS))
-            .bg(rgb(p.panel))
+            .bg(rgb(p.surface(Surface::Dialog)))
             .child(
                 column()
                     .id("color-picker-scroll")
@@ -337,16 +337,18 @@ impl PickerControl {
                     .rounded_r(right)
                     .bg(rgb(sample))
                     .border_1()
-                    .border_color(Hsla::from(rgb(p.text)).opacity(0.14))
-                    .hover(move |s| s.border_color(rgb(p.text)))
+                    .border_color(p.swatch_border())
+                    .hover(move |s| s.border_color(rgb(p.strong_outline())))
                     .when(selected, |r| {
                         let check = Symbol::Check
                             .icon(contrasting_ink(sample))
                             .when(self.tab_focused, |icon| {
                                 icon.debug_selector(|| "Focused hue check".into())
                             });
-                        r.when(self.tab_focused, |r| r.border_color(rgb(p.text)))
-                            .child(check)
+                        r.when(self.tab_focused, |r| {
+                            r.border_color(rgb(p.strong_outline()))
+                        })
+                        .child(check)
                     })
                     .on_click(cx.listener(move |v, _, w, cx| {
                         v.preview_swatch(Swatch { hue, ..color }, w, cx);
@@ -457,12 +459,12 @@ impl Track {
 
     fn paint(self, level: u8, p: Palette, w: &mut Window) {
         let active = p.accent;
-        let inactive = mix(p.panel, p.text, if p.dark { 18 } else { 10 });
+        let inactive = p.inactive_slider_track();
         let center = self.bounds.center().y;
         let outer = self.unit * 8.;
         let inner = self.unit * 2.;
         let grip = self.grip(level);
-        let ring = self.focus_ring(grip, active);
+        let ring = self.focus_ring(grip, p.focus_ring());
         // Leave a small break between the ring and the same-colored active track.
         let gap = ring.as_ref().map_or_else(
             || grip.dilate(self.unit * 6.),

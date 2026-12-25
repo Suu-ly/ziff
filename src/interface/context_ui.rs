@@ -534,7 +534,7 @@ impl Viewer {
             .max_w_full()
             .p(dp(4.))
             .rounded(dp(MENU_OUTER_RADIUS))
-            .bg(rgb(p.layer))
+            .bg(rgb(p.surface(Surface::Menu)))
             .shadow(Elevation::Menu.shadows(self.state.zoom))
             .occlude()
             .capture_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
@@ -823,7 +823,7 @@ impl Viewer {
             .p(dp(4.))
             .rounded_t(outer)
             .rounded_b(if groups.is_empty() { outer } else { inner })
-            .bg(rgb(p.layer))
+            .bg(rgb(p.surface(Surface::Menu)))
             .child(choice(0, None));
         let panel = column()
             .id("group-submenu")
@@ -847,7 +847,7 @@ impl Viewer {
                         .p(dp(4.))
                         .rounded_t(inner)
                         .rounded_b(outer)
-                        .bg(rgb(p.layer))
+                        .bg(rgb(p.surface(Surface::Menu)))
                         .overflow_y_scroll()
                         .track_scroll(&menu.submenu_scroll)
                         .children(

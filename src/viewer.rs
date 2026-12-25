@@ -802,7 +802,7 @@ impl Viewer {
         t.border = rgb(p.border).into();
         t.input = rgb(p.border).into();
         t.muted_foreground = rgb(p.dim).into();
-        t.ring = rgb(p.accent).into();
+        t.ring = rgb(p.focus_ring()).into();
         t.primary = rgb(p.accent_fill).into();
         t.primary_hover = rgb(p.action_colors(false).0).into();
         t.primary_active = rgb(p.action_colors(true).0).into();
@@ -810,7 +810,7 @@ impl Viewer {
         t.accent = rgb(p.tint).into();
         t.accent_foreground = rgb(p.accent).into();
         t.caret = rgb(p.accent).into();
-        t.selection = rgb(p.tint).into();
+        t.selection = rgb(p.text_selection()).into();
         t.popover = rgb(p.bg).into();
         t.popover_foreground = rgb(p.text).into();
         self.file_tabs.update(cx, |tabs, cx| tabs.set_colors(p, cx));

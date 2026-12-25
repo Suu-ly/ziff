@@ -3216,7 +3216,11 @@ fn review_state_assets_render_with_the_active_palette() {
 
     fn check_shadow_on_backgrounds(tree: &usvg::Tree, palette: Palette) {
         let mut pixels = tiny_skia::Pixmap::new(130, 96).unwrap();
-        for surface in [palette.bg, palette.panel, palette.side_panel()] {
+        for surface in [
+            palette.bg,
+            palette.panel,
+            palette.surface(crate::theme::Surface::SidePanel),
+        ] {
             let [_, r, g, b] = surface.to_be_bytes();
             pixels.fill(tiny_skia::Color::from_rgba8(r, g, b, 255));
             resvg::render(tree, tiny_skia::Transform::identity(), &mut pixels.as_mut());

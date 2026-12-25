@@ -50,7 +50,7 @@ impl Viewer {
             .text_size(zoom.px(INPUT_TEXT_SIZE))
             .line_height(zoom.px(18.))
             .border_0()
-            .bg(rgb(p.panel))
+            .bg(rgb(p.surface(Surface::Dialog)))
             .rounded_t(dp(24.))
             .rounded_b(dp(if error.is_some() { 0. } else { 24. }));
         let submit = if name.trim().is_empty() {
@@ -151,7 +151,7 @@ impl Viewer {
             }
         };
         popup_backdrop("group-backdrop")
-            .bg(black().opacity(0.24 * entrance.opacity))
+            .bg(theme::dialog_backdrop().opacity(entrance.opacity))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, _, w, cx| {

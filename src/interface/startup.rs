@@ -1,4 +1,4 @@
-use super::{CARD_RADIUS, DIFF_BAND_HEIGHT, Palette, column, row};
+use super::{CARD_RADIUS, DIFF_BAND_HEIGHT, Palette, Surface, column, row};
 use crate::{store::Side, zoom::dp};
 use gpui::{prelude::*, *};
 use std::{f32::consts::TAU, ops::RangeInclusive, time::Duration};
@@ -145,7 +145,7 @@ pub(super) fn diff(p: Palette, ink: Hsla, layout: DiffLayout) -> Div {
                 .h(dp(DIFF_BAND_HEIGHT))
                 .flex_shrink_0()
                 .rounded_t(dp(CARD_RADIUS))
-                .bg(rgb(p.header)),
+                .bg(rgb(p.surface(Surface::Header))),
         )
         .children(CODE_SECTIONS.iter().enumerate().map(|(index, section)| {
             let rows = if index == preceding.len() {
@@ -160,7 +160,7 @@ pub(super) fn diff(p: Palette, ink: Hsla, layout: DiffLayout) -> Div {
                     div()
                         .debug_selector(|| format!("Startup hidden lines {index}"))
                         .h(dp(DIFF_BAND_HEIGHT))
-                        .bg(rgb(p.gap_surface())),
+                        .bg(rgb(p.surface(Surface::HiddenLines))),
                 )
                 .child(
                     div()
@@ -169,11 +169,16 @@ pub(super) fn diff(p: Palette, ink: Hsla, layout: DiffLayout) -> Div {
                         .bg(rgb(p.bg))
                         .child(code_column(section, rows, left, ink))
                         .when(layout.split, |r| {
-                            r.child(div().w(dp(1.)).flex_shrink_0().bg(rgb(p.header)))
-                                .child(
-                                    code_column(section, rows, Some(Side::Source), ink)
-                                        .debug_selector(|| format!("Startup right column {index}")),
-                                )
+                            r.child(
+                                div()
+                                    .w(dp(1.))
+                                    .flex_shrink_0()
+                                    .bg(rgb(p.comparison_divider())),
+                            )
+                            .child(
+                                code_column(section, rows, Some(Side::Source), ink)
+                                    .debug_selector(|| format!("Startup right column {index}")),
+                            )
                         }),
                 )
         }))

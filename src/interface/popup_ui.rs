@@ -240,7 +240,7 @@ fn backdrop_regions(
 impl Entrance {
     // GPUI applies opacity to each paint operation. An unmasked shadow or
     // scrim would darken the workspace through the translucent panel.
-    pub fn picker_backdrop(self, dim: f32, zoom: crate::zoom::Zoom) -> impl IntoElement {
+    pub fn picker_backdrop(self, color: Hsla, zoom: crate::zoom::Zoom) -> impl IntoElement {
         canvas(
             |_, _, _| (),
             move |bounds, _, w, _| {
@@ -249,7 +249,7 @@ impl Entrance {
                 let corners = Corners::all(radius).clamp_radii_for_quad_size(bounds.size);
                 let shadows = Elevation::Dialog.shadows(zoom);
                 let paint = |w: &mut Window| {
-                    w.paint_quad(fill(viewport, black().opacity(dim)));
+                    w.paint_quad(fill(viewport, color));
                     w.paint_shadows(bounds, corners, &shadows);
                 };
                 if self.opacity >= 1. {

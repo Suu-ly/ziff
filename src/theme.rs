@@ -1,4 +1,6 @@
 mod language_styles;
+mod tokens;
+pub(crate) use tokens::{DISABLED_CONTENT_OPACITY, Surface, dialog_backdrop, separator_color};
 
 pub const THEMES: &[&str] = &[
     "GitHub · System",
@@ -221,21 +223,25 @@ pub struct Palette {
     pub panel: u32,
     pub layer: u32,
     pub header: u32,
+    // Label and icon colors can change with the active surface. Code colors stay stable.
     pub text: u32,
     pub dim: u32,
     pub code_text: u32,
     pub code_dim: u32,
+    // Borders are derived from the editor and sidebar independently.
     pub border: u32,
     pub sidebar_border: u32,
     // Accent ink is contrast-adjusted for labels, icons and focus rings.
     pub accent: u32,
     pub accent_fill: u32,
+    pub on_accent: u32,
+    // Selection and control states pair a fill with readable ink.
     pub tint: u32,
     pub tint_hover: u32,
     pub tint_pressed: u32,
     pub tint_hover_ink: u32,
     pub tint_pressed_ink: u32,
-    pub on_accent: u32,
+    // Diff colors also supply the default success and error aliases.
     pub plus: u32,
     pub minus: u32,
     pub add_bg: u32,
@@ -253,34 +259,6 @@ pub(crate) fn mix(a: u32, b: u32, p: u32) -> u32 {
 fn mix_per_mille(a: u32, b: u32, p: u32) -> u32 {
     let c = |shift: u32| (((a >> shift) & 255) * (1000 - p) + ((b >> shift) & 255) * p) / 1000;
     (c(16) << 16) | (c(8) << 8) | c(0)
-}
-
-enum Surface {
-    Layer,
-    SidePanel,
-    Menu,
-    Dialog,
-    Header,
-    HiddenLines,
-}
-
-impl Surface {
-    fn color(self, source: u32, dark: bool) -> u32 {
-        // Tenths of a percent of white in dark themes and black in light themes.
-        let (white, black) = match self {
-            Self::Layer => (60, 60),
-            Self::SidePanel | Self::Menu => (36, 36),
-            Self::Dialog => (48, 0),
-            Self::Header => (48, 60),
-            Self::HiddenLines => (32, 32),
-        };
-        let blend = if dark {
-            mix_per_mille(source, 0xffffff, white)
-        } else {
-            mix_per_mille(source, 0, black)
-        };
-        recover_saturation(source, blend)
-    }
 }
 
 fn channel_range(rgb: u32) -> (f64, f64) {
@@ -319,7 +297,6 @@ fn recover_saturation(source: u32, blend: u32) -> u32 {
 
 // Material 3 uses the control's foreground as an 8% hover state layer.
 const HOVER_PERCENT: u32 = 8;
-pub(crate) const HOVER_OPACITY: f32 = HOVER_PERCENT as f32 / 100.;
 
 #[derive(Clone, Copy)]
 pub(crate) enum FilledSurface {
@@ -342,12 +319,12 @@ fn selection_tint(background: u32, fill: u32) -> u32 {
 
 impl Palette {
     pub fn for_menu(mut self) -> Self {
-        self.layer = Surface::Menu.color(self.bg, self.dark);
+        self.layer = self.surface(Surface::Menu);
         self.with_readable_labels(self.layer)
     }
 
     pub fn for_dialog(mut self) -> Self {
-        self.panel = Surface::Dialog.color(self.bg, self.dark);
+        self.panel = self.surface(Surface::Dialog);
         self.with_controls_on(self.panel)
     }
 
@@ -584,11 +561,7 @@ impl Palette {
         palette
             .with_controls_on(layer)
             .with_controls_on(header)
-            .with_controls_on(palette.side_panel())
-    }
-
-    pub(crate) fn side_panel(&self) -> u32 {
-        Surface::SidePanel.color(self.panel, self.dark)
+            .with_controls_on(palette.surface(Surface::SidePanel))
     }
 
     pub(crate) fn accent_outline(&self, surface: u32) -> Option<u32> {
@@ -629,7 +602,11 @@ impl Palette {
     }
 
     pub(crate) fn tab_hover(&self, active: bool) -> u32 {
-        self.neutral_hover(if active { self.layer } else { self.panel })
+        self.neutral_hover(if active {
+            self.surface(Surface::ACTIVE_TAB)
+        } else {
+            self.panel
+        })
     }
 
     pub(crate) fn neutral_hover(&self, surface: u32) -> u32 {
@@ -650,7 +627,7 @@ impl Palette {
         } else if selected {
             hover(self.tint, 0)
         } else {
-            self.header
+            self.surface(Surface::SHORTCUT_BADGE)
         }
     }
 
@@ -677,7 +654,7 @@ impl Palette {
         mix(self.panel, self.sidebar_border, 46)
     }
     pub fn gap_surface(&self) -> u32 {
-        Surface::HiddenLines.color(self.bg, self.dark)
+        self.surface(Surface::HiddenLines)
     }
 
     pub fn action_colors(&self, pressed: bool) -> (u32, u32) {
@@ -690,8 +667,8 @@ impl Palette {
     }
     pub fn file_outline(&self, status: char) -> Option<u32> {
         match status {
-            'A' => Some(mix(self.bg, self.plus, 35)),
-            'D' => Some(mix(self.bg, self.minus, 35)),
+            'A' => Some(mix(self.bg, self.addition().ink, 35)),
+            'D' => Some(mix(self.bg, self.deletion().ink, 35)),
             _ => None,
         }
     }
@@ -857,16 +834,59 @@ mod tests {
             let p = Palette::new(name, false);
             assert_eq!(
                 [
-                    p.layer,
-                    p.side_panel(),
-                    p.for_menu().layer,
-                    p.for_dialog().panel,
-                    p.header,
-                    p.gap_surface()
+                    p.surface(Surface::Layer),
+                    p.surface(Surface::SidePanel),
+                    p.surface(Surface::Menu),
+                    p.surface(Surface::Dialog),
+                    p.surface(Surface::Header),
+                    p.surface(Surface::HiddenLines)
                 ],
                 expected,
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn aliases_preserve_surface_and_control_colors() {
+        for &name in THEMES {
+            for background in choices() {
+                let p = Palette::with_colors(
+                    name,
+                    false,
+                    InterfaceColors {
+                        background,
+                        accent: ColorChoice::Custom(0x22c55e),
+                    },
+                );
+                let dialog = p.for_dialog();
+                assert_eq!(p.surface(Surface::Menu), p.for_menu().layer);
+                assert_eq!(p.surface(Surface::FLOATING_FIND), dialog.panel);
+                assert_eq!(dialog.surface(Surface::INPUT), p.layer);
+                assert_eq!(dialog.input_border(false), p.layer);
+                assert_eq!(dialog.input_border(true), p.accent);
+                assert_eq!(p.for_tabs().surface(Surface::ACTIVE_TAB), p.layer);
+                for alias in [
+                    Surface::HUNK_LABEL,
+                    Surface::INLINE_CODE,
+                    Surface::ATTRIBUTION_BADGE,
+                    Surface::SHORTCUT_BADGE,
+                ] {
+                    assert_eq!(p.surface(alias), p.header);
+                }
+                assert_eq!(p.comparison_divider(), p.header);
+                assert_eq!(p.sidebar_resize_indicator(), p.sidebar_border);
+                assert_eq!(p.switch_colors(0.), (p.sidebar_border, p.bg));
+                assert_eq!(p.switch_colors(1.), (p.accent_fill, p.on_accent));
+                for local in [p, dialog, p.for_menu(), dialog.for_row(true)] {
+                    assert_eq!(local.control_text(false), local.text);
+                    assert_eq!(local.control_text(true), local.accent);
+                    assert_eq!(local.success(), local.plus);
+                    assert_eq!(local.error(), local.minus);
+                    assert_eq!(local.addition().background, p.add_bg);
+                    assert_eq!(local.deletion().background, p.del_bg);
+                }
+            }
         }
     }
 
@@ -1146,7 +1166,10 @@ mod tests {
                         assert_eq!(p.theme_sidebar, theme.panel);
                         assert_eq!((p.bg, p.panel), (editor, panel));
                         assert_eq!(p.layer, Surface::Layer.color(panel, theme.dark));
-                        assert_eq!(p.side_panel(), Surface::SidePanel.color(panel, theme.dark));
+                        assert_eq!(
+                            p.surface(Surface::SidePanel),
+                            Surface::SidePanel.color(panel, theme.dark)
+                        );
                         assert_eq!(p.header, Surface::Header.color(editor, theme.dark));
                         assert_eq!(
                             p.gap_surface(),
@@ -1185,7 +1208,7 @@ mod tests {
                         for surface in [
                             p.bg,
                             p.panel,
-                            p.side_panel(),
+                            p.surface(Surface::SidePanel),
                             p.layer,
                             p.header,
                             p.gap_surface(),

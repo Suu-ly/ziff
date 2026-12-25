@@ -184,7 +184,7 @@ impl Viewer {
                         .p_2()
                         .gap_1()
                         .when(name == "Source" && pair.target.is_some(), |s| {
-                            s.border_l_1().border_color(rgb(p.header))
+                            s.border_l_1().border_color(rgb(p.comparison_divider()))
                         })
                         .child(label(name, p.dim).text_center())
                         .child(image),

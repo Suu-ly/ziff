@@ -152,7 +152,7 @@ impl Viewer {
                         let rect = rect
                             .debug_selector(move || format!("Hover fragment {start}"))
                             .when(*code, |s| {
-                                s.bg(rgb(self.colors.header))
+                                s.bg(rgb(self.colors.surface(Surface::INLINE_CODE)))
                                     .when(*left, |s| s.rounded_l(dp(3.)))
                                     .when(*right, |s| s.rounded_r(dp(3.)))
                             });

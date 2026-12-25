@@ -225,7 +225,7 @@ impl Render for FileTabStrip {
                                     point(x, bounds.top()),
                                     size(width, bounds.size.height),
                                 ),
-                                Hsla::from(rgb(color)).opacity(opacity * 0.75),
+                                theme::separator_color(color).opacity(opacity),
                             ));
                         }
                     },
@@ -274,7 +274,7 @@ impl FileTabStrip {
         let p = self.colors;
         let focused = tab.focus.contains_focused(w, cx);
         let outline = if tab.focus.is_focused(w) {
-            p.accent
+            p.focus_ring()
         } else {
             p.sidebar_border
         };
@@ -323,7 +323,9 @@ impl FileTabStrip {
             // A neutral hover can be the same shade as the active fill.
             // Keep selection visible without changing the tab's measured width.
             .when(active, |s| {
-                s.relative().bg(rgb(p.layer)).child(pill_outline(outline))
+                s.relative()
+                    .bg(rgb(p.surface(Surface::ACTIVE_TAB)))
+                    .child(pill_outline(outline))
             })
             .hover(hover_style::tab(active, p))
             .cursor_pointer()

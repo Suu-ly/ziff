@@ -32,7 +32,7 @@ impl ToastAction {
         let primary = matches!(self, Self::Recover(..));
         if exiting {
             // Keep the same geometry without any focus or pointer handlers.
-            let color = if primary { p.accent } else { p.text };
+            let color = p.control_text(primary);
             return button_body(button_frame(label), label.into(), color, cx);
         }
         button(id, label, primary, p, cx, move |v, w, cx| match self {
@@ -688,7 +688,7 @@ impl Viewer {
                     });
                 },
             )
-            .when(removing, |b| b.text_color(rgb(p.minus)))
+            .when(removing, |b| b.text_color(rgb(p.error())))
             .debug_selector(|| selector("Language server action"))
             .map(|button| scroll_button(button, &self.settings_scroll)),
         );

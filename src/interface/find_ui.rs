@@ -29,6 +29,19 @@ const MATCH_CASE_INSET: f32 =
 // 12 px asset's stroke adjustment. Move only the paint, keeping the text gap.
 pub(crate) const TRIANGLE_INSET: f32 = 0.48 / 24. * 12.;
 
+fn query_frame(p: Palette, focused: bool) -> Div {
+    row()
+        .debug_selector(|| "Find query field".into())
+        .min_w_0()
+        .flex_1()
+        .min_h(dp(28.))
+        .rounded(dp(14.))
+        .bg(rgb(p.surface(Surface::INPUT)))
+        .border(dp(QUERY_BORDER))
+        .border_color(rgb(p.input_border(focused)))
+        .p(dp(QUERY_PADDING))
+}
+
 impl Viewer {
     pub(super) fn minimum_find_width(&self, w: &Window) -> Pixels {
         // Reserve both navigation arrows before typing to avoid moving the
@@ -70,7 +83,7 @@ impl Viewer {
                     .map(|(index, (title, flag))| {
                         let selected = self.search_options.enabled(flag);
                         let inner = group_corner(14., self.choices.progress(title, selected));
-                        let color = if selected { p.accent } else { p.text };
+                        let color = p.control_text(selected);
                         let glyph = match flag {
                             Flag::Case => Symbol::LetterCase,
                             Flag::Word => Symbol::LetterSpacing,
@@ -104,22 +117,8 @@ impl Viewer {
         } else {
             self.hit + 1
         };
-        let query = row()
-            .debug_selector(|| "Find query field".into())
-            .min_w_0()
-            .flex_1()
-            .min_h(dp(28.))
-            .rounded(dp(14.))
-            .bg(rgb(p.layer))
-            .border(dp(QUERY_BORDER))
-            .border_color(rgb(
-                if self.ui.find.read(cx).focus_handle(cx).is_focused(w) {
-                    p.accent
-                } else {
-                    p.layer
-                },
-            ))
-            .p(dp(QUERY_PADDING))
+        let focused = self.ui.find.read(cx).focus_handle(cx).is_focused(w);
+        let query = query_frame(p, focused)
             .child(selection_scroll::ScrollableInput {
                 field: self.ui.find.clone(),
                 colors: p,
@@ -181,7 +180,7 @@ impl Viewer {
             .p(dp(PANEL_PADDING))
             .occlude()
             .rounded(dp(20.))
-            .bg(rgb(p.panel))
+            .bg(rgb(p.surface(Surface::FLOATING_FIND)))
             .shadow(Elevation::Menu.shadows(self.state.zoom))
             .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" && v.dismiss_find(w, cx) {
@@ -217,5 +216,25 @@ impl Viewer {
                     message(Severity::Error, error.into()).debug_selector(|| "Find error".into()),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Palette, THEMES, query_frame};
+    use gpui::{Styled, rgb};
+
+    #[test]
+    fn find_field_keeps_its_layer_inside_the_dialog() {
+        for name in THEMES {
+            let p = Palette::new(name, false);
+            let dialog = p.for_dialog();
+            for focused in [false, true] {
+                let mut field = query_frame(dialog, focused);
+                assert_eq!(field.style().background, Some(rgb(p.layer).into()));
+                let border = if focused { p.accent } else { p.layer };
+                assert_eq!(field.style().border_color, Some(rgb(border).into()));
+            }
+        }
     }
 }

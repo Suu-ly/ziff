@@ -335,7 +335,7 @@ impl Thumb {
     }
 
     fn paint(&self, opacity: f32, dragging: bool, p: Palette, w: &mut Window) {
-        let color = Hsla::from(rgb(p.text)).opacity(opacity * if dragging { 0.35 } else { 0.25 });
+        let color = p.scrollbar_thumb(dragging).opacity(opacity);
         let thumb = self.track.thumb;
         w.paint_quad(fill(thumb, color).corner_radii(thumb.size.width * 0.5));
     }
@@ -466,6 +466,22 @@ mod tests {
         px, size,
     };
     use std::time::Duration;
+
+    #[test]
+    fn thumb_opacity_tracks_local_text_and_fade() {
+        use crate::theme::{Palette, THEMES};
+        use gpui::{Hsla, rgb};
+        for &name in THEMES {
+            let palette = Palette::new(name, false);
+            for p in [palette, palette.for_dialog()] {
+                let text = Hsla::from(rgb(p.text));
+                assert_eq!(p.scrollbar_thumb(false), text.opacity(0.25));
+                assert_eq!(p.scrollbar_thumb(true), text.opacity(0.35));
+                assert_eq!(p.scrollbar_thumb(false).opacity(0.5), text.opacity(0.125));
+                assert_eq!(p.scrollbar_thumb(false).opacity(0.).a, 0.);
+            }
+        }
+    }
 
     #[test]
     fn scrolling_restarts_idle_and_drag_holds_visibility() {

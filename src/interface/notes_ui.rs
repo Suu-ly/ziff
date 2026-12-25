@@ -196,7 +196,7 @@ impl Viewer {
             .text_color(rgb(p.on_accent))
             .hover(hover_style::primary(p))
             .active(move |s| s.bg(rgb(pressed)).text_color(rgb(pressed_ink)))
-            .focus(move |s| s.border_color(rgb(p.text)))
+            .focus(move |s| s.border_color(rgb(p.strong_outline())))
             .child(Symbol::AddNote.icon(p.on_accent))
             .child(
                 div()
@@ -362,7 +362,7 @@ impl Viewer {
                                 .justify_center()
                                 .rounded_full()
                                 .when(selected, |s| s.bg(rgb(p.tint)))
-                                .child(glyph.icon(if selected { p.accent } else { p.text }))
+                                .child(glyph.icon(p.control_text(selected)))
                                 .into_any_element()
                         })
                     }),
@@ -439,7 +439,7 @@ impl Viewer {
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .focus(move |s| s.border_color(rgb(p.accent)))
+                    .focus(move |s| s.border_color(rgb(p.focus_ring())))
                     .hover(hover_style::tint_background(p))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if target.current(v) {
@@ -529,12 +529,12 @@ impl Viewer {
                 }
             }))
         } else {
-            button_frame("resolved-notes").text_color(disabled_style::text(p))
+            button_frame("resolved-notes").text_color(p.disabled_text())
         };
         let detail = if enabled {
             Hsla::from(rgb(p.dim))
         } else {
-            disabled_style::text(p)
+            p.disabled_text()
         };
         let toggle = toggle
             .debug_selector(|| "Resolved notes".into())
@@ -732,7 +732,7 @@ impl Viewer {
                 card.focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .focus(move |s| s.border_color(rgb(p.accent)))
+                    .focus(move |s| s.border_color(rgb(p.focus_ring())))
                     .hover(hover_style::row(false, p))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         cx.stop_propagation();

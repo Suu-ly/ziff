@@ -1,24 +1,13 @@
 //! Material 3 disabled colors composite independently over the actual surface.
 use crate::{icons::Symbol, theme::Palette};
-use gpui::{CursorStyle, Div, Hsla, MouseButton, Stateful, Svg, prelude::*, rgb};
-
-const FILL_OPACITY: f32 = 0.12;
-const CONTENT_OPACITY: f32 = 0.38;
-
-pub(super) fn text(p: Palette) -> Hsla {
-    Hsla::from(rgb(p.text)).opacity(CONTENT_OPACITY)
-}
+use gpui::{CursorStyle, Div, MouseButton, Stateful, Svg, prelude::*};
 
 pub(super) fn icon(symbol: Symbol, p: Palette) -> Svg {
-    symbol.icon(p.text).text_color(text(p))
+    symbol.icon(p.text).text_color(p.disabled_text())
 }
 
 pub(super) fn filled(p: Palette) -> impl FnOnce(Stateful<Div>) -> Stateful<Div> {
-    move |frame| {
-        frame
-            .bg(Hsla::from(rgb(p.text)).opacity(FILL_OPACITY))
-            .text_color(text(p))
-    }
+    move |frame| frame.bg(p.disabled_fill()).text_color(p.disabled_text())
 }
 
 // A disabled child shouldn't pass its click through to a clickable card or row.
@@ -32,6 +21,7 @@ pub(super) fn block_parent<T: InteractiveElement + Styled>(element: T) -> T {
 mod tests {
     use super::*;
     use crate::{interface::button_frame, theme::THEMES};
+    use gpui::{Hsla, rgb};
 
     #[test]
     fn disabled_colors_use_the_foreground_at_independent_opacities() {

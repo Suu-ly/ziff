@@ -457,7 +457,7 @@ impl Viewer {
                         .inset_0()
                         .rounded(dp(10.))
                         .border_1()
-                        .border_color(rgb(p.accent))
+                        .border_color(rgb(p.focus_ring()))
                         .debug_selector(|| "Tree focus".into()),
                 )
             })
@@ -634,11 +634,11 @@ impl Viewer {
                                 .gap_1()
                                 .child(label(
                                     format!("+{}", f.counts(self.state.show_whitespace).0),
-                                    p.plus,
+                                    p.addition().ink,
                                 ))
                                 .child(label(
                                     format!("−{}", f.counts(self.state.show_whitespace).1),
-                                    p.minus,
+                                    p.deletion().ink,
                                 )),
                         )
                     })
@@ -1214,14 +1214,10 @@ impl Viewer {
                 .children(fixed.map(|(element, _)| element))
                 .children(results)
         };
-        let dim = match trigger {
-            None => 0.24,
-            Some(_) if p.dark => 0.25,
-            Some(_) => 0.12,
-        };
+        let backdrop = p.picker_backdrop(trigger.is_some());
         let picker = div()
             .relative()
-            .child(entrance.picker_backdrop(dim, zoom))
+            .child(entrance.picker_backdrop(backdrop, zoom))
             .child(popup);
         popup_backdrop("quick-backdrop")
             .on_mouse_down(

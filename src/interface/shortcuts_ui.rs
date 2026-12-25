@@ -72,7 +72,7 @@ impl Viewer {
                 ),
             ));
         popup_backdrop("shortcut-backdrop")
-            .bg(black().opacity(0.24 * entrance.opacity))
+            .bg(theme::dialog_backdrop().opacity(entrance.opacity))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|v, _, w, cx| {

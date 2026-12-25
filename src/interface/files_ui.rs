@@ -77,7 +77,7 @@ impl Viewer {
     fn attribution_pill(&self, content: Div) -> Div {
         content
             .rounded_full()
-            .bg(rgb(self.colors.header))
+            .bg(rgb(self.colors.surface(Surface::ATTRIBUTION_BADGE)))
             .px_3()
             .py_1()
             .occlude()
@@ -156,7 +156,7 @@ impl Viewer {
                 .pr(dp(DIFF_BAND_PADDING))
                 .py(dp(DIFF_BAND_PADDING))
                 .gap_2()
-                .bg(rgb(p.header))
+                .bg(rgb(p.surface(Surface::Header)))
                 .child(
                     label(tab.path.display().to_string(), p.text)
                         .flex_1()

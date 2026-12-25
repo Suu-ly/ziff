@@ -6,8 +6,6 @@ use tree_sitter::{Node, Parser};
 
 // Each exception permits exactly one property in one callback location.
 const EXCEPTIONS: &[(&str, &str, &str, &str)] = &[
-    // The divider reveals a narrow drag indicator without filling the hit area.
-    ("interface.rs", "sidebar_divider", "group_hover", "bg"),
     // Keep the swatch's sample color visible inside its outline.
     (
         "interface/color_picker.rs",
