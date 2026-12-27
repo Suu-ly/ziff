@@ -182,7 +182,7 @@ impl Viewer {
         let document = self.document_target(WorkspaceMode::Diff);
         let selection = self.selection;
         let (pressed, pressed_ink) = p.action_colors(true);
-        let button = button_shape(("annotate", self.document_layout))
+        let button = button_shape(("annotate", self.document_layout), p)
             .debug_selector(|| "Add note".into())
             .h(dp(34.))
             .px_3()
@@ -231,7 +231,7 @@ impl Viewer {
                         .bottom_0()
                         .left(relative(0.5))
                         .debug_selector(|| "Note divider".into())
-                        .w(px(1.))
+                        .w(self.colors.border_width)
                         .bg(rgb(self.colors.comparison_divider())),
                 )
             })
@@ -261,10 +261,10 @@ impl Viewer {
             .id(("inline-note-card", i))
             .debug_selector(|| format!("inline-note-card-{i}"))
             .bg(rgb(p.gap_surface()))
-            .border_1()
+            .border(p.border_width)
             .border_color(rgb(p.border))
             .rounded(dp(12.))
-            .p(self.state.zoom.px(12.) - px(1.))
+            .p(self.state.zoom.px(12.) - p.border_width)
             .gap(dp(NOTE_ACTION_GAP))
             .child(
                 label(self.state.notes[i].attributed_comment(), p.text)
@@ -415,10 +415,12 @@ impl Viewer {
             let (Some(input), Some(actions)) = (fields.first(), fields.last()) else {
                 return;
             };
-            // Only reveal on opening. Subsequent scrolling belongs to the reviewer.
-            v.reveal_panel_edit = None;
+            // Scrolling can replace virtual spacers with measured cards. Finish the
+            // initial reveal once that layout settles, then leave scrolling to the user.
             if selection_scroll::scroll_to_reveal(&v.notes_scroll, input.union(actions)) {
                 w.defer(cx, |w, _| w.refresh());
+            } else {
+                v.reveal_panel_edit = None;
             }
         }))
     }
@@ -481,7 +483,7 @@ impl Viewer {
             .gap_2()
             .justify_center()
             .rounded_full()
-            .border_1()
+            .border(p.border_width)
             .border_color(transparent_black())
             .when(!can_copy, |r| {
                 r.map(disabled_style::filled(p))
@@ -582,7 +584,7 @@ impl Viewer {
                 }
             }))
         } else {
-            button_frame("resolved-notes").text_color(p.disabled_text())
+            button_frame("resolved-notes", p).text_color(p.disabled_text())
         };
         let detail = if enabled {
             Hsla::from(rgb(p.dim))
@@ -782,7 +784,7 @@ impl Viewer {
             })
             .w_full()
             .flex_shrink_0()
-            .border_1()
+            .border(p.border_width)
             .border_color(transparent_black())
             .when(navigable, |card| {
                 card.focusable()

@@ -54,7 +54,7 @@ impl Viewer {
             .rounded_t(dp(24.))
             .rounded_b(dp(if error.is_some() { 0. } else { 24. }));
         let submit = if name.trim().is_empty() {
-            button_frame("group-submit").child(disabled_style::icon(Symbol::Check, p))
+            button_frame("group-submit", p).child(disabled_style::icon(Symbol::Check, p))
         } else {
             let submit = self.group_action(Self::confirm_group);
             control("group-submit", false, p)

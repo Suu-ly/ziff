@@ -1,3 +1,4 @@
+use super::popup_ui::Backdrop;
 use super::*;
 use crate::editor::EditorTarget;
 use crate::git::{File, Review};
@@ -546,9 +547,7 @@ impl Viewer {
             .w(layout.width * entrance.scale)
             .max_w_full()
             .p(dp(4.))
-            .rounded(dp(MENU_OUTER_RADIUS))
             .bg(rgb(p.surface(Surface::Menu)))
-            .shadow(Elevation::Menu.shadows(self.state.zoom))
             .occlude()
             .capture_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
                 let can_edit_notes = v.can_edit_notes();
@@ -639,9 +638,7 @@ impl Viewer {
                         } else {
                             "Wait for the refresh to finish to add a note"
                         };
-                        r.tooltip(move |w, cx| {
-                            gpui_component::tooltip::Tooltip::new(reason).build(w, cx)
-                        })
+                        r.tooltip(move |w, cx| tooltip(reason, w, cx))
                     })
                     .when(enabled, |r| {
                         r.cursor_pointer()
@@ -664,6 +661,12 @@ impl Viewer {
                             }))
                     })
             }));
+        let radius = dp(MENU_OUTER_RADIUS);
+        let panel = entrance.menu_surface(
+            panel,
+            self.state.zoom,
+            Backdrop::menu(Elevation::Floating, radius, radius),
+        );
         let submenu = menu
             .submenu
             .map(|_| self.group_submenu(menu, &layout, w, cx));
@@ -777,9 +780,7 @@ impl Viewer {
                 ),
             )
             .when_some(hint, |r, hint| {
-                r.tooltip(move |w, cx| {
-                    gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
-                })
+                r.tooltip(move |w, cx| tooltip(hint.clone(), w, cx))
             })
             .when(checked, |r| r.child(Symbol::Check.icon(p.dim)))
             .on_hover(cx.listener(move |v, over, _, cx| {
@@ -833,10 +834,7 @@ impl Viewer {
             .debug_selector(|| "Group submenu header".into())
             .flex_shrink_0()
             .p(dp(4.))
-            .rounded_t(outer)
-            .rounded_b(if groups.is_empty() { outer } else { inner })
             .bg(rgb(p.surface(Surface::Menu)))
-            .shadow(Elevation::Menu.shadows(zoom))
             .child(choice(0, None));
         let panel = column()
             .id("group-submenu")
@@ -844,31 +842,39 @@ impl Viewer {
             .w(layout.submenu_width * entrance.scale)
             .occlude()
             .gap(dp(2.))
-            .child(pinned)
+            .child(entrance.menu_surface(
+                pinned,
+                zoom,
+                Backdrop::menu(
+                    Elevation::Floating,
+                    outer,
+                    if groups.is_empty() { outer } else { inner },
+                ),
+            ))
             .when(!groups.is_empty(), |panel| {
                 let available = w.viewport_size().height - margin * 2. - zoom.px(48. + 2.);
                 let height = zoom
                     .px(8. + 40. * groups.len() as f32)
                     .min(available.max(px(0.)));
-                panel.child(
-                    column()
-                        .id("group-submenu-list")
-                        .debug_selector(|| "Group submenu list".into())
-                        .h(height * entrance.scale)
-                        .p(dp(4.))
-                        .rounded_t(inner)
-                        .rounded_b(outer)
-                        .bg(rgb(p.surface(Surface::Menu)))
-                        .shadow(Elevation::Menu.shadows(zoom))
-                        .overflow_y_scroll()
-                        .track_scroll(&menu.submenu_scroll)
-                        .children(
-                            groups
-                                .iter()
-                                .enumerate()
-                                .map(|(i, group)| choice(i + 1, Some(group))),
-                        ),
-                )
+                let list = column()
+                    .id("group-submenu-list")
+                    .debug_selector(|| "Group submenu list".into())
+                    .h(height * entrance.scale)
+                    .p(dp(4.))
+                    .bg(rgb(p.surface(Surface::Menu)))
+                    .overflow_y_scroll()
+                    .track_scroll(&menu.submenu_scroll)
+                    .children(
+                        groups
+                            .iter()
+                            .enumerate()
+                            .map(|(i, group)| choice(i + 1, Some(group))),
+                    );
+                panel.child(entrance.menu_surface(
+                    list,
+                    zoom,
+                    Backdrop::menu(Elevation::Floating, inner, outer),
+                ))
             });
         entrance.panel(
             panel,

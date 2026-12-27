@@ -37,7 +37,7 @@ impl WorkspaceFrame {
     fn transition_layers(
         self,
         w: &Window,
-        panel: u32,
+        fade: Div,
         render: impl Fn(WorkspaceMode) -> Div,
     ) -> Option<TransitionLayers> {
         self.progress?;
@@ -54,11 +54,9 @@ impl WorkspaceFrame {
         let (incoming, enter_opacity) = layer(self.active);
         // GPUI applies parent opacity to every draw, which exposes rows under
         // sticky headers. Fade the one visible surface with a single fill.
-        let fade = div()
+        let fade = fade
             .absolute()
             .inset_0()
-            .debug_selector(|| "Workspace fade".into())
-            .bg(rgb(panel))
             .opacity(1. - exit_opacity.max(enter_opacity));
         Some(TransitionLayers {
             outgoing,
@@ -70,22 +68,16 @@ impl WorkspaceFrame {
     pub(super) fn layers(
         self,
         w: &Window,
-        panel: u32,
+        fade: Div,
         render: impl Fn(WorkspaceMode) -> Div,
     ) -> Div {
-        let workspace = div()
-            .relative()
-            .flex()
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .overflow_hidden();
-        let Some(layers) = self.transition_layers(w, panel, &render) else {
+        let workspace = div().relative().flex().flex_1().w_full().min_h_0();
+        let Some(layers) = self.transition_layers(w, fade, &render) else {
             return workspace.child(render(self.active));
         };
 
-        // One mask and one event shield cover the whole workspace, including
-        // the strips exposed as the two surfaces pass under the divider.
+        // The window clips the horizontal slide. Leave the top edge open for
+        // floating panel shadows, and shield the outgoing layer from input.
         workspace
             .child(layers.outgoing.id("outgoing-workspace"))
             .child(div().absolute().inset_0().occlude())
@@ -99,8 +91,8 @@ pub(super) struct WorkspaceLayout {
     rail: Pixels,
     pub sidebar_width: Pixels,
     pub gutter_right: Pixels,
-    overlay_tree: bool,
     document_inset: Pixels,
+    minimum_document_width: Pixels,
 }
 
 impl WorkspaceLayout {
@@ -110,23 +102,18 @@ impl WorkspaceLayout {
         // Share the pane gap between the tree and handle without changing the saved width.
         let full_width = resize_width + zoom.px(PANE_GAP);
         let slide = view.sidebar_slide.value();
-        let overlay_tree = width < zoom.px(660.);
         Self {
             resize_width,
             rail: full_width - zoom.px(RESIZE_HANDLE),
             sidebar_width: full_width * slide,
             gutter_right,
-            overlay_tree,
-            document_inset: zoom.px(PANE_GAP) * if overlay_tree { 1. } else { 1. - slide },
+            document_inset: zoom.px(PANE_GAP) * (1. - slide),
+            minimum_document_width: view.minimum_document_width(width),
         }
     }
 
     pub fn document_left(&self) -> Pixels {
-        if self.overlay_tree {
-            self.document_inset
-        } else {
-            self.sidebar_width + self.document_inset
-        }
+        self.sidebar_width + self.document_inset
     }
 }
 
@@ -145,17 +132,8 @@ impl Viewer {
                 || self.is_loading(LoadTrigger::Repository)
                 || self.files.opening_repository()
         });
-        let mut sidebar = (layout.sidebar_width > px(0.)).then(|| {
+        let sidebar = (layout.sidebar_width > px(0.)).then(|| {
             row()
-                .when(layout.overlay_tree, |s| {
-                    s.absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .occlude()
-                        .bg(rgb(self.colors.panel))
-                        .shadow(Elevation::Menu.shadows(self.state.zoom))
-                })
                 .h_full()
                 .min_w_0()
                 .flex_shrink_0()
@@ -175,17 +153,20 @@ impl Viewer {
             .flex()
             .size_full()
             .pr(layout.gutter_right + self.state.zoom.px(PANE_GAP))
-            .children(sidebar.take_if(|_| !layout.overlay_tree))
+            .children(sidebar)
             .child(
+                // Only the document overflows. Keep the viewport and its gutter
+                // inside the window so the toolbar and scrollbars stay usable.
                 column()
+                    .debug_selector(|| "Document viewport".into())
                     .min_w_0()
                     .min_h_0()
                     .flex_1()
+                    .overflow_hidden()
                     .pl(layout.document_inset)
                     .when(skeleton.is_none(), |s| s.pb(dp(PANE_GAP)))
-                    .child(document),
+                    .child(document.min_w(layout.minimum_document_width)),
             )
-            .children(sidebar)
     }
 }
 
@@ -230,7 +211,7 @@ mod tests {
             cx.update(|w, cx| {
                 view.update(cx, |v, cx| {
                     let frame = v.workspace.frame(cx.background_executor().now());
-                    let mut layers = frame.transition_layers(w, panel, |_| div())?;
+                    let mut layers = frame.transition_layers(w, div().bg(rgb(panel)), |_| div())?;
                     assert_eq!(layers.fade.style().background, Some(rgb(panel).into()));
                     Some((
                         layers.outgoing.style().opacity.unwrap_or(1.),

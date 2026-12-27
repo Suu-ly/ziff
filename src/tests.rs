@@ -210,7 +210,11 @@ fn merge_base_stats_layout_notes_and_refresh() {
     fs::write(root.join("target-only"), "target\n").unwrap();
     commit(root, "diverge");
     let r = git::compare(root, "feature", "main").unwrap();
-    assert_eq!(totals(r.files.iter()), (5, 3, 3));
+    let mut total = Totals::default();
+    for file in &r.files {
+        total.record(file.counts(true));
+    }
+    assert_eq!((total.files, total.added, total.removed), (5, 3, 3));
     let data = tempfile::tempdir().unwrap();
     let deleted = r.files.iter().find(|f| f.status == 'D').unwrap();
     assert_eq!(crate::file_icons::artwork(deleted, true), "typescript.svg");
@@ -2382,6 +2386,20 @@ fn advance_animation(cx: &mut gpui::VisualTestContext, ms: u64) {
     cx.run_until_parked();
 }
 
+fn toast_flashes(
+    view: &gpui::Entity<crate::viewer::Viewer>,
+    cx: &mut gpui::VisualTestContext,
+) -> Vec<(usize, f32)> {
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.review_toasts(cx)
+                .into_iter()
+                .filter_map(|toast| Some((toast.id, toast.flash?)))
+                .collect()
+        })
+    })
+}
+
 #[gpui::test]
 fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
     use crate::viewer::{Page, Viewer};
@@ -3595,9 +3613,8 @@ fn narrow_file_trees_scroll_only_vertically(cx: &mut gpui::TestAppContext) {
                 assert_eq!(tree.bottom(), px(950.));
                 let divider = cx.debug_bounds("Resize sidebar").unwrap();
                 let indicator = cx.debug_bounds("Resize indicator").unwrap();
-                let pane = cx
-                    .debug_bounds(if files { "File pane" } else { "Diff pane" })
-                    .unwrap();
+                let document = if files { "File pane" } else { "Diff pane" };
+                let pane = cx.debug_bounds(document).unwrap();
                 assert_eq!(track.bottom(), pane.bottom());
                 let row = cx
                     .debug_bounds(if files { "tracked-0" } else { "sidebar-0" })
@@ -3630,6 +3647,19 @@ fn narrow_file_trees_scroll_only_vertically(cx: &mut gpui::TestAppContext) {
                 assert_eq!(divider.right(), pane.left());
                 assert_eq!(pane.left(), snapped(width + 12.));
                 if width == 220. {
+                    // Hover outside the painted line and reverse before it finishes growing.
+                    let edge = point(divider.right() - px(1.), divider.center().y);
+                    for position in [edge, pane.center(), edge] {
+                        cx.simulate_mouse_move(position, None, Default::default());
+                        advance_animation(cx, 25);
+                        assert_eq!(cx.debug_bounds("Resize sidebar"), Some(divider));
+                        assert_eq!(cx.debug_bounds("Resize indicator"), Some(indicator));
+                        assert_eq!(
+                            cx.update(|_, cx| view.read(cx).tree_scroll().bounds()),
+                            tree
+                        );
+                        assert_eq!(cx.debug_bounds(document), Some(pane));
+                    }
                     let drag = |cx: &mut gpui::VisualTestContext, from, to| {
                         cx.simulate_mouse_move(from, None, Default::default());
                         cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
@@ -4159,6 +4189,7 @@ fn icon_strokes_and_note_button_contrast() {
         ("file-plus", 16, "2.25"),
         ("letter-spacing", 16, "2.25"),
         ("alert-triangle", 12, "3"),
+        ("info-circle", 12, "3"),
     ] {
         let path = format!("tabler/{size}/{name}.svg");
         let loaded = TablerAssets.load(&path).unwrap().unwrap();
@@ -4568,6 +4599,7 @@ fn folded_context_and_persisted_annotation(cx: &mut gpui::TestAppContext) {
             assert_eq!(v.tree.matches(), [0]);
             assert_eq!(v.tree.matching_count, 0);
             assert_eq!(v.active_file, Some(0));
+            assert_eq!(v.header_counts().unwrap().current(), Totals::default());
             assert!(!v.shown.contains(&0));
             assert!(v.review.files[0].gaps[1].hidden.is_empty());
             assert!(v.rows.contains(&Row::Note(0, 0)));
@@ -4874,10 +4906,8 @@ fn whitespace_changes_in_both_layouts(cx: &mut gpui::TestAppContext) {
         let d = f.compact.as_ref().unwrap();
         assert_eq!(f.counts(false), (1, 1));
         assert_eq!(f.counts(true), (3, 2));
-        assert_eq!(
-            display_totals(v.shown.iter().map(|&i| &v.review.files[i]), false),
-            (5, 1, 1)
-        );
+        let counts = v.header_counts().unwrap().filtered;
+        assert_eq!((counts.files, counts.added, counts.removed), (5, 1, 1));
         let aligned = d.unified[0];
         assert_eq!(f.lines[aligned.0.unwrap()].old, Some(1));
         assert_eq!(f.lines[aligned.0.unwrap()].text, "same();");

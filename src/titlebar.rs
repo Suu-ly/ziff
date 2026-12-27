@@ -2,8 +2,70 @@
 //! native dragging only after GPUI hit-tests a press on the empty spacer.
 use block2::RcBlock;
 use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
-use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventType};
+use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventType, NSView, NSWindowButton};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ptr::NonNull;
+
+// AppKit can lay out these buttons again on resize and on leaving full screen.
+// Use the current first row, even when the branch pickers wrap to another row.
+pub(crate) fn align_buttons(w: &gpui::Window, center_y: gpui::Pixels) {
+    if MainThreadMarker::new().is_none() || w.is_fullscreen() {
+        return;
+    }
+    let Ok(handle) = HasWindowHandle::window_handle(w) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    // The handle borrows the live GPUI NSView for this main-thread call.
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(window) = view.window() else { return };
+    let kinds = [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ];
+    let [Some(close), Some(minimize), Some(zoom)] =
+        kinds.map(|kind| window.standardWindowButton(kind))
+    else {
+        return;
+    };
+    // SAFETY: the button is retained and its parent is used only on the main thread.
+    let Some(bar) = (unsafe { close.superview() }) else {
+        return;
+    };
+    // AppKit hit-tests within the titlebar container. A centered button can
+    // extend beyond its original 28 pt height even at normal zoom.
+    let Some(container) = (unsafe { bar.superview() }) else {
+        return;
+    };
+    let mut bounds = container.frame();
+    let center_y = f64::from(f32::from(center_y));
+    let height = center_y * 2.;
+    // Leave unexpected view hierarchies (including the window root) alone.
+    if bounds.size.height >= window.frame().size.height || height <= 0. {
+        return;
+    }
+    if bounds.size.height != height {
+        bounds.origin.y += bounds.size.height - height;
+        bounds.size.height = height;
+        container.setFrame(bounds);
+    }
+    let step = minimize.frame().origin.x - close.frame().origin.x;
+    let mut center = bar.bounds().origin;
+    center.y = window.frame().size.height - center_y;
+    let y = bar.convertPoint_fromView(center, None).y;
+    for (index, button) in [close, minimize, zoom].into_iter().enumerate() {
+        let frame = button.frame();
+        let mut origin = frame.origin;
+        origin.x = 16. + step * index as f64;
+        origin.y = y - frame.size.height / 2.;
+        if frame.origin != origin {
+            button.setFrameOrigin(origin);
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Titlebar {

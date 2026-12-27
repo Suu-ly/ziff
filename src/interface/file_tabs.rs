@@ -154,6 +154,7 @@ impl Render for FileTabStrip {
         {
             self.render_count += 1;
         }
+        self.colors.border_width = border_width(w);
         let handle = &self.scroll;
         // Entry from either direction can follow a manual scroll away from the active tab.
         let focused = w.focused(cx).filter(|h| self.focus.contains(h, w));
@@ -209,7 +210,7 @@ impl Render for FileTabStrip {
                             if (clipped && opacity < 1.) || (!clipped && opacity > 0.) {
                                 w.request_animation_frame();
                             }
-                            let width = w.rem_size() / 16.;
+                            let width = border_width(w);
                             let x = if index == 0 {
                                 bounds.left()
                             } else {
@@ -293,7 +294,7 @@ impl FileTabStrip {
                     .icon_at(p.text, 10)
                     .debug_selector(|| format!("tab-close-glyph-{}", tab.hint)),
             )
-            .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Close tab").build(w, cx))
+            .tooltip(|w, cx| tooltip("Close tab", w, cx))
             .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 cx.emit(TabEvent {
@@ -320,14 +321,14 @@ impl FileTabStrip {
             .when(active, |s| {
                 s.relative()
                     .bg(rgb(p.surface(Surface::ACTIVE_TAB)))
-                    .child(pill_outline(outline))
+                    .child(pill_outline(outline, p.border_width))
             })
             .hover(hover_style::tab(active, p))
             .cursor_pointer()
             .child(icon)
             .child(self.tab_label(tab, active))
             .when(closable, |r| r.child(close))
-            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx))
+            .tooltip(move |w, cx| tooltip(hint.clone(), w, cx))
             .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
                 // The confirmation dialog can restore focus between Enter down
                 // and up. The active header has nothing left to activate.

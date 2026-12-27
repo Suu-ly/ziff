@@ -211,7 +211,11 @@ impl Viewer {
         self.commit_swatches();
         self.diff_menu = None;
         self.cancel_definition();
+        if self.panel_slide.is_open() && self.panel_covers_find(w) {
+            self.close_panel(w, cx);
+        }
         self.find_open = true;
+        self.fit_workspace_inputs(w, cx);
         self.find_slide
             .set_animated(true, self.state.animations.floating);
         if let Some(text) = &seed {

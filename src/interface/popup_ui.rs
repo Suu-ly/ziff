@@ -4,15 +4,18 @@ use std::{sync::Arc, time::Instant};
 
 #[derive(Clone, Copy)]
 pub(super) enum Elevation {
+    Floating,
     Menu,
     Dialog,
 }
 
 impl Elevation {
-    // Material Web elevation levels 2 and 3. Keep the key and ambient
-    // shadows in logical pixels so they scale with the panel's corners.
+    // Scale the key and ambient shadows with the panel's corners.
     pub fn shadows(self, zoom: crate::zoom::Zoom) -> Vec<BoxShadow> {
         let (key_blur, offset, blur, spread) = match self {
+            // Material level 2 (3 dp) uses CSS blurs of 2 and 6. GPUI's
+            // Metal shader takes the Gaussian standard deviation, half the blur.
+            Self::Floating => (1., 2., 3., 2.),
             Self::Menu => (2., 2., 6., 2.),
             Self::Dialog => (3., 4., 8., 3.),
         };
@@ -66,6 +69,7 @@ pub(super) enum Placement {
     Center,
     Selection(Point<Pixels>),
     Control(Bounds<Pixels>),
+    ControlEnd(Bounds<Pixels>),
     Pointer {
         at: Point<Pixels>,
         margin: Pixels,
@@ -116,7 +120,7 @@ impl Placement {
                     rem * 0.5,
                 )
             }
-            Self::Control(control) => {
+            Self::Control(control) | Self::ControlEnd(control) => {
                 let margin = rem * 0.5;
                 let gap = rem * 0.25;
                 let below = control.bottom() + gap;
@@ -125,7 +129,12 @@ impl Placement {
                 } else {
                     control.top() - gap - extent.height
                 };
-                (point(control.left(), top), control.center(), margin)
+                let left = if matches!(self, Self::ControlEnd(_)) {
+                    control.right() - extent.width
+                } else {
+                    control.left()
+                };
+                (point(left, top), control.center(), margin)
             }
             Self::Selection(at) => {
                 let above = at.y - extent.height - rem * (6. / 16.);
@@ -200,7 +209,7 @@ impl Viewer {
 fn backdrop_regions(
     viewport: Bounds<Pixels>,
     panel: Bounds<Pixels>,
-    radius: Pixels,
+    corners: Corners<Pixels>,
 ) -> Vec<Bounds<Pixels>> {
     const STEPS: usize = 8;
     let mut regions = Vec::with_capacity(4 + 4 * STEPS);
@@ -222,34 +231,99 @@ fn backdrop_regions(
             point(viewport.right(), bottom),
         ));
     };
-    sides(panel.top() + radius, panel.bottom() - radius, px(0.));
+    // A submenu has a smaller radius along the edge facing its other section.
+    let top = corners.top_left;
+    let bottom = corners.bottom_left;
+    sides(panel.top() + top, panel.bottom() - bottom, px(0.));
     // Sample the arc more closely near the top and bottom edges.
     let step = std::f32::consts::FRAC_PI_2 / STEPS as f32;
-    let mut start = px(0.);
+    let mut start = 0.;
     for i in 1..=STEPS {
         let angle = i as f32 * step;
-        let end = radius * (1. - angle.cos().max(0.));
-        let inset = radius * (1. - (angle - step / 2.).sin());
-        sides(panel.top() + start, panel.top() + end, inset);
-        sides(panel.bottom() - end, panel.bottom() - start, inset);
+        let end = 1. - angle.cos().max(0.);
+        let inset = 1. - (angle - step / 2.).sin();
+        sides(
+            panel.top() + top * start,
+            panel.top() + top * end,
+            top * inset,
+        );
+        sides(
+            panel.bottom() - bottom * end,
+            panel.bottom() - bottom * start,
+            bottom * inset,
+        );
         start = end;
     }
     regions
 }
 
+pub(super) struct Backdrop {
+    elevation: Elevation,
+    scrim: Option<Hsla>,
+    top: Rems,
+    bottom: Rems,
+}
+
+impl Backdrop {
+    pub fn menu(elevation: Elevation, top: Rems, bottom: Rems) -> Self {
+        Self {
+            elevation,
+            scrim: None,
+            top,
+            bottom,
+        }
+    }
+}
+
 impl Entrance {
+    pub fn picker_backdrop(self, color: Hsla, zoom: crate::zoom::Zoom) -> impl IntoElement {
+        self.backdrop(
+            Backdrop {
+                elevation: Elevation::Dialog,
+                scrim: Some(color),
+                top: dp(POPUP_RADIUS),
+                bottom: dp(POPUP_RADIUS),
+            },
+            zoom,
+        )
+    }
+
+    pub fn menu_surface(
+        self,
+        panel: impl IntoElement + Styled + 'static,
+        zoom: crate::zoom::Zoom,
+        style: Backdrop,
+    ) -> Div {
+        let panel = panel.rounded_t(style.top).rounded_b(style.bottom);
+        // Keep the shadow outside the scrolling list's clip and scroll offset.
+        column()
+            .relative()
+            .flex_shrink_0()
+            .child(self.backdrop(style, zoom))
+            .child(panel)
+    }
+
     // GPUI applies opacity to each paint operation. An unmasked shadow or
     // scrim would darken the workspace through the translucent panel.
-    pub fn picker_backdrop(self, color: Hsla, zoom: crate::zoom::Zoom) -> impl IntoElement {
+    fn backdrop(self, style: Backdrop, zoom: crate::zoom::Zoom) -> impl IntoElement {
         canvas(
             |_, _, _| (),
             move |bounds, _, w, _| {
                 let viewport = w.content_mask().bounds;
-                let radius = dp(POPUP_RADIUS).to_pixels(w.rem_size());
-                let corners = Corners::all(radius).clamp_radii_for_quad_size(bounds.size);
-                let shadows = Elevation::Dialog.shadows(zoom);
+                let top = style.top.to_pixels(w.rem_size());
+                let bottom = style.bottom.to_pixels(w.rem_size());
+                let corners = Corners {
+                    top_left: top,
+                    top_right: top,
+                    bottom_left: bottom,
+                    bottom_right: bottom,
+                }
+                .clamp_radii_for_quad_size(bounds.size);
+                let shadows = style.elevation.shadows(zoom);
                 let paint = |w: &mut Window| {
-                    w.paint_quad(fill(viewport, color));
+                    if let Some(color) = style.scrim {
+                        w.paint_quad(fill(viewport, color));
+                    }
                     w.paint_shadows(bounds, corners, &shadows);
                 };
                 if self.opacity >= 1. {
@@ -259,7 +333,8 @@ impl Entrance {
                     // the key shadow's vertical offset at the outer edge.
                     let edge = shadows[0].offset.y + px(0.01);
                     let panel = bounds.inset(edge);
-                    for region in backdrop_regions(viewport, panel, corners.top_left - edge) {
+                    let radii = corners.map(|r| (*r - edge).max(px(0.)));
+                    for region in backdrop_regions(viewport, panel, radii) {
                         w.with_content_mask(Some(ContentMask { bounds: region }), paint);
                     }
                 }
@@ -314,7 +389,7 @@ impl Entrance {
 mod tests {
     use super::{Elevation, Placement, backdrop_regions, entrance_progress};
     use crate::zoom::Zoom;
-    use gpui::{Bounds, point, px, size};
+    use gpui::{Bounds, Corners, point, px, size};
     use std::time::Duration;
 
     #[test]
@@ -323,7 +398,7 @@ mod tests {
         for height in [36., 320.] {
             let panel = Bounds::new(point(px(80.), px(64.)), size(px(540.), px(height)));
             let radius = px(20.).min(panel.size.height / 2.);
-            let regions = backdrop_regions(viewport, panel, radius);
+            let regions = backdrop_regions(viewport, panel, Corners::all(radius));
             let coverage = |x, y| {
                 regions
                     .iter()
@@ -351,9 +426,39 @@ mod tests {
     }
 
     #[test]
+    fn menu_shadow_mask_follows_both_ends_of_each_section_during_entry() {
+        let viewport = Bounds::new(point(px(0.), px(0.)), size(px(850.), px(760.)));
+        for (top, bottom) in [(12., 12.), (16., 16.), (16., 8.), (8., 16.)] {
+            for zoom in [0.75, 1., 1.25, 2.] {
+                for ms in [1, 25, 75, 149] {
+                    let progress = entrance_progress(Duration::from_millis(ms));
+                    let unit = px(zoom * (0.97 + 0.03 * progress));
+                    let panel = Bounds::new(point(px(80.), px(64.)), size(unit * 192., unit * 48.));
+                    let corners = Corners {
+                        top_left: unit * top,
+                        top_right: unit * top,
+                        bottom_left: unit * bottom,
+                        bottom_right: unit * bottom,
+                    };
+                    let regions = backdrop_regions(viewport, panel, corners);
+                    let masked = |at| regions.iter().all(|r| !r.contains(&at));
+                    assert!(masked(panel.center()));
+                    // Check the curve on each side of the 12 dp dropdown radius.
+                    for (distance, radius) in [(2.8, 8.), (4.1, 12.)] {
+                        let offset = point(unit * distance, unit * distance);
+                        assert_eq!(masked(panel.origin + offset), top <= radius);
+                        assert_eq!(masked(panel.bottom_right() - offset), bottom <= radius);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn floating_shadows_scale_with_the_panel() {
         let zoom = Zoom::default().stepped(1);
         for (level, key_blur, offset, blur, spread) in [
+            (Elevation::Floating, 1., 2., 3., 2.),
             (Elevation::Menu, 2., 2., 6., 2.),
             (Elevation::Dialog, 3., 4., 8., 3.),
         ] {

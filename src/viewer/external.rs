@@ -24,11 +24,28 @@ pub(crate) enum Link {
     Request(Target),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum LoadReason {
+    Open,
+    Refresh(ToastOrigin),
+    Agent,
+}
+
+impl LoadReason {
+    fn origin(self) -> ToastOrigin {
+        match self {
+            Self::Open => ToastOrigin::UserAction,
+            Self::Refresh(origin) => origin,
+            Self::Agent => ToastOrigin::Background,
+        }
+    }
+}
+
 struct Load {
     link: Link,
     checkout: PathBuf,
     chosen: bool,
-    refresh: bool,
+    reason: LoadReason,
     budget: Duration,
 }
 
@@ -71,7 +88,7 @@ pub(super) fn prepare_agent_review(
         link,
         checkout,
         chosen: false,
-        refresh: false,
+        reason: LoadReason::Agent,
         budget: LOAD_TIMEOUT,
     }
     .prepare(provider, op, None)
@@ -154,12 +171,14 @@ impl Viewer {
                 .is_some_and(|p| p.kind == PickerKind::External)
     }
 
-    fn review_failed(&mut self, refresh: bool, message: String, cx: &mut Context<Self>) {
-        if !refresh && let Some(picker) = &mut self.picker {
+    fn review_failed(&mut self, reason: LoadReason, message: String, cx: &mut Context<Self>) {
+        if matches!(reason, LoadReason::Open)
+            && let Some(picker) = &mut self.picker
+        {
             picker.show_review_error(message);
             cx.notify();
         } else {
-            self.warn(message, cx);
+            self.warn_from(reason.origin(), message, cx);
         }
     }
 
@@ -236,7 +255,7 @@ impl Viewer {
                 link,
                 checkout: self.state.repo.clone(),
                 chosen: false,
-                refresh: false,
+                reason: LoadReason::Open,
                 budget,
             },
             cx,
@@ -246,6 +265,7 @@ impl Viewer {
     pub(super) fn refresh_external(
         &mut self,
         target: Target,
+        origin: ToastOrigin,
         budget: Duration,
         cx: &mut Context<Self>,
     ) {
@@ -254,7 +274,7 @@ impl Viewer {
                 link: Link::Request(target),
                 checkout: self.review.root.clone(),
                 chosen: false,
-                refresh: true,
+                reason: LoadReason::Refresh(origin),
                 budget,
             },
             cx,
@@ -264,11 +284,12 @@ impl Viewer {
     fn load_external(&mut self, load: Load, cx: &mut Context<Self>) {
         let token = Arc::downgrade(self.review_load.insert(Arc::new(())));
         let op = Operation::new(token.clone(), load.budget);
-        self.watch_external(op.clone(), token.clone(), load.refresh, cx);
+        let reason = load.reason;
+        self.watch_external(op.clone(), token.clone(), reason, cx);
         let worker = op.clone();
         let window = self.window;
-        let refresh = load.refresh;
-        let position = refresh.then(|| refresh::Refresh::capture(self));
+        let position =
+            matches!(reason, LoadReason::Refresh(_)).then(|| refresh::Refresh::capture(self));
         let provider = self
             .integration
             .as_ref()
@@ -304,11 +325,11 @@ impl Viewer {
                     }
                     let remaining = op.remaining();
                     if remaining.is_zero() {
-                        v.review_failed(refresh, TIMED_OUT.into(), cx);
+                        v.review_failed(reason, TIMED_OUT.into(), cx);
                         return;
                     }
                     match result {
-                        Err(err) => v.review_failed(refresh, err.to_string(), cx),
+                        Err(err) => v.review_failed(reason, err.to_string(), cx),
                         Ok(Step::Choose(requests)) => {
                             if let Some(picker) = &mut v.picker {
                                 picker.set_results((0..requests.len()).collect());
@@ -316,9 +337,9 @@ impl Viewer {
                             }
                         }
                         Ok(Step::Checkout(target)) => {
-                            v.choose_checkout(target, refresh, remaining, cx)
+                            v.choose_checkout(target, reason, remaining, cx)
                         }
-                        Ok(Step::Ready(ready)) => v.install_external(*ready, refresh, w, cx),
+                        Ok(Step::Ready(ready)) => v.install_external(*ready, reason, w, cx),
                     }
                     cx.notify();
                 });
@@ -334,7 +355,7 @@ impl Viewer {
         &self,
         op: Operation,
         token: std::sync::Weak<()>,
-        refresh: bool,
+        reason: LoadReason,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
@@ -353,7 +374,7 @@ impl Viewer {
                         } else {
                             TIMED_OUT
                         };
-                        v.review_failed(refresh, message.into(), cx);
+                        v.review_failed(reason, message.into(), cx);
                     });
                     return;
                 }
@@ -367,7 +388,7 @@ impl Viewer {
     fn choose_checkout(
         &mut self,
         target: Target,
-        refresh: bool,
+        reason: LoadReason,
         budget: Duration,
         cx: &mut Context<Self>,
     ) {
@@ -380,7 +401,7 @@ impl Viewer {
                     link: Link::Request(target),
                     checkout,
                     chosen: true,
-                    refresh,
+                    reason,
                     budget,
                 },
                 cx,
@@ -408,7 +429,7 @@ impl Viewer {
                                 link: Link::Request(target),
                                 checkout: paths[0].clone(),
                                 chosen: true,
-                                refresh,
+                                reason,
                                 budget,
                             },
                             cx,
@@ -416,7 +437,7 @@ impl Viewer {
                     }
                     Ok(Ok(_)) => {}
                     _ => v.review_failed(
-                        refresh,
+                        reason,
                         "Could not select the checkout. Try again.".into(),
                         cx,
                     ),
@@ -430,7 +451,7 @@ impl Viewer {
     pub(super) fn install_external(
         &mut self,
         ready: Ready,
-        refresh: bool,
+        reason: LoadReason,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -442,6 +463,7 @@ impl Viewer {
             comments_missing,
             mapped,
         } = ready;
+        let refresh = matches!(reason, LoadReason::Refresh(_));
         // A refresh can change the available remote tips without changing the diff.
         if !refresh
             || self
@@ -498,7 +520,8 @@ impl Viewer {
             self.install_comparison(review, mapped, cx);
         }
         if comments_missing {
-            self.warn(
+            self.warn_from(
+                reason.origin(),
                 "The review opened, but comments could not be loaded. Refresh to retry.",
                 cx,
             );

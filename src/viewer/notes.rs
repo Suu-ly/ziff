@@ -1,5 +1,11 @@
 use super::*;
 
+pub(crate) struct InlineDraftLayout<'a> {
+    pub file: usize,
+    pub note: &'a Note,
+    pub span: std::ops::Range<Pixels>,
+}
+
 /// A removed card keeps its place before the next live note. It never
 /// participates in editing, navigation, export or the persisted review.
 pub(crate) struct NoteExit {
@@ -70,6 +76,27 @@ impl Viewer {
 
     pub(crate) fn split_note(&self, file: usize, note: &Note) -> bool {
         !note.whole_file && self.state.split && !self.review.files[file].whole()
+    }
+
+    // Use the same column for placing the editor and deciding whether the
+    // docked tree would push any of it past the visible edge.
+    pub(crate) fn inline_draft_layout(&self, width: Pixels) -> Option<InlineDraftLayout<'_>> {
+        let file = self.visible_inline_draft()?.file();
+        let (_, note) = self.draft.as_ref()?;
+        let inset = self.state.zoom.px(FLOATING_INSET);
+        let half = width / 2.;
+        let column = if !self.split_note(file, note) {
+            px(0.)..width
+        } else if note.side == Side::Source {
+            half..width
+        } else {
+            px(0.)..half
+        };
+        Some(InlineDraftLayout {
+            file,
+            note,
+            span: column.start + inset..column.end - inset,
+        })
     }
 
     // Changing groups hides the editor with its file. Keep the draft and undo
@@ -148,6 +175,7 @@ impl Viewer {
         }
         self.rebuild();
         if changed {
+            self.tree.follow(self.active_file);
             self.queue_highlights(cx);
         }
     }

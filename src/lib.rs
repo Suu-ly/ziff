@@ -107,7 +107,6 @@ pub fn run_gui(config: AppConfig) {
                     is_movable: false,
                     titlebar: Some(TitlebarOptions {
                         appears_transparent: true,
-                        traffic_light_position: Some(point(px(16.), px(19.))),
                         ..Default::default()
                     }),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),

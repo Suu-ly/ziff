@@ -66,6 +66,193 @@ fn owners(cx: &mut VisualTestContext, view: &Entity<Viewer>) -> Vec<usize> {
 }
 
 #[gpui::test]
+fn header_counts_follow_filters_and_group_tabs(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(3);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let counts =
+        |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).header_counts().unwrap());
+    let initial = counts(cx);
+    assert_eq!(
+        initial.all,
+        Totals {
+            files: 3,
+            added: 150,
+            removed: 1
+        }
+    );
+    assert_eq!(initial.current(), initial.all);
+    assert_eq!(initial.group, None);
+    menu(cx, "sidebar-0");
+    create(cx, "Payments");
+    let payments_tab = cx.debug_bounds("tab-Payments").unwrap().center();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.exclude = "file02.txt".into();
+            v.refilter(cx);
+        })
+    });
+    cx.run_until_parked();
+    let unassigned = counts(cx);
+    assert_eq!(unassigned.all, initial.all);
+    assert_eq!(
+        unassigned.filtered,
+        Totals {
+            files: 2,
+            added: 100,
+            removed: 1
+        }
+    );
+    assert_eq!(
+        unassigned.current(),
+        Totals {
+            files: 1,
+            added: 50,
+            removed: 0
+        }
+    );
+    cx.simulate_click(payments_tab, Default::default());
+    cx.run_until_parked();
+    let payments = counts(cx);
+    assert_eq!(payments.filtered, unassigned.filtered);
+    assert_eq!(
+        payments.current(),
+        Totals {
+            files: 1,
+            added: 50,
+            removed: 1
+        }
+    );
+    click(cx, "Line counts");
+    advance_animation(cx, 200);
+    let panel = cx.debug_bounds("Line count breakdown").unwrap();
+    assert_eq!(panel.size.height, px(112.));
+    assert_eq!(
+        cx.debug_bounds("Within group").unwrap().size.height,
+        px(32.)
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.show_reviewed = false;
+            v.toggle_reviewed(0, cx);
+        })
+    });
+    cx.run_until_parked();
+    let empty = counts(cx);
+    assert_eq!(empty.current(), Totals::default());
+    assert_eq!(empty.filtered, unassigned.current());
+    assert_eq!(empty.all, initial.all);
+    cx.simulate_keystrokes("escape cmd-d");
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).files.enabled));
+    assert_eq!(counts(cx), empty);
+}
+
+#[gpui::test]
+fn counts_and_menus_scale_from_their_final_layout(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(12);
+    let (_data, view, cx) = open_view(&repo, cx);
+    for (theme, zoom_step) in [("GitHub Light", 0), ("GitHub Dark", 1)] {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.state.theme = theme.into();
+                v.set_theme(w, cx);
+                v.change_zoom(zoom_step, w, cx);
+            })
+        });
+        cx.run_until_parked();
+        for animated in [true, false] {
+            cx.update(|_, cx| view.update(cx, |v, _| v.state.animations.floating = animated));
+            for selector in ["Line count breakdown", "Diff context menu"] {
+                if selector == "Line count breakdown" {
+                    click(cx, "Line counts");
+                } else {
+                    let at = cx.debug_bounds("sidebar-0").unwrap().center();
+                    cx.simulate_mouse_down(at, MouseButton::Right, Default::default());
+                    cx.simulate_mouse_up(at, MouseButton::Right, Default::default());
+                    cx.run_until_parked();
+                }
+                let frames = [0, 25, 50, 75].map(|delta| {
+                    advance_animation(cx, delta);
+                    cx.debug_bounds(selector).unwrap()
+                });
+                let settled = frames[3];
+                for (frame, ms) in frames.into_iter().zip([0, 25, 75, 150]) {
+                    let scale = if animated {
+                        0.97 + 0.03
+                            * crate::motion::entrance_progress(std::time::Duration::from_millis(ms))
+                    } else {
+                        1.
+                    };
+                    assert!(
+                        (frame.size.width - settled.size.width * scale).abs() <= px(1.),
+                        "{selector} at {ms} ms: {frame:?} vs {settled:?}"
+                    );
+                    assert!((frame.size.height - settled.size.height * scale).abs() <= px(1.));
+                }
+                cx.simulate_keystrokes("escape");
+                cx.run_until_parked();
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn line_count_dropdown_tracks_the_trigger_and_dismisses_first(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_keystrokes("cmd-f");
+    click(cx, "Line counts");
+    advance_animation(cx, 200);
+    for (width, keys, zoom) in [
+        (1220., "", 1.),
+        (850., "cmd-=", 1.1),
+        (850., "cmd-= cmd-= cmd-= cmd-= cmd-=", 2.),
+        (650., "cmd-0", 1.),
+    ] {
+        cx.simulate_resize(size(px(width), px(700.)));
+        if !keys.is_empty() {
+            cx.simulate_keystrokes(keys);
+        }
+        advance_animation(cx, 200);
+        let trigger = cx.debug_bounds("Line counts").unwrap();
+        let settings = cx.debug_bounds("Settings").unwrap();
+        let notes = cx.debug_bounds("Notes").unwrap();
+        let before = notes.left() - trigger.right();
+        let after = settings.left() - notes.right();
+        assert!((before - after).abs() <= px(1.));
+        assert!((before - px(8. * zoom)).abs() <= px(1.));
+        let panel = cx.debug_bounds("Line count breakdown").unwrap();
+        assert_eq!(trigger.size.height, settings.size.height);
+        assert_eq!(trigger.center().y, settings.center().y);
+        assert!((panel.right() - trigger.right()).abs() <= px(1.));
+        assert!((panel.top() - trigger.bottom() - px(4. * zoom)).abs() <= px(1.));
+        assert!((panel.size.height - px(80. * zoom)).abs() <= px(1.));
+        let label = cx.debug_bounds("All files").unwrap();
+        assert!((label.left() - panel.left() - px(16. * zoom)).abs() <= px(1.));
+        assert!((label.top() - panel.top() - px(8. * zoom)).abs() <= px(1.));
+        assert!(cx.debug_bounds("Within group").is_none());
+    }
+    click(cx, "After filters");
+    assert!(cx.update(|_, cx| view.read(cx).counts_open));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!cx.update(|_, cx| view.read(cx).counts_open));
+    assert!(cx.update(|_, cx| view.read(cx).find_open));
+    keyboard::press(cx, "enter");
+    assert!(cx.update(|_, cx| view.read(cx).counts_open));
+    click(cx, "Line counts");
+    assert!(!cx.update(|_, cx| view.read(cx).counts_open));
+    click(cx, "Line counts");
+    click(cx, "Settings");
+    assert!(!cx.update(|_, cx| view.read(cx).counts_open));
+    assert!(cx.update(|_, cx| view.read(cx).page == crate::viewer::Page::Settings));
+    click(cx, "Line counts");
+    cx.simulate_keystrokes("escape");
+    assert!(!cx.update(|_, cx| view.read(cx).counts_open));
+    assert!(cx.update(|_, cx| view.read(cx).page == crate::viewer::Page::Settings));
+}
+
+#[gpui::test]
 fn file_and_diff_menus_move_the_current_file_and_confirm_closure(cx: &mut gpui::TestAppContext) {
     let repo = panels::comparison(3);
     let (data, view, cx) = open_view(&repo, cx);
@@ -143,6 +330,7 @@ fn file_and_diff_menus_move_the_current_file_and_confirm_closure(cx: &mut gpui::
     cx.update(|_, cx| {
         let v = view.read(cx);
         assert!(!v.groups.visible());
+        assert!(v.header_counts().unwrap().group.is_none());
         assert_eq!(v.groups.active(), 0);
         assert_eq!(v.shown, [0, 1, 2]);
         assert!(v.reviewed.contains(&0));

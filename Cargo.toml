@@ -1,6 +1,6 @@
 [package]
 name = "ziff"
-version = "2.0.2"
+version = "3.0.0"
 edition = "2024"
 publish = false
 
@@ -65,8 +65,9 @@ rusqlite = { version = "0.38", features = ["bundled", "backup"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
+raw-window-handle = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["block2", "NSApplication", "NSEvent", "NSWindow", "NSMenu", "NSMenuItem", "NSPasteboard"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["block2", "NSApplication", "NSButton", "NSControl", "NSView", "NSEvent", "NSWindow", "NSMenu", "NSMenuItem", "NSPasteboard"] }
 
 [profile.dev]
 debug = 0

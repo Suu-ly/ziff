@@ -7,7 +7,10 @@ pub use crate::agent::{
     Action as AgentAction, Arguments as AgentArguments, Input as AgentInput, Intent as AgentIntent,
 };
 pub use crate::interface::{button_body, button_frame, column, control, label, row, spinner};
-use crate::{git::RevisionPins, viewer::Viewer};
+use crate::{
+    git::RevisionPins,
+    viewer::{ToastOrigin, Viewer},
+};
 pub use crate::{icons::Symbol, operation::Operation, store::Side, theme::Palette, zoom::dp};
 use gpui::{App, Div, Stateful, WeakEntity, Window};
 use gpui_component::input::Input;
@@ -204,13 +207,15 @@ impl ReviewHost {
             .unwrap_or(false)
     }
     pub fn refresh(&self, cx: &mut App) {
-        let _ = self.viewer.update(cx, |v, cx| v.refresh(cx));
+        let _ = self.viewer.update(cx, |v, cx| v.background_refresh(cx));
     }
     pub fn notify(&self, cx: &mut App) {
         cx.notify(self.viewer.entity_id());
     }
     pub fn warn(&self, message: String, cx: &mut App) {
-        let _ = self.viewer.update(cx, |v, cx| v.warn(message, cx));
+        let _ = self.viewer.update(cx, |v, cx| {
+            v.warn_from(ToastOrigin::Background, message, cx)
+        });
     }
 }
 

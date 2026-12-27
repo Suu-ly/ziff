@@ -77,7 +77,7 @@ impl TreeFile {
 const INDENT: f32 = 8.;
 // Each virtual row owns just its segments. Skip the parts covered by the
 // row highlight while keeping the other branches visible on tree hover.
-fn indent_guides(ix: usize, depth: usize, color: u32) -> Div {
+fn indent_guides(ix: usize, depth: usize, p: Palette) -> Div {
     div()
         .absolute()
         .inset_0()
@@ -94,8 +94,8 @@ fn indent_guides(ix: usize, depth: usize, color: u32) -> Div {
                         .top_0()
                         .bottom_0()
                         .left(dp((level as f32 + 0.5) * INDENT))
-                        .w(dp(1.))
-                        .bg(rgb(color))
+                        .w(p.border_width)
+                        .bg(rgb(p.tree_guide()))
                         .debug_selector(|| format!("tree-guide-{ix}-{level}"))
                 })),
         )
@@ -456,7 +456,7 @@ impl Viewer {
                         .absolute()
                         .inset_0()
                         .rounded(dp(10.))
-                        .border_1()
+                        .border(p.border_width)
                         .border_color(rgb(p.focus_ring()))
                         .debug_selector(|| "Tree focus".into()),
                 )
@@ -472,7 +472,7 @@ impl Viewer {
             .gap_2()
             .pl(dp(tree_row.depth as f32 * INDENT))
             .when(!active && tree_row.depth > 0, |s| {
-                s.child(indent_guides(ix, tree_row.depth, p.tree_guide()))
+                s.child(indent_guides(ix, tree_row.depth, p))
             });
         match &tree_row.entry {
             Entry::Directory {
@@ -531,9 +531,7 @@ impl Viewer {
                             )
                         },
                     )
-                    .tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
-                    })
+                    .tooltip(move |w, cx| tooltip(hint.clone(), w, cx))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if !source.directory_current(v, ix, &folder, was_expanded) {
                             return;
@@ -577,9 +575,7 @@ impl Viewer {
                                     ),
                             ),
                         )
-                        .tooltip(move |w, cx| {
-                            gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
-                        })
+                        .tooltip(move |w, cx| tooltip(hint.clone(), w, cx))
                         .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
                             if !target.current(v) {
                                 return;
@@ -642,9 +638,7 @@ impl Viewer {
                                 )),
                         )
                     })
-                    .tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
-                    })
+                    .tooltip(move |w, cx| tooltip(hint.clone(), w, cx))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if target.current(v) {
                             v.select_tree_file(fi, SelectionOrigin::TreeClick, cx)
@@ -887,6 +881,7 @@ impl Viewer {
                                 .debug_selector(|| selector.clone())
                                 .child(name.clone())
                         })
+                        .border(border_width(w))
                         .build(w, cx)
                     })
                 })
@@ -1163,9 +1158,14 @@ impl Viewer {
                 surface: popup,
                 input: self.picker_input(field, w, cx),
                 placeholder,
-                separator: scroll_separator(&picker.edge, picker.scroll.clone(), p.border)
-                    .bottom_0()
-                    .into_any_element(),
+                separator: scroll_separator(
+                    &picker.edge,
+                    picker.scroll.clone(),
+                    p.border,
+                    p.border_width,
+                )
+                .bottom_0()
+                .into_any_element(),
                 results,
                 busy: self.review_busy(),
                 can_submit: self.review_link(None, cx).is_some(),
@@ -1198,8 +1198,13 @@ impl Viewer {
                             )
                         })
                         .child(
-                            scroll_separator(&picker.edge, picker.scroll.clone(), p.border)
-                                .bottom_0(),
+                            scroll_separator(
+                                &picker.edge,
+                                picker.scroll.clone(),
+                                p.border,
+                                p.border_width,
+                            )
+                            .bottom_0(),
                         ),
                 )
                 .when(picker.loading_history, |s| {

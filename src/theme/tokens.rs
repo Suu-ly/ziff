@@ -27,7 +27,7 @@ impl Surface {
         let (white, black) = match self {
             Self::Layer => (60, 60),
             Self::SidePanel | Self::Menu => (36, 36),
-            Self::Dialog => (48, 0),
+            Self::Dialog => (48, 32),
             Self::Header => (48, 60),
             Self::HiddenLines => (32, 32),
         };
@@ -48,7 +48,7 @@ pub(crate) struct DiffColors {
 pub(crate) const DISABLED_CONTENT_OPACITY: f32 = 0.38;
 
 pub(crate) fn dialog_backdrop() -> Hsla {
-    black().opacity(0.24)
+    black().opacity(0.32)
 }
 
 pub(crate) fn separator_color(color: u32) -> Hsla {

@@ -592,6 +592,26 @@ fn open_remote_review(cx: &mut gpui::VisualTestContext) {
 }
 
 #[gpui::test]
+fn only_manual_refresh_flashes_a_repeated_review_warning(cx: &mut gpui::TestAppContext) {
+    let (upstream, checkout) = remote_review_checkout();
+    let (_data, view, cx) = open_with(&checkout, fixture(upstream.path()), cx);
+    fs::write(upstream.path().join("unavailable"), "").unwrap();
+    open_remote_review(cx);
+    advance_animation(cx, 300);
+    let original = cx.update(|_, cx| view.read(cx).toasts.ids());
+    assert_eq!(original.len(), 1);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.background_refresh(cx)));
+    cx.run_until_parked();
+    advance_animation(cx, 54);
+    assert!(toast_flashes(&view, cx).is_empty());
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    advance_animation(cx, 54);
+    assert_eq!(toast_flashes(&view, cx), [(original[0], 1.)]);
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), original);
+}
+
+#[gpui::test]
 fn leaving_review_for_same_branches_previews_the_branch_groups(cx: &mut gpui::TestAppContext) {
     let (upstream, checkout) = remote_review_checkout();
     let data = tempfile::tempdir().unwrap();
@@ -912,7 +932,11 @@ fn external_refresh_timeout_and_cancellation_leave_editing_available(
         cx.update(|w, cx| {
             view.update(cx, |v, cx| {
                 if timeout {
-                    v.refresh_with_budget(std::time::Duration::ZERO, cx);
+                    v.refresh_with_budget(
+                        crate::viewer::ToastOrigin::UserAction,
+                        std::time::Duration::ZERO,
+                        cx,
+                    );
                 } else {
                     v.refresh(cx);
                 }

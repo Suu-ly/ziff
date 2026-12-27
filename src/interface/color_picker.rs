@@ -1,8 +1,10 @@
 use super::*;
+use crate::file_icons;
 use crate::shortcuts::ColorPickerTab;
 use crate::theme::{Swatch, color_rgb, contrasting_ink};
 use selection_scroll::DragCapture;
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 const HUE_SIZE: f32 = 28.;
 const PICKER_RADIUS: f32 = 16.;
@@ -118,7 +120,10 @@ impl Viewer {
                     .mb(dp(6.))
                     .debug_selector(|| "Preview label".into()),
             )
-            .child(button_preview(self.colors))
+            .child(match setting {
+                ColorSetting::Accent => button_preview(self.colors),
+                ColorSetting::Background => workspace_preview(self.colors, &self.state.code_font),
+            })
             .children(
                 controls
                     .into_iter()
@@ -204,6 +209,84 @@ fn picker_label(text: &'static str, p: Palette) -> Div {
 
 // The samples use the live window palette, including its contrast adjustments.
 // Plain rows keep them out of the tab order and leave clicks inside the picker inert.
+fn workspace_preview(p: Palette, code_font: &str) -> Div {
+    row()
+        .debug_selector(|| "Color preview".into())
+        .w_full()
+        .h(dp(80.))
+        .rounded(dp(9.))
+        .border(p.border_width)
+        .border_color(rgb(p.border))
+        .bg(rgb(p.bg))
+        .child(preview_tree(p))
+        .child(preview_editor(p, code_font))
+}
+
+fn preview_tree(p: Palette) -> Div {
+    let name = "main.rs";
+    let folder = row()
+        .h(dp(22.))
+        .gap(dp(4.))
+        .text_color(rgb(p.dim))
+        .child(Symbol::FolderOpen.icon(p.dim))
+        .child("src");
+    let file = row()
+        .h(dp(22.))
+        .ml(dp(8.))
+        .border_l(p.border_width)
+        .border_color(rgb(p.tree_guide()))
+        .pl(dp(12.))
+        .gap(dp(6.))
+        .text_color(rgb(p.text))
+        .child(
+            file_icons::image(file_icons::filename_icon(name, p.dark), 12.)
+                .debug_selector(|| "Preview file icon".into()),
+        )
+        .child(name);
+    column()
+        .debug_selector(|| "Preview file tree".into())
+        .w(relative(0.37))
+        .h_full()
+        .justify_center()
+        .pl(dp(8.))
+        .rounded_l(dp(8.))
+        .bg(rgb(p.panel))
+        .text_size(dp(12.))
+        .child(folder)
+        .child(file)
+}
+
+fn preview_editor(p: Palette, code_font: &str) -> Div {
+    static SAMPLE: LazyLock<Vec<crate::git::Line>> = LazyLock::new(|| {
+        crate::syntax::highlight_snippet("fn main() {\n  greet(\"Ada\");\n}", "rust")
+    });
+    column()
+        .debug_selector(|| "Preview editor".into())
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .font_family(code_font.to_owned())
+        .text_size(dp(12.))
+        .line_height(dp(18.))
+        .text_color(rgb(p.code_text))
+        .whitespace_nowrap()
+        .children(SAMPLE.iter().enumerate().map(|(index, line)| {
+            let number = div()
+                .w(dp(24.))
+                .text_right()
+                .text_color(rgb(p.code_dim))
+                .child((index + 1).to_string());
+            let highlights = line
+                .tokens
+                .iter()
+                .map(|(range, kind)| (range.clone(), p.token_style(*kind)));
+            row()
+                .gap(dp(12.))
+                .child(number)
+                .child(StyledText::new(line.text.clone()).with_highlights(highlights))
+        }))
+}
+
 fn button_preview(p: Palette) -> Div {
     let note = sample_button(p.accent_fill, p.on_accent)
         .debug_selector(|| "Note preview".into())
@@ -219,7 +302,7 @@ fn button_preview(p: Palette) -> Div {
                     .absolute()
                     .inset_0()
                     .rounded_full()
-                    .border_1()
+                    .border(p.border_width)
                     .border_color(rgb(ink)),
             )
         });
@@ -336,7 +419,7 @@ impl PickerControl {
                     .rounded_l(left)
                     .rounded_r(right)
                     .bg(rgb(sample))
-                    .border_1()
+                    .border(p.border_width)
                     .border_color(p.swatch_border())
                     .hover(move |s| s.border_color(rgb(p.strong_outline())))
                     .when(selected, |r| {
@@ -447,12 +530,12 @@ impl Track {
         )
     }
 
-    fn focus_ring(self, grip: Bounds<Pixels>, accent: u32) -> Option<PaintQuad> {
+    fn focus_ring(self, grip: Bounds<Pixels>, accent: u32, width: Pixels) -> Option<PaintQuad> {
         self.focused.then(|| {
             // GPUI draws borders inward. Keep the inner edge 6 px from the grip.
-            let ring = grip.dilate(self.unit * 6. + self.unit);
+            let ring = grip.dilate(self.unit * 6. + width);
             outline(ring, rgb(accent), BorderStyle::default())
-                .border_widths(self.unit)
+                .border_widths(width)
                 .corner_radii(ring.size.width * 0.5)
         })
     }
@@ -464,7 +547,7 @@ impl Track {
         let outer = self.unit * 8.;
         let inner = self.unit * 2.;
         let grip = self.grip(level);
-        let ring = self.focus_ring(grip, p.focus_ring());
+        let ring = self.focus_ring(grip, p.focus_ring(), p.border_width);
         // Leave a small break between the ring and the same-colored active track.
         let gap = ring.as_ref().map_or_else(
             || grip.dilate(self.unit * 6.),
@@ -531,7 +614,7 @@ mod tests {
             };
             for level in 0..=Swatch::MAX {
                 let grip = track.grip(level);
-                let ring = track.focus_ring(grip, 0x0969da).unwrap();
+                let ring = track.focus_ring(grip, 0x0969da, px(1.)).unwrap();
                 assert_eq!(
                     ring.bounds.inset(ring.border_widths.left),
                     grip.dilate(unit * 6.)
@@ -545,7 +628,11 @@ mod tests {
                 focused: false,
                 ..track
             };
-            assert!(unfocused.focus_ring(track.grip(5), 0x0969da).is_none());
+            assert!(
+                unfocused
+                    .focus_ring(track.grip(5), 0x0969da, px(1.))
+                    .is_none()
+            );
         }
     }
 }

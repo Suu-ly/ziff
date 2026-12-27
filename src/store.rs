@@ -664,15 +664,17 @@ impl Note {
         text
     }
 }
-pub fn totals<'a>(files: impl Iterator<Item = &'a File>) -> (usize, usize, usize) {
-    display_totals(files, true)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Totals {
+    pub files: usize,
+    pub added: usize,
+    pub removed: usize,
 }
-pub fn display_totals<'a>(
-    files: impl Iterator<Item = &'a File>,
-    show_whitespace: bool,
-) -> (usize, usize, usize) {
-    files.fold((0, 0, 0), |(n, a, d), f| {
-        let (added, removed) = f.counts(show_whitespace);
-        (n + 1, a + added, d + removed)
-    })
+
+impl Totals {
+    pub fn record(&mut self, (added, removed): (usize, usize)) {
+        self.files += 1;
+        self.added += added;
+        self.removed += removed;
+    }
 }

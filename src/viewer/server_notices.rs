@@ -5,6 +5,14 @@ use std::collections::VecDeque;
 
 const DISPLAY_TIME: Duration = Duration::from_secs(8);
 
+// The same operation can be started by a click or an automatic refresh.
+// Carry the origin with the operation until its result arrives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToastOrigin {
+    UserAction,
+    Background,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Hidden,
@@ -50,6 +58,7 @@ impl ToastKind {
 }
 
 pub(crate) struct ToastFrame {
+    pub flash: Option<f32>,
     pub kind: ToastKind,
     pub id: usize,
     pub message: SharedString,
@@ -240,10 +249,53 @@ impl ServerNotices {
     }
 }
 
+struct Flash {
+    start: Instant,
+    initial: f32,
+}
+
+impl Flash {
+    // Rise for 54 ms and fade for 246 ms. Rapid repeats pick up the current tint.
+    fn intensity(&self, now: Instant) -> Option<f32> {
+        let elapsed = now.saturating_duration_since(self.start);
+        if elapsed >= Duration::from_millis(300) {
+            return None;
+        }
+        let ms = elapsed.as_secs_f32() * 1000.;
+        Some(if ms < 54. {
+            self.initial + (1. - self.initial) * ms / 54.
+        } else {
+            (300. - ms) / 246.
+        })
+    }
+}
+
 struct Toast {
+    flash: Option<Flash>,
     kind: ToastKind,
     message: SharedString,
     clock: ToastClock,
+}
+
+impl Toast {
+    fn refresh(&mut self, message: SharedString, origin: ToastOrigin, now: Instant) {
+        if self.message != message {
+            // Different definition results can occupy the same card.
+            self.message = message;
+            self.flash = None;
+        } else if origin == ToastOrigin::UserAction && self.clock.phase != Phase::Hidden {
+            let initial = self
+                .flash
+                .as_ref()
+                .and_then(|flash| flash.intensity(now))
+                .unwrap_or_default();
+            self.flash = Some(Flash {
+                start: now,
+                initial,
+            });
+        }
+        self.clock.refresh(now, self.kind.duration());
+    }
 }
 
 // Refresh creates a new request even if the compared revisions haven't changed.
@@ -285,6 +337,7 @@ impl Toasts {
         self.messages.insert(
             self.next,
             Toast {
+                flash: None,
                 kind,
                 message,
                 clock,
@@ -293,9 +346,8 @@ impl Toasts {
         self.next
     }
 
-    // Errors can originate in synchronous save operations without a GPUI context.
-    // Keep their lifetime independent from the last error used by the review pane.
-    pub(super) fn error(&mut self, message: &str) {
+    // Autosaves have no UI clock. A repeated failure leaves the card alone.
+    pub(super) fn background_error(&mut self, message: &str) {
         if self.messages.values().any(|t| {
             t.kind == ToastKind::Error
                 && t.message.as_ref() == message
@@ -306,15 +358,20 @@ impl Toasts {
         self.insert(ToastKind::Error, message.to_owned().into());
     }
 
-    pub(super) fn show(&mut self, kind: ToastKind, message: SharedString, now: Instant) {
+    pub(super) fn show(
+        &mut self,
+        kind: ToastKind,
+        message: SharedString,
+        origin: ToastOrigin,
+        now: Instant,
+    ) {
         // Definition results replace one another. Independent warnings stack.
         if let Some(toast) = self
             .messages
             .values_mut()
             .find(|t| t.kind == kind && (kind == ToastKind::Definition || t.message == message))
         {
-            toast.message = message;
-            toast.clock.refresh(now, kind.duration());
+            toast.refresh(message, origin, now);
         } else {
             self.insert(kind, message);
         }
@@ -325,7 +382,8 @@ impl Toasts {
     }
 
     pub(super) fn begin_definition(&mut self) {
-        self.clear_definition();
+        // Keep the previous result in place until the new result or progress
+        // replaces it. A fast retry can then flash the existing card.
         self.sync_definition_progress(None);
     }
 
@@ -334,6 +392,7 @@ impl Toasts {
     fn sync_definition_progress(&mut self, message: Option<String>) {
         match (self.definition_progress, message) {
             (None, Some(message)) => {
+                self.clear_definition();
                 self.definition_progress =
                     Some(self.insert(ToastKind::DefinitionProgress, message.into()));
             }
@@ -428,7 +487,12 @@ impl Toasts {
                         v.toasts.dismiss(id, cx.background_executor().now());
                     })
                     .unwrap();
+                let flash = toast.flash.as_ref().and_then(|f| f.intensity(now));
+                if !viewer.animate || flash.is_none() {
+                    toast.flash = None;
+                }
                 ToastFrame {
+                    flash: flash.filter(|_| viewer.animate),
                     id,
                     kind: toast.kind,
                     message: toast.message.clone(),
@@ -485,9 +549,19 @@ impl Viewer {
     }
 
     pub(crate) fn warn(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.warn_from(ToastOrigin::UserAction, message, cx);
+    }
+
+    pub(crate) fn warn_from(
+        &mut self,
+        origin: ToastOrigin,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
         self.toasts.show(
             ToastKind::Warning,
             message.into(),
+            origin,
             cx.background_executor().now(),
         );
         cx.notify();

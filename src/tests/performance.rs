@@ -152,6 +152,7 @@ fn filters_preserve_the_last_valid_review_and_reveal_indentation(cx: &mut gpui::
         let v = view.read(cx);
         assert!(!v.filter_error.is_empty());
         assert_eq!(v.shown, vec![0]);
+        assert_eq!(v.header_counts().unwrap().filtered.files, 1);
     });
     assert_eq!(State::load(data.path()).unwrap().include, "*.ts");
     change(cx, "*.rs");
@@ -504,6 +505,7 @@ fn incoming_tree_is_filtered_interactive_and_survives_install(cx: &mut gpui::Tes
         let next = v.incoming.as_ref().unwrap();
         assert!(next.hidden_indentation);
         assert_eq!(next.tree.matching_count, 37);
+        assert_eq!(v.header_counts().unwrap().filtered.files, 37);
         assert!(!v.tree_files().contains(&0));
         let Entry::Directory { counts, .. } = &next.tree.rows()[0].entry else {
             panic!()
@@ -557,6 +559,7 @@ fn incoming_tree_is_filtered_interactive_and_survives_install(cx: &mut gpui::Tes
         assert_eq!(v.active_file, Some(file));
         assert_eq!(v.tree_scroll().offset().y, px(-256.));
         assert_eq!(v.tree.matching_count, 37);
+        assert_eq!(v.header_counts().unwrap().filtered.files, 37);
     });
 }
 

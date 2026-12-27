@@ -171,7 +171,7 @@ pub(super) fn diff(p: Palette, ink: Hsla, layout: DiffLayout) -> Div {
                         .when(layout.split, |r| {
                             r.child(
                                 div()
-                                    .w(dp(1.))
+                                    .w(p.border_width)
                                     .flex_shrink_0()
                                     .bg(rgb(p.comparison_divider())),
                             )

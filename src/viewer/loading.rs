@@ -1,5 +1,26 @@
 use super::*;
 use crate::navigation::ReviewPaths;
+use crate::store::Totals;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReviewCounts {
+    pub all: Totals,
+    pub filtered: Totals,
+    pub group: Option<Totals>,
+}
+
+impl ReviewCounts {
+    pub fn current(self) -> Totals {
+        self.group.unwrap_or(self.filtered)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FilteredFiles {
+    pub shown: Vec<usize>,
+    pub hidden_indentation: bool,
+    pub counts: ReviewCounts,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TreeStage {
@@ -17,6 +38,7 @@ pub(crate) struct IncomingTree {
     pub selected: Option<usize>,
     pub(super) open_in_files: Option<FileDestination>,
     pub hidden_indentation: bool,
+    counts: ReviewCounts,
     pub paths: ReviewPaths,
     stage: TreeStage,
     group_filter: groups::GroupFilter,
@@ -37,29 +59,32 @@ pub(super) fn filtered_files(
     state: &State,
     filter: &Filter,
     group: &groups::GroupFilter,
-) -> (Vec<usize>, bool) {
-    let mut hidden_indentation = false;
-    let shown = review
-        .files
-        .iter()
-        .enumerate()
-        .filter_map(|(i, file)| {
-            if !group.includes(i)
-                || !filter.accepts(&file.path)
-                || (!state.show_reviewed && reviewed.contains(&i))
-            {
-                return None;
+) -> FilteredFiles {
+    let mut result = FilteredFiles::default();
+    result.counts.group = group.grouped.then(Totals::default);
+    for (i, file) in review.files.iter().enumerate() {
+        result.counts.all.record(file.counts(true));
+        if !filter.accepts(&file.path) || (!state.show_reviewed && reviewed.contains(&i)) {
+            continue;
+        }
+        let in_group = group.includes(i);
+        if !state.show_whitespace {
+            result.hidden_indentation |=
+                in_group && file.compact.as_ref().is_some_and(|d| d.hides_indentation);
+            if !file.visible_without_whitespace() {
+                continue;
             }
-            if !state.show_whitespace {
-                hidden_indentation |= file.compact.as_ref().is_some_and(|d| d.hides_indentation);
-                if !file.visible_without_whitespace() {
-                    return None;
-                }
+        }
+        let changes = file.counts(state.show_whitespace);
+        result.counts.filtered.record(changes);
+        if in_group {
+            result.shown.push(i);
+            if let Some(counts) = &mut result.counts.group {
+                counts.record(changes);
             }
-            Some(i)
-        })
-        .collect();
-    (shown, hidden_indentation)
+        }
+    }
+    result
 }
 
 impl IncomingTree {
@@ -74,14 +99,16 @@ impl IncomingTree {
             self.tree.update(&self.review.files, &[], None);
             return;
         }
-        let (shown, hidden) = filtered_files(
+        let result = filtered_files(
             &self.review,
             &self.checked,
             state,
             filter,
             &self.group_filter,
         );
-        self.hidden_indentation = hidden;
+        let shown = result.shown;
+        self.hidden_indentation = result.hidden_indentation;
+        self.counts = result.counts;
         self.selected = self.selected.filter(|i| shown.binary_search(i).is_ok());
         self.tree.show_whitespace = state.show_whitespace;
         self.tree.set_zoom(state.zoom);
@@ -90,6 +117,21 @@ impl IncomingTree {
 }
 
 impl Viewer {
+    pub(crate) fn header_counts(&self) -> Option<ReviewCounts> {
+        let switching = self.is_loading(LoadTrigger::Repository);
+        if self.files.enabled && !switching {
+            return Some(self.counts);
+        }
+        if !self.tree_ready() && (switching || self.startup_elapsed().is_some()) {
+            return None;
+        }
+        Some(
+            self.incoming
+                .as_ref()
+                .map_or(self.counts, |next| next.counts),
+        )
+    }
+
     pub(crate) fn tree_ready(&self) -> bool {
         self.incoming
             .as_ref()
@@ -128,6 +170,7 @@ impl Viewer {
             selected: None,
             open_in_files: None,
             hidden_indentation: false,
+            counts: Default::default(),
             stage,
         };
         incoming.refilter(&self.state, &filter);
@@ -187,6 +230,7 @@ impl Viewer {
         if ready {
             self.shown = self.tree.matches().to_vec();
             self.hidden_indentation = next.hidden_indentation;
+            self.counts = next.counts;
             self.display_filtered(FilterChange::NewComparison, cx);
         } else {
             self.refilter_for(FilterChange::NewComparison, cx);

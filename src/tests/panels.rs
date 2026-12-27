@@ -198,6 +198,63 @@ fn repository_switch_stages_the_new_tree_and_rolls_back_in_both_views(
 }
 
 #[gpui::test]
+fn filtering_keeps_the_tree_scroll_position(cx: &mut gpui::TestAppContext) {
+    let repo = comparison(72);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(1220.), px(800.)));
+    let filters = cx.debug_bounds("Filters").unwrap();
+    cx.simulate_click(filters.center(), Default::default());
+    finish_transition(cx, crate::motion::FILTER_DURATION);
+
+    let (scroll, exclude) = cx.update(|_, cx| {
+        let v = view.read(cx);
+        (v.tree_scroll().clone(), v.ui.exclude.clone())
+    });
+    scroll.set_offset(point(px(0.), -scroll.max_offset().height / 2.));
+    advance_animation(cx, 0);
+    let before = scroll.offset().y;
+    assert!(before < px(0.));
+    let check_position = |cx: &mut gpui::VisualTestContext, active| {
+        advance_animation(cx, 0);
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                assert_eq!(v.active_file, Some(active));
+                let frames = v.tree_frames.as_mut().unwrap();
+                assert!(!frames.is_empty());
+                for (_, offset) in frames.drain(..) {
+                    assert_eq!(offset, before);
+                }
+                assert_eq!(scroll.offset().y, before);
+            })
+        });
+    };
+    cx.update(|_, cx| view.update(cx, |v, _| v.tree_frames = Some(Vec::new())));
+    let reviewed = cx.debug_bounds("Reviewed files").unwrap();
+    cx.simulate_click(reviewed.center(), Default::default());
+    check_position(cx, 0);
+    assert!(!cx.update(|_, cx| view.read(cx).state.show_reviewed));
+
+    cx.update(|w, cx| exclude.update(cx, |s, cx| s.set_value("file00.txt", w, cx)));
+    check_position(cx, 1);
+
+    cx.update(|_, cx| view.update(cx, |v, _| v.tree_frames = None));
+    cx.update(|w, cx| exclude.update(cx, |s, cx| s.set_value("file[2-7]*", w, cx)));
+    advance_animation(cx, 0);
+    let bottom = -scroll.max_offset().height;
+    assert!(before < bottom && bottom < px(0.));
+    assert_eq!(scroll.offset().y, bottom);
+
+    // Normal diff scrolling and explicit jumps still reveal the selected file.
+    cx.update(|_, cx| view.read(cx).scroll.scroll_to(gpui::ListOffset::default()));
+    advance_animation(cx, 0);
+    assert_eq!(cx.update(|_, cx| view.read(cx).active_file), Some(0));
+    assert_eq!(scroll.offset().y, px(0.));
+    cx.update(|_, cx| view.update(cx, |v, cx| v.jump(19, None, cx)));
+    advance_animation(cx, 0);
+    assert_eq!(scroll.offset().y, bottom);
+}
+
+#[gpui::test]
 fn automatic_tree_selection_centers_only_clipped_rows(cx: &mut gpui::TestAppContext) {
     let repo = comparison(72);
     let (_data, view, cx) = open_view(&repo, cx);
@@ -366,7 +423,83 @@ fn shortcut_hover_preserves_focus_and_clear_stops_recording(cx: &mut gpui::TestA
 }
 
 #[gpui::test]
-fn find_keeps_options_inline_and_moves_above_narrow_panels(cx: &mut gpui::TestAppContext) {
+fn symbol_hover_closes_when_the_pointer_enters_a_side_panel(cx: &mut gpui::TestAppContext) {
+    let repo = repository();
+    run(repo.path(), &["commit", "--allow-empty", "-qm", "base"]);
+    run(repo.path(), &["switch", "-qc", "topic"]);
+    fs::write(repo.path().join("code.ts"), "signal();\n").unwrap();
+    commit(repo.path(), "source");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.state.animations.side = false;
+            v.state.animations.floating = false;
+            v.switch_layout(false, cx);
+            v.open_panel(Page::Settings, w, cx);
+        })
+    });
+    for (width, panel) in [(1400., "Docked panel"), (1000., "Overlay panel")] {
+        cx.simulate_resize(size(px(width), px(760.)));
+        cx.run_until_parked();
+        let line = cx.debug_bounds("code-0-0-source").unwrap();
+        let word = point(line.left() + px(2.), line.center().y);
+        cx.simulate_mouse_move(word, None, Default::default());
+        cx.run_until_parked();
+        // Supply the documentation without requiring an installed language server.
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.hover.content = crate::hover::blocks("Signal documentation").into();
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let card = cx.debug_bounds("Symbol information").unwrap();
+        cx.simulate_mouse_move(card.center(), None, Default::default());
+        advance_animation(cx, 150);
+        assert!(cx.update(|_, cx| !view.read(cx).hover.content.is_empty()));
+
+        let destination = cx.debug_bounds(panel).unwrap().center();
+        cx.simulate_mouse_move(destination, None, Default::default());
+        advance_animation(cx, 150);
+        assert!(
+            cx.update(|_, cx| view.read(cx).hover.content.is_empty()),
+            "{panel}"
+        );
+    }
+}
+
+#[gpui::test]
+fn find_gap_blocks_selection_until_closed(cx: &mut gpui::TestAppContext) {
+    let repo = comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, WORKSPACE_MS);
+    let file = cx.debug_bounds("tracked-0").unwrap();
+    cx.simulate_click(file.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.toggle_animation(Animation::Floating, cx);
+            v.show_find(None, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    let find = cx.debug_bounds("Find box").unwrap();
+    let line = cx.debug_bounds("code-0-0-source").unwrap();
+    let gap = point(find.center().x, find.top() - px(2.));
+    assert!(line.contains(&gap), "First line {line:?}, gap {gap:?}");
+    cx.simulate_click(gap, Default::default());
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).selection.is_none()));
+    cx.update(|w, cx| view.update(cx, |v, cx| v.close_find(w, cx)));
+    cx.run_until_parked();
+    cx.simulate_click(gap, Default::default());
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).selection.is_some()));
+}
+
+#[gpui::test]
+fn find_keeps_options_inline_and_yields_to_narrow_panels(cx: &mut gpui::TestAppContext) {
     let repo = comparison(3);
     fs::write(
         repo.path().join("many.txt"),
@@ -384,16 +517,22 @@ fn find_keeps_options_inline_and_moves_above_narrow_panels(cx: &mut gpui::TestAp
     for page in [Page::Notes, Page::Settings] {
         cx.update(|w, cx| {
             view.update(cx, |v, cx| {
-                v.open_panel(page, w, cx);
                 v.show_find(Some("first\nsecond".into()), w, cx);
+                v.open_panel(page, w, cx);
             })
         });
         cx.run_until_parked();
-        for (width, above) in [(1080., false), (850., true)] {
+        for (width, overlaps) in [(1080., false), (850., true)] {
             cx.simulate_resize(size(px(width), px(760.)));
             cx.run_until_parked();
             let panel = cx.debug_bounds("Overlay panel").unwrap();
             let find = cx.debug_bounds("Find box").unwrap();
+            cx.update(|_, cx| {
+                let surface = &view.read(cx).code_surface;
+                assert!(surface.covered_at(gpui::point(find.right() + px(2.), find.center().y)));
+                assert!(surface.covered_at(gpui::point(find.center().x, find.top() - px(2.))));
+                assert!(!surface.covered_at(gpui::point(find.center().x, find.bottom() + px(8.))));
+            });
             let field = cx.debug_bounds("Find text input").unwrap();
             assert!(field.size.width >= px(80.));
             assert!(field.size.height > px(22.));
@@ -412,8 +551,14 @@ fn find_keeps_options_inline_and_moves_above_narrow_panels(cx: &mut gpui::TestAp
                 assert_eq!(icon.size, size(px(12.), px(12.)));
                 assert_eq!(icon.center(), cx.debug_bounds(button).unwrap().center());
             }
-            if above {
-                assert!(find.bottom() <= panel.top());
+            assert_eq!(panel.top(), cx.debug_bounds("Diff pane").unwrap().top());
+            if overlaps {
+                assert!(!find.intersect(&panel).is_empty());
+                let close = cx.debug_bounds("Close search").unwrap().center();
+                assert!(panel.contains(&close));
+                cx.simulate_click(close, Default::default());
+                cx.run_until_parked();
+                assert!(cx.update(|_, cx| view.read(cx).find_open));
             } else {
                 assert!(find.right() <= panel.left() && find.size.width < px(460.));
             }
@@ -439,9 +584,92 @@ fn find_keeps_options_inline_and_moves_above_narrow_panels(cx: &mut gpui::TestAp
     let field = cx.debug_bounds("Find text input").unwrap();
     assert!(cx.debug_bounds("Find limit").is_some());
     let count = cx.debug_bounds("Find match count").unwrap();
-    assert!(find.bottom() <= panel.top());
+    assert!(!find.intersect(&panel).is_empty());
     assert!(field.size.width >= px(80.) && field.right() <= count.left());
     assert!(count.size.width > px(64.));
+}
+
+#[gpui::test]
+fn invoking_find_reveals_the_field_but_escape_still_closes_find_first(
+    cx: &mut gpui::TestAppContext,
+) {
+    let repo = comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(850.), px(760.)));
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.state.animations.side = false;
+            v.state.animations.floating = false;
+            v.show_find(Some("second".into()), w, cx);
+            v.open_panel(Page::Notes, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-f");
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        let v = view.read(cx);
+        assert!(v.find_open && v.page == Page::Review && v.sidebar_slide.is_open());
+        assert_eq!(v.ui.find.read(cx).value().as_str(), "second");
+        assert!(v.ui.find.read(cx).focus_handle(cx).is_focused(w));
+    });
+    cx.simulate_keystrokes("cmd-r escape");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.find_open && v.page == Page::Notes);
+        assert!(v.ui.find.read(cx).value().is_empty() && v.hits.is_empty());
+    });
+
+    cx.simulate_resize(size(px(1080.), px(760.)));
+    cx.simulate_keystrokes("cmd-f");
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).page == Page::Notes));
+    assert!(
+        cx.debug_bounds("Find box").unwrap().right()
+            <= cx.debug_bounds("Overlay panel").unwrap().left()
+    );
+
+    cx.simulate_keystrokes("cmd-r cmd-f");
+    cx.simulate_resize(size(px(850.), px(760.)));
+    cx.simulate_input("first");
+    assert!(cx.update(|w, cx| {
+        view.read(cx)
+            .ui
+            .find
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(w)
+    }));
+    cx.simulate_keystrokes("cmd-= cmd-= cmd-= cmd-= cmd-= cmd-=");
+    cx.run_until_parked();
+    let check_focus = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|w, cx| {
+            let v = view.read(cx);
+            assert!(v.find_open && !v.sidebar_slide.is_open());
+            assert!(v.ui.find.read(cx).focus_handle(cx).is_focused(w));
+            assert_eq!(v.ui.find.read(cx).value().as_str(), "first");
+        });
+        let find = cx.debug_bounds("Find box").unwrap();
+        assert!(find.left() >= px(24.) && find.right() <= px(826.));
+    };
+    check_focus(cx);
+    // A manual reopen should survive subsequent renders. Explicitly
+    // invoking Find again makes room for the current query.
+    cx.simulate_keystrokes("cmd-b");
+    advance_animation(cx, 50);
+    assert!(cx.update(|_, cx| view.read(cx).sidebar_slide.is_open()));
+    let button = cx.debug_bounds("Open Find").unwrap();
+    cx.simulate_click(button.center(), Default::default());
+    cx.run_until_parked();
+    check_focus(cx);
+    cx.simulate_resize(size(px(1600.), px(760.)));
+    cx.simulate_keystrokes("cmd-b cmd-f");
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).sidebar_slide.is_open()));
+    cx.simulate_resize(size(px(850.), px(760.)));
+    cx.run_until_parked();
+    check_focus(cx);
 }
 
 #[gpui::test]
@@ -913,6 +1141,41 @@ fn find_seeds_only_from_selected_code_in_both_views(cx: &mut gpui::TestAppContex
 }
 
 #[gpui::test]
+fn repeated_empty_note_saves_flash_in_place(cx: &mut gpui::TestAppContext) {
+    let repo = comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| view.update(cx, |v, cx| v.begin_file_note(0, w, cx)));
+    advance_animation(cx, 300);
+    let save = |cx: &mut gpui::VisualTestContext| {
+        let button = cx.debug_bounds("Save note").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+    };
+    save(cx);
+    assert!(toast_flashes(&view, cx).is_empty());
+    advance_animation(cx, 300);
+    let initial = cx.debug_bounds("Warning toast 1").unwrap();
+    save(cx);
+    advance_animation(cx, 54);
+    assert_eq!(toast_flashes(&view, cx), [(1, 1.)]);
+    advance_animation(cx, 123);
+    let fading = toast_flashes(&view, cx);
+    assert!((fading[0].1 - 0.5).abs() < 0.001);
+    save(cx);
+    assert_eq!(toast_flashes(&view, cx), fading);
+    advance_animation(cx, 54);
+    assert_eq!(toast_flashes(&view, cx), [(1, 1.)]);
+    assert_eq!(cx.debug_bounds("Warning toast 1"), Some(initial));
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [1]);
+    advance_animation(cx, 246);
+    assert!(toast_flashes(&view, cx).is_empty());
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_animation(Animation::Floating, cx)));
+    save(cx);
+    advance_animation(cx, 54);
+    assert!(toast_flashes(&view, cx).is_empty());
+}
+
+#[gpui::test]
 fn invalid_repository_toast_persists_until_dismissed_and_can_recur(cx: &mut gpui::TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let (_data, view, cx) = open_view(&directory, cx);
@@ -938,6 +1201,15 @@ fn invalid_repository_toast_persists_until_dismissed_and_can_recur(cx: &mut gpui
     cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
     cx.run_until_parked();
     assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [2]);
+    assert!(toast_flashes(&view, cx).is_empty());
+    advance_animation(cx, 300);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.background_refresh(cx)));
+    cx.run_until_parked();
+    assert!(toast_flashes(&view, cx).is_empty());
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    advance_animation(cx, 54);
+    assert_eq!(toast_flashes(&view, cx), [(2, 1.)]);
 }
 
 #[gpui::test]
@@ -959,11 +1231,16 @@ fn save_and_editor_errors_stack_independently_of_success(cx: &mut gpui::TestAppC
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             assert!(v.error.contains("Unknown editor"), "{}", v.error);
+            v.save();
             v.open_file(0, cx);
         })
     });
     cx.run_until_parked();
     assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [1, 2]);
+    advance_animation(cx, 54);
+    // Both failures repeated, but only the editor was opened explicitly.
+    assert_eq!(toast_flashes(&view, cx), [(2, 1.)]);
+    advance_animation(cx, 246);
     for theme in ["GitHub Light", "GitHub Dark"] {
         cx.update(|w, cx| {
             view.update(cx, |v, cx| {
@@ -973,7 +1250,14 @@ fn save_and_editor_errors_stack_independently_of_success(cx: &mut gpui::TestAppC
             })
         });
         cx.run_until_parked();
-        advance_animation(cx, 3999);
+        assert!(toast_flashes(&view, cx).is_empty());
+        advance_animation(cx, 3500);
+        let id = cx.update(|_, cx| *view.read(cx).toasts.ids().last().unwrap());
+        cx.update(|_, cx| view.update(cx, |v, cx| v.success("Opened in VS Code", cx)));
+        cx.run_until_parked();
+        advance_animation(cx, 54);
+        assert_eq!(toast_flashes(&view, cx), [(id, 1.)]);
+        advance_animation(cx, 3945);
         let icon = cx.debug_bounds("Success icon").unwrap();
         let text = cx.debug_bounds("Success text").unwrap();
         assert!((text.left() - icon.right() - px(8.)).abs() <= px(1.));
@@ -1303,6 +1587,7 @@ fn simultaneous_exits_keep_only_the_last_toast_moving_offscreen(cx: &mut gpui::T
         })
     });
     cx.run_until_parked();
+    assert!(toast_flashes(&view, cx).is_empty());
     advance_animation(cx, 300);
     let lower = cx.debug_bounds("Warning toast 2").unwrap();
     assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [1, 2]);
@@ -1335,6 +1620,8 @@ fn duplicate_warning_refreshes_pauses_and_reverses(cx: &mut gpui::TestAppContext
     cx.simulate_mouse_move(full.center(), None, Default::default());
     cx.run_until_parked();
     show(cx);
+    advance_animation(cx, 54);
+    assert_eq!(toast_flashes(&view, cx), [(1, 1.)]);
     advance_animation(cx, 9500);
     assert_eq!(card(cx), full);
     cx.simulate_mouse_move(point(px(1.), px(1.)), None, Default::default());
@@ -1347,7 +1634,9 @@ fn duplicate_warning_refreshes_pauses_and_reverses(cx: &mut gpui::TestAppContext
     assert!(exiting.top() > full.top());
     show(cx);
     assert_eq!(card(cx), exiting);
-    advance_animation(cx, 300);
+    advance_animation(cx, 54);
+    assert_eq!(toast_flashes(&view, cx), [(1, 1.)]);
+    advance_animation(cx, 246);
     assert_eq!(card(cx), full);
     assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [1]);
 }
@@ -1737,7 +2026,9 @@ fn definition_warnings_share_a_three_second_toast(cx: &mut gpui::TestAppContext)
                     }
                 })
             });
-            advance_animation(cx, 2999);
+            advance_animation(cx, 54);
+            assert_eq!(toast_flashes(&view, cx).is_empty(), server);
+            advance_animation(cx, 2945);
             let toast = cx.debug_bounds("Definition notice").unwrap();
             assert_eq!(initial.right(), toast.right());
             assert_eq!(initial.bottom(), toast.bottom());

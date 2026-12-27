@@ -30,7 +30,7 @@ impl ProseSelection {
 
 // Each edge has 0.75 rem of padding and a one-pixel border.
 pub(super) fn content_inset(w: &Window) -> Pixels {
-    w.rem_size() * 0.75 + px(1.)
+    w.rem_size() * 0.75 + border_width(w)
 }
 
 #[derive(PartialEq)]
@@ -128,10 +128,10 @@ impl Viewer {
                     }
                     Decoration::Signature => rect.debug_selector(|| "Hover signature".into()),
                     Decoration::Quote => rect
-                        .border_l(px(scale))
+                        .border_l(self.colors.border_width * scale)
                         .border_color(rgb(self.colors.border)),
                     Decoration::Row => rect
-                        .border_b(px(scale))
+                        .border_b(self.colors.border_width * scale)
                         .border_color(rgb(self.colors.border)),
                     Decoration::Rule => rect.bg(rgb(self.colors.border)),
                     Decoration::Fragment {
@@ -253,7 +253,7 @@ impl Viewer {
                 let quote = column()
                     .pl_2()
                     .gap_1()
-                    .border_l_1()
+                    .border_l(p.border_width)
                     .border_color(rgb(p.border))
                     .children(blocks.iter().map(|b| self.hover_document(b, prose, p)));
                 prose.record(quote, Decoration::Quote)
@@ -307,7 +307,7 @@ impl Viewer {
                 .children(rows.iter().map(|cells| {
                     let row = row()
                         .items_start()
-                        .border_b_1()
+                        .border_b(p.border_width)
                         .border_color(rgb(p.border))
                         .children(cells.iter().enumerate().map(|(j, cell)| {
                             let alignment = align.get(j);
@@ -324,7 +324,7 @@ impl Viewer {
                     prose.record(row, Decoration::Row)
                 }))
                 .into_any_element(),
-            DocBlock::Rule => prose.record(div().h(px(1.)), Decoration::Rule),
+            DocBlock::Rule => prose.record(div().h(p.border_width), Decoration::Rule),
         }
     }
 

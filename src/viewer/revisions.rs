@@ -669,6 +669,7 @@ impl Viewer {
                 pins,
                 remote,
                 trigger: LoadTrigger::Picker(kind),
+                origin: ToastOrigin::UserAction,
                 fetch,
             },
             cx,

@@ -29,7 +29,7 @@ impl Viewer {
 
     pub(super) fn review_failure(&mut self, error: anyhow::Error) {
         self.storage.offline();
-        self.toasts.error(&format!(
+        self.toasts.background_error(&format!(
             "Ziff can’t save reviews. Changes are in memory and may be lost on quit. {error:#}"
         ));
     }

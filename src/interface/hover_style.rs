@@ -22,10 +22,6 @@ pub(super) fn control(
     }
 }
 
-pub(super) fn sidebar_indicator(p: Palette) -> impl FnOnce(StyleRefinement) -> StyleRefinement {
-    background(p.sidebar_resize_indicator())
-}
-
 pub(super) fn filled(
     surface: FilledSurface,
     p: Palette,

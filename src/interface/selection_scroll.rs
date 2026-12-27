@@ -10,9 +10,54 @@ use std::{
 pub(crate) struct CodeSurface {
     pub(super) cells: Rc<RefCell<Vec<CodeCell>>>,
     pub(crate) content_top: Option<Pixels>,
+    covered: Vec<Bounds<Pixels>>,
 }
 
 impl CodeSurface {
+    pub(super) fn clear(&mut self) {
+        self.cells.borrow_mut().clear();
+        self.covered.clear();
+        self.content_top = None;
+    }
+
+    pub(crate) fn covered_at(&self, point: Point<Pixels>) -> bool {
+        self.covered.iter().any(|area| area.contains(&point))
+    }
+
+    // Register behind the panel itself so its controls remain interactive.
+    // Extend to nearby edges only, leaving exposed code and scrollbars usable.
+    pub(crate) fn protect_panel(
+        &mut self,
+        panel: Bounds<Pixels>,
+        frame: Bounds<Pixels>,
+        w: &mut Window,
+    ) {
+        if panel.is_empty() {
+            return;
+        }
+        let inset = dp(FLOATING_INSET).to_pixels(w.rem_size());
+        let tolerance = px(1. / w.scale_factor());
+        let extend = |edge: Pixels, limit: Pixels, gap: Pixels| {
+            if (edge - limit).abs() <= tolerance {
+                limit + gap
+            } else {
+                edge
+            }
+        };
+        let protected = Bounds::from_corners(
+            point(
+                extend(panel.left(), frame.left(), -inset),
+                extend(panel.top(), frame.top(), -inset),
+            ),
+            point(
+                extend(panel.right(), frame.right(), inset),
+                extend(panel.bottom(), frame.bottom(), inset),
+            ),
+        );
+        w.insert_hitbox(protected, HitboxBehavior::BlockMouseExceptScroll);
+        self.covered.push(protected);
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.cells.borrow().len()
     }
@@ -48,7 +93,7 @@ impl CodeCell {
 }
 
 impl Viewer {
-    pub(super) fn selection_listener(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn code_pointer_listener(&self, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
         let document = self.document_target(self.mode());
         canvas(
@@ -56,10 +101,13 @@ impl Viewer {
             move |_, _, w, _| {
                 let moving = view.clone();
                 w.on_mouse_event(move |event: &MouseMoveEvent, phase, w, cx| {
-                    if !phase.capture() {
-                        return;
-                    }
                     let _ = moving.update(cx, |v, cx| {
+                        // Observe moves even over occluding panels, after the word
+                        // or hover card has had a chance to track this position.
+                        if phase.bubble() {
+                            v.pointer_left_code(event.position, cx);
+                            return;
+                        }
                         let Some(gesture) = v.selection_drag else {
                             return;
                         };
@@ -72,7 +120,10 @@ impl Viewer {
                             cx.notify();
                             return;
                         }
-                        v.drag_code(gesture, event.position, cx);
+                        // Captured drags bypass the ordinary hitboxes.
+                        if !v.code_surface.covered_at(event.position) {
+                            v.drag_code(gesture, event.position, cx);
+                        }
                     });
                 });
                 w.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
@@ -351,8 +402,8 @@ impl ScrollableInput {
                     } else {
                         theme.background
                     })
-                    .py(inset - px(1.))
-                    .border_1()
+                    .py(inset - self.colors.border_width)
+                    .border(self.colors.border_width)
                     .border_color(if inline {
                         rgb(self.colors.input_border(focused)).into()
                     } else if focused {

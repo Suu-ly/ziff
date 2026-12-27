@@ -329,6 +329,12 @@ impl Thumb {
         // Keep the thumb size stable while new, potentially wrapped rows come into view.
         let extent = state.drag.map(|d| d.extent).or_else(|| target.extent())?;
         let scale = w.rem_size() / px(16.);
+        // A docked sidebar can push the file's right edge out of the window.
+        // Keep both the thumb and its drag target against the visible edge.
+        let bounds = match target {
+            Target::Document(_) => bounds.intersect(&w.content_mask().bounds),
+            Target::Container(_) => bounds,
+        };
         let track = Track::new(bounds, extent, scale, style)?;
         let hit = w.insert_hitbox(track.hit, HitboxBehavior::BlockMouseExceptScroll);
         Some(Self { track, extent, hit })

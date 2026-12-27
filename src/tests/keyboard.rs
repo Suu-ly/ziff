@@ -179,6 +179,31 @@ fn diff_tree_focus_scrolls_without_changing_the_diff(cx: &mut gpui::TestAppConte
 }
 
 #[gpui::test]
+fn filter_focus_follows_the_switch_while_the_whole_row_toggles(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(1220.), px(900.)));
+    let filters = cx.debug_bounds("Filters").unwrap();
+    cx.simulate_click(filters.center(), Default::default());
+    finish_transition(cx, crate::motion::FILTER_DURATION);
+
+    let row = cx.debug_bounds("Reviewed files").unwrap();
+    cx.simulate_click(row.center(), Default::default());
+    cx.run_until_parked();
+    assert!(!cx.update(|_, cx| view.read(cx).state.show_reviewed));
+    let check_ring = |cx: &mut VisualTestContext, selector| {
+        let track = cx.debug_bounds(selector).unwrap();
+        let ring = cx.debug_bounds("Filter switch focus").unwrap();
+        assert_eq!(ring, track.dilate(px(3.)));
+    };
+    check_ring(cx, "Reviewed files switch");
+    press(cx, "space");
+    assert!(cx.update(|_, cx| view.read(cx).state.show_reviewed));
+    press(cx, "tab");
+    check_ring(cx, "Tests and specs switch");
+}
+
+#[gpui::test]
 fn settings_scroll_and_confirm_only_on_activation(cx: &mut gpui::TestAppContext) {
     let repo = panels::comparison(2);
     let (_data, view, cx) = open_view(&repo, cx);

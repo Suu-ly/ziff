@@ -207,14 +207,20 @@ fn assert_preview_layout(cx: &mut VisualTestContext, zoom: crate::zoom::Zoom) {
     assert_eq!(first.left(), preview.left());
     assert_eq!(last.right(), preview.right());
     assert_eq!(second.left() - first.right(), zoom.px(2.));
-    let note = cx.debug_bounds("Note preview").unwrap();
-    let done = cx.debug_bounds("Done preview").unwrap();
-    let add = cx.debug_bounds("Note preview icon").unwrap();
-    let check = cx.debug_bounds("Done preview icon").unwrap();
     assert_eq!(label.left(), preview.left());
     assert_eq!(preview.top() - label.bottom(), zoom.px(6.));
     assert_eq!(preview.left() - popup.left(), zoom.px(16.));
     assert_eq!(popup.right() - preview.right(), zoom.px(16.));
+    assert_eq!(first.top() - preview.bottom(), zoom.px(12.));
+}
+
+fn assert_button_preview(cx: &mut VisualTestContext, zoom: crate::zoom::Zoom) {
+    assert!(cx.debug_bounds("Preview file tree").is_none());
+    let preview = cx.debug_bounds("Color preview").unwrap();
+    let note = cx.debug_bounds("Note preview").unwrap();
+    let done = cx.debug_bounds("Done preview").unwrap();
+    let add = cx.debug_bounds("Note preview icon").unwrap();
+    let check = cx.debug_bounds("Done preview icon").unwrap();
     assert_eq!(preview.size.height, zoom.px(60.));
     assert!(preview.left() < note.left() && done.right() < preview.right());
     assert_eq!(done.left() - note.right(), zoom.px(14.));
@@ -227,35 +233,61 @@ fn assert_preview_layout(cx: &mut VisualTestContext, zoom: crate::zoom::Zoom) {
     assert_eq!(check.top(), add.top());
 }
 
+fn assert_workspace_preview(cx: &mut VisualTestContext, zoom: crate::zoom::Zoom) {
+    assert!(cx.debug_bounds("Note preview").is_none());
+    assert!(cx.debug_bounds("Done preview").is_none());
+    let preview = cx.debug_bounds("Color preview").unwrap();
+    let tree = cx.debug_bounds("Preview file tree").unwrap();
+    let file = cx.debug_bounds("Preview file icon").unwrap();
+    let editor = cx.debug_bounds("Preview editor").unwrap();
+    assert_eq!(preview.size.height, zoom.px(80.));
+    assert_eq!(tree.intersect(&preview), tree);
+    assert_eq!(file.intersect(&tree), file);
+    assert_eq!(file.size, gpui::size(zoom.px(12.), zoom.px(12.)));
+    assert_eq!(tree.right(), editor.left());
+    assert_eq!(editor.intersect(&preview), editor);
+    assert_eq!(editor.size.height, zoom.px(3. * 18.));
+}
+
 #[gpui::test]
-fn button_samples_fit_and_leave_the_picker_in_control(cx: &mut gpui::TestAppContext) {
+fn previews_fit_and_leave_the_picker_in_control(cx: &mut gpui::TestAppContext) {
     let repo = panels::comparison(1);
-    let (_data, view, cx) = open_view(&repo, cx);
-    for (theme, steps) in [("GitHub Light", 0), ("GitHub Dark", 6)] {
-        let zoom = cx.update(|w, cx| {
-            view.update(cx, |v, cx| {
-                v.state.theme = theme.into();
-                v.set_theme(w, cx);
-                for _ in 0..steps {
-                    v.change_zoom(1, w, cx);
-                }
-                v.state.zoom
-            })
-        });
-        cx.simulate_resize(gpui::size(zoom.px(850.), zoom.px(540.)));
-        show_settings(&view, cx);
-        for setting in [Accent, Background] {
-            let trigger = match setting {
-                Accent => "Accent color Choose a swatch",
-                Background => "Background color Choose a swatch",
-            };
+    // Separate windows keep GPUI's retained debug bounds from mixing the previews.
+    for (setting, trigger) in [
+        (Accent, "Accent color Choose a swatch"),
+        (Background, "Background color Choose a swatch"),
+    ] {
+        let (_data, view, cx) = open_view(&repo, cx);
+        for (theme, steps) in [("GitHub Light", 0), ("GitHub Dark", 6)] {
+            let zoom = cx.update(|w, cx| {
+                view.update(cx, |v, cx| {
+                    v.state.theme = theme.into();
+                    v.set_theme(w, cx);
+                    for _ in 0..steps {
+                        v.change_zoom(1, w, cx);
+                    }
+                    v.state.zoom
+                })
+            });
+            cx.simulate_resize(gpui::size(zoom.px(850.), zoom.px(540.)));
+            show_settings(&view, cx);
             click(cx, trigger);
             advance_animation(cx, 150);
             let row = cx.debug_bounds(trigger).unwrap();
             let popup = cx.debug_bounds("Color picker").unwrap();
             assert_eq!((popup.left(), popup.right()), (row.left(), row.right()));
             assert_preview_layout(cx, zoom);
-            for sample in ["Note preview", "Done preview"] {
+            let samples = match setting {
+                Accent => {
+                    assert_button_preview(cx, zoom);
+                    ["Note preview", "Done preview"]
+                }
+                Background => {
+                    assert_workspace_preview(cx, zoom);
+                    ["Preview file icon", "Preview editor"]
+                }
+            };
+            for sample in samples {
                 click(cx, sample);
                 cx.update(|w, cx| {
                     let v = view.read(cx);
@@ -270,12 +302,16 @@ fn button_samples_fit_and_leave_the_picker_in_control(cx: &mut gpui::TestAppCont
             let live = cx.update(|_, cx| view.read(cx).colors);
             match setting {
                 Accent => assert_ne!(original.accent_fill, live.accent_fill),
-                Background => assert_ne!(original.panel, live.panel),
+                Background => {
+                    assert_ne!(original.panel, live.panel);
+                    assert_ne!(original.bg, live.bg);
+                }
             }
             cx.simulate_keystrokes("escape");
             cx.run_until_parked();
             let restored = cx.update(|_, cx| view.read(cx).colors);
             assert_eq!(restored.panel, original.panel);
+            assert_eq!(restored.bg, original.bg);
             assert_eq!(restored.accent_fill, original.accent_fill);
         }
     }

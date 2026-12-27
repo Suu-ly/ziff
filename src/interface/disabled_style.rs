@@ -29,7 +29,7 @@ mod tests {
             let palette = Palette::new(name, false);
             for p in [palette, palette.for_dialog()] {
                 let ink = Hsla::from(rgb(p.text));
-                let mut button = button_frame("disabled").map(filled(p));
+                let mut button = button_frame("disabled", p).map(filled(p));
                 assert_eq!(button.style().background, Some(ink.opacity(0.12).into()));
                 assert_eq!(
                     button.text_style().as_ref().unwrap().color,

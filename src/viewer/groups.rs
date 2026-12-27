@@ -15,6 +15,7 @@ pub(super) enum WriteMode {
 pub(super) struct GroupFilter {
     owners: Vec<usize>,
     active: usize,
+    pub(super) grouped: bool,
 }
 
 impl GroupFilter {
@@ -67,6 +68,7 @@ impl GroupView {
         GroupFilter {
             owners: data.membership(review),
             active,
+            grouped: !data.named.is_empty(),
         }
     }
 

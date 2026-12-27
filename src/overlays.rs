@@ -148,7 +148,7 @@ impl Viewer {
     }
 
     fn sync_tree_after_layout(
-        &self,
+        &mut self,
         cards: &[CardFrame],
         viewport: Bounds<Pixels>,
         w: &mut Window,
@@ -157,6 +157,9 @@ impl Viewer {
         let Some(file) = cards.first().map(|card| card.file) else {
             return;
         };
+        // The first frame after filtering can select a replacement file.
+        // Later scrolling in this same layout should follow the diff as usual.
+        let preserve_tree_scroll = self.filtered_layout.take() == Some(self.document_layout);
         if self.center_match.is_some() || self.active_file == Some(file) {
             return;
         }
@@ -179,15 +182,19 @@ impl Viewer {
         w.defer(cx, move |_, cx| {
             let _ = view.update(cx, |v, cx| {
                 let current = v.scroll.logical_scroll_top();
-                if v.document_layout == layout
-                    && v.center_match.is_none()
-                    && v.search_generation
+                if v.document_layout != layout
+                    || v.center_match.is_some()
+                    || v.search_generation
                         .load(std::sync::atomic::Ordering::Relaxed)
-                        == search
-                    && top.item_ix == current.item_ix
-                    && top.offset_in_item == current.offset_in_item
+                        != search
+                    || top.item_ix != current.item_ix
+                    || top.offset_in_item != current.offset_in_item
                 {
-                    v.follow_file(file, cx);
+                    return;
+                }
+                let changed = v.sync_active_file(file, cx);
+                if changed && !preserve_tree_scroll {
+                    v.reveal_in_tree(file);
                 }
             });
         });
@@ -485,35 +492,25 @@ fn prepaint_draft(
     cx: &mut App,
 ) -> Option<(AnyElement, Bounds<Pixels>)> {
     let (mut editor, frame, anchor) = view.update(cx, |v, cx| {
-        let file = v.visible_inline_draft()?.file();
-        let (_, note) = v.draft.as_ref()?;
+        let draft = v.inline_draft_layout(viewport.size.width)?;
         let inset = v.state.zoom.px(FLOATING_INSET);
-        let split = v.split_note(file, note);
-        let column = if split {
-            viewport.size.width / 2.
-        } else {
-            viewport.size.width
-        };
-        let left = viewport.left()
-            + if split && note.side == crate::store::Side::Source {
-                column
-            } else {
-                px(0.)
-            };
         let find_space = (v.find_height.get() + inset) * v.find_slide.value();
         let top =
             viewport.top() + v.state.zoom.px(crate::cards::HEADER_HEIGHT) + inset + find_space;
         let frame = Bounds::from_corners(
-            point(left + inset, top.min(viewport.bottom() - inset)),
-            point(left + column - inset, viewport.bottom() - inset),
+            point(
+                viewport.left() + draft.span.start,
+                top.min(viewport.bottom() - inset),
+            ),
+            point(viewport.left() + draft.span.end, viewport.bottom() - inset),
         );
         let editor = v
-            .composer(note, frame.size.height, cx)
+            .composer(draft.note, frame.size.height, cx)
             .w(frame.size.width)
             .into_any_element();
         let ix = v
             .draft_row
-            .unwrap_or_else(|| v.rows.partition_point(|r| r.file() < file));
+            .unwrap_or_else(|| v.rows.partition_point(|r| r.file() < draft.file));
         let anchor = v
             .scroll
             .bounds_for_item(ix)
@@ -539,6 +536,7 @@ fn prepaint_draft(
         .height;
     let y = anchor.clamp(frame.top(), (frame.bottom() - height).max(frame.top()));
     let bounds = Bounds::new(point(frame.left(), y), size(frame.size.width, height));
+    view.update(cx, |v, _| v.code_surface.protect_panel(bounds, frame, w));
     editor.prepaint_at(bounds.origin, w, cx);
     if !view.read(cx).files.enabled && view.read(cx).draft_height != height {
         let view = view.clone();

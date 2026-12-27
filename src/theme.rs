@@ -231,6 +231,8 @@ pub struct Palette {
     // Borders are derived from the editor and sidebar independently.
     pub border: u32,
     pub sidebar_border: u32,
+    // Resolved for the current window before building its controls.
+    pub border_width: gpui::Pixels,
     // Accent ink is contrast-adjusted for labels, icons and focus rings.
     pub accent: u32,
     pub accent_fill: u32,
@@ -536,6 +538,7 @@ impl Palette {
             code_dim: readable_ink(code_dim, dark, |_| bg),
             border: mix(bg, text, 19),
             sidebar_border: mix(panel, text, 19),
+            border_width: gpui::px(1.),
             accent,
             accent_fill,
             on_accent: contrasting_ink(accent_fill),
@@ -820,7 +823,7 @@ mod tests {
             ),
             (
                 "GitHub Light",
-                [0xe6e9ec, 0xeceff2, 0xf5f5f5, 0xffffff, 0xefefef, 0xf6f6f6],
+                [0xe6e9ec, 0xeceff2, 0xf5f5f5, 0xf6f6f6, 0xefefef, 0xf6f6f6],
             ),
             (
                 "Solarized Dark",
@@ -828,7 +831,7 @@ mod tests {
             ),
             (
                 "Solarized Light",
-                [0xe1dac6, 0xe6e0cc, 0xf5edd8, 0xfdf6e3, 0xf1e8d2, 0xf6eed9],
+                [0xe1dac6, 0xe6e0cc, 0xf5edd8, 0xf6eed9, 0xf1e8d2, 0xf6eed9],
             ),
         ] {
             let p = Palette::new(name, false);
@@ -849,6 +852,7 @@ mod tests {
 
     #[test]
     fn aliases_preserve_surface_and_control_colors() {
+        assert_eq!(dialog_backdrop(), gpui::black().opacity(0.32));
         for &name in THEMES {
             for background in choices() {
                 let p = Palette::with_colors(
@@ -948,7 +952,7 @@ mod tests {
         assert_eq!(light.filled_hover(FilledSurface::Dialog), 0xd6d9dc);
         assert_eq!(dark.filled_hover(FilledSurface::Dialog), 0x272c33);
         for (selected, resting, hovered) in
-            [(false, 0xefefef, 0xdadada), (true, 0xbccfe3, 0xadc4df)]
+            [(false, 0xefefef, 0xd1d2d2), (true, 0xbccfe3, 0xadc4df)]
         {
             let row = light.for_row(selected);
             assert_eq!(row.shortcut_background(selected), resting);
@@ -1057,7 +1061,7 @@ mod tests {
                     let menu = p.for_menu();
                     let dialog = p.for_dialog();
                     assert_ne!(p.gap_surface(), p.layer, "{name} {background:?}");
-                    assert_eq!(dialog.panel, if p.dark { p.header } else { p.bg });
+                    assert_eq!(dialog.panel, Surface::Dialog.color(p.bg, p.dark));
                     assert_eq!(menu.layer, Surface::Menu.color(p.bg, p.dark));
                     assert!(luminance(menu.layer) < luminance(dialog.panel));
                     for (palette, surface) in [(menu, menu.layer), (dialog, dialog.panel)] {

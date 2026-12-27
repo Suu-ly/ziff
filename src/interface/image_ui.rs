@@ -13,16 +13,11 @@ impl Viewer {
         let id = ("svg-toggle", file);
         let p = self.colors;
         if to_preview && !self.can_preview_svg(file) {
-            return button_frame(id)
+            return button_frame(id, p)
                 .size(dp(ICON_BUTTON_SIZE))
                 .map(disabled_style::block_parent)
                 .child(disabled_style::icon(glyph, p))
-                .tooltip(|w, cx| {
-                    gpui_component::tooltip::Tooltip::new(
-                        "Finish editing the note to preview this SVG",
-                    )
-                    .build(w, cx)
-                })
+                .tooltip(|w, cx| tooltip("Finish editing the note to preview this SVG", w, cx))
                 .into_any_element();
         }
         let button = icon_control(id, action, glyph, false, p);
@@ -184,7 +179,8 @@ impl Viewer {
                         .p_2()
                         .gap_1()
                         .when(name == "Source" && pair.target.is_some(), |s| {
-                            s.border_l_1().border_color(rgb(p.comparison_divider()))
+                            s.border_l(p.border_width)
+                                .border_color(rgb(p.comparison_divider()))
                         })
                         .child(label(name, p.dim).text_center())
                         .child(image),

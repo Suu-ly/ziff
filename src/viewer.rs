@@ -9,6 +9,7 @@ pub(crate) use groups::{GroupDialog, GroupView};
 mod highlighting;
 mod hover;
 mod loading;
+pub(crate) use loading::ReviewCounts;
 mod notes;
 mod recovery;
 mod refresh;
@@ -32,7 +33,7 @@ use gpui_component::{
     Theme, ThemeMode, VirtualListScrollHandle,
     input::{InputEvent, InputState},
 };
-pub(crate) use server_notices::{ServerMessage, ServerToast, ToastFrame, ToastKind};
+pub(crate) use server_notices::{ServerMessage, ServerToast, ToastFrame, ToastKind, ToastOrigin};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -61,6 +62,9 @@ pub const SUPPORT_WIDTH: f32 = 360.;
 pub const PANE_GAP: f32 = 12.;
 pub const RESIZE_HANDLE: f32 = 10.;
 pub const FLOATING_INSET: f32 = 4.;
+const MIN_SIDEBAR_WIDTH: f32 = 220.;
+const MIN_DOCUMENT_WIDTH: f32 = 416.;
+const DOCUMENT_SPACE: f32 = MIN_DOCUMENT_WIDTH + 2. * PANE_GAP;
 
 pub use crate::menus::*;
 pub(crate) use files::FileDestination;
@@ -141,6 +145,7 @@ pub struct ComparisonRequest {
     pub pins: git::RevisionPins,
     remote: git::ReviewRemote,
     pub trigger: LoadTrigger,
+    origin: ToastOrigin,
     fetch: Option<(RefSide, git::RemoteBranch)>,
 }
 
@@ -209,6 +214,9 @@ pub struct Viewer {
     pub(crate) language_servers:
         HashMap<crate::lsp::LanguageAdapter, Entity<crate::lsp::install::Installation>>,
     pub(crate) open_swatches: Option<ColorEdit>,
+    pub(crate) counts_open: bool,
+    pub(crate) counts_focus: FocusHandle,
+    pub(crate) counts_anchor: Rc<Cell<Bounds<Pixels>>>,
     pub color_pickers: [ColorPickerUi; 2],
     pub sidebar_slide: Slide,
     pub animation_switches: [Slide; 3],
@@ -231,6 +239,7 @@ pub struct Viewer {
     pub draft_height: Pixels,
     pub draft_row: Option<usize>,
     pub filter_scroll: ScrollHandle,
+    pub(crate) filter_switch_focus: [FocusHandle; crate::store::PRESETS.len() + 1],
     pub tree_edge: crate::motion::ScrollEdge,
     pub reviewed_slide: Slide,
     pub preset_slides: [Slide; crate::store::PRESETS.len()],
@@ -258,6 +267,7 @@ pub struct Viewer {
     pub copied: HashMap<Option<usize>, u64>,
     copy_sequence: u64,
     pub shown: Vec<usize>,
+    counts: ReviewCounts,
     pub reviewed: HashSet<usize>,
     pub(crate) check_started: HashMap<usize, Instant>,
     pub blame_cache: crate::blame::BlameCache,
@@ -285,6 +295,7 @@ pub struct Viewer {
     pub collapsed: HashSet<usize>,
     pub active_file: Option<usize>,
     pub(crate) document_layout: u64,
+    pub(crate) filtered_layout: Option<u64>,
     pub(crate) workspace_activation: u64,
     pub(crate) mounted_revision: u64,
     agent_instance: u128,
@@ -572,6 +583,17 @@ impl Viewer {
         subscriptions.push(
             cx.observe_window_appearance(window, |this: &mut Self, w, cx| this.set_theme(w, cx)),
         );
+        // Bounds observers also fire on window moves. Only a width change
+        // should override an explicit request to reopen the sidebar.
+        let mut width = window.viewport_size().width;
+        subscriptions.push(
+            cx.observe_window_bounds(window, move |v: &mut Self, w, cx| {
+                if width != w.viewport_size().width {
+                    width = w.viewport_size().width;
+                    v.fit_workspace_inputs(w, cx);
+                }
+            }),
+        );
         let font_focus = ChoiceFocus::vertical(code_fonts.len(), cx);
         let system_dark = ThemeMode::from(window.appearance()).is_dark();
         let colors = Palette::with_colors(&state.theme, system_dark, state.interface_colors);
@@ -638,6 +660,9 @@ impl Viewer {
             folder_counts_slide,
             recent_tabs_slide,
             open_swatches: None,
+            counts_open: false,
+            counts_focus: cx.focus_handle().tab_stop(true),
+            counts_anchor: Default::default(),
             color_pickers: std::array::from_fn(|_| ColorPickerUi {
                 bounds: Default::default(),
                 focus: cx.focus_handle().tab_stop(true),
@@ -660,6 +685,7 @@ impl Viewer {
             draft_height: px(0.),
             draft_row: None,
             filter_scroll: ScrollHandle::new(),
+            filter_switch_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             tree_edge: Default::default(),
             reviewed_slide,
             preset_slides,
@@ -694,6 +720,7 @@ impl Viewer {
             blame_cache: Default::default(),
             blame: None,
             shown: vec![],
+            counts: Default::default(),
             note_file: None,
             note_projection: None,
             draft_reveal: None,
@@ -717,6 +744,7 @@ impl Viewer {
             collapsed: HashSet::new(),
             active_file: None,
             document_layout: 0,
+            filtered_layout: None,
             workspace_activation: 0,
             mounted_revision: 0,
             agent_instance: std::time::SystemTime::now()
@@ -782,15 +810,15 @@ impl Viewer {
         };
         for warning in warnings {
             if this.storage.durable() {
-                this.warn(warning, cx);
+                this.warn_from(ToastOrigin::Background, warning, cx);
             } else {
-                this.toasts.error(&warning);
+                this.toasts.background_error(&warning);
             }
         }
         this.set_theme(window, cx);
         window.focus(&this.focus);
         if !this.state.repo.as_os_str().is_empty() {
-            this.reload(String::new(), String::new(), cx);
+            this.load_repository(String::new(), String::new(), ToastOrigin::Background, cx);
         }
         this
     }
@@ -953,7 +981,17 @@ impl Viewer {
         self.save();
     }
     pub(crate) fn report_error(&mut self, message: String) {
-        self.toasts.error(&message);
+        self.toasts.background_error(&message);
+        self.error = message;
+    }
+
+    fn action_error(&mut self, message: String, cx: &Context<Self>) {
+        self.toasts.show(
+            ToastKind::Error,
+            message.clone().into(),
+            ToastOrigin::UserAction,
+            cx.background_executor().now(),
+        );
         self.error = message;
     }
 
@@ -961,6 +999,7 @@ impl Viewer {
         self.toasts.show(
             ToastKind::Success,
             message.into(),
+            ToastOrigin::UserAction,
             cx.background_executor().now(),
         );
         cx.notify();
@@ -979,6 +1018,15 @@ impl Viewer {
         true
     }
     pub fn reload(&mut self, source: String, target: String, cx: &mut Context<Self>) {
+        self.load_repository(source, target, ToastOrigin::UserAction, cx);
+    }
+    fn load_repository(
+        &mut self,
+        source: String,
+        target: String,
+        origin: ToastOrigin,
+        cx: &mut Context<Self>,
+    ) {
         self.reload_revisions(
             ComparisonRequest {
                 source,
@@ -987,15 +1035,20 @@ impl Viewer {
                 remote: Default::default(),
                 fetch: None,
                 trigger: LoadTrigger::Repository,
+                origin,
             },
             cx,
         );
     }
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.refresh_with_budget(external::LOAD_TIMEOUT, cx);
+        self.refresh_with_budget(ToastOrigin::UserAction, external::LOAD_TIMEOUT, cx);
+    }
+    pub(crate) fn background_refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_with_budget(ToastOrigin::Background, external::LOAD_TIMEOUT, cx);
     }
     pub(crate) fn refresh_with_budget(
         &mut self,
+        origin: ToastOrigin,
         external_budget: Duration,
         cx: &mut Context<Self>,
     ) {
@@ -1010,7 +1063,7 @@ impl Viewer {
         self.note_revision += 1;
         self.branch_cache.invalidate();
         if let Some(session) = &self.session {
-            self.refresh_external(session.target.clone(), external_budget, cx);
+            self.refresh_external(session.target.clone(), origin, external_budget, cx);
             return;
         }
         self.reload_revisions(
@@ -1021,6 +1074,7 @@ impl Viewer {
                 remote: self.review.remote.clone(),
                 fetch: None,
                 trigger: LoadTrigger::Refresh,
+                origin,
             },
             cx,
         );
@@ -1084,6 +1138,7 @@ impl Viewer {
     }
 
     fn reload_revisions(&mut self, request: ComparisonRequest, cx: &mut Context<Self>) {
+        let origin = request.origin;
         if request.trigger == LoadTrigger::Repository {
             self.branch_cache = Default::default();
             self.opened_at = Instant::now();
@@ -1228,7 +1283,10 @@ impl Viewer {
                             this.refresh_file_picker(cx);
                         }
                         this.schedule_highlights(cx);
-                        this.report_error(format!("{e:#}"));
+                        match origin {
+                            ToastOrigin::UserAction => this.action_error(format!("{e:#}"), cx),
+                            ToastOrigin::Background => this.report_error(format!("{e:#}")),
+                        }
                         if !this.review.root.as_os_str().is_empty()
                             && this.state.repo != this.review.root
                         {
@@ -1403,13 +1461,16 @@ impl Viewer {
     fn apply_filter(&mut self, filter: Filter, change: FilterChange, cx: &mut Context<Self>) {
         self.reset_reveals();
         self.filter_incoming(&filter);
-        (self.shown, self.hidden_indentation) = loading::filtered_files(
+        let result = loading::filtered_files(
             &self.review,
             &self.reviewed,
             &self.state,
             &filter,
             &self.groups.filter,
         );
+        self.shown = result.shown;
+        self.hidden_indentation = result.hidden_indentation;
+        self.counts = result.counts;
         if !self.files.enabled {
             self.selected_diff = None;
             self.selection = None;
@@ -1435,6 +1496,7 @@ impl Viewer {
     }
 
     fn display_filtered(&mut self, change: FilterChange, cx: &mut Context<Self>) {
+        let preserve_tree_scroll = matches!(change, FilterChange::Preferences);
         self.sync_draft_reveal(change);
         if let Some(Anchor::Lines(file, first, last)) = self.visible_inline_draft() {
             self.reveal_original(file, first..last + 1);
@@ -1443,6 +1505,10 @@ impl Viewer {
         self.queue_highlights(cx);
         if !self.files.enabled {
             self.search(&self.ui.find.read(cx).value(), false, cx);
+        }
+        if preserve_tree_scroll {
+            self.tree.follow(None);
+            self.filtered_layout = Some(self.document_layout);
         }
         cx.notify()
     }
@@ -1478,10 +1544,9 @@ impl Viewer {
         self.tree.set_zoom(self.state.zoom);
         self.tree
             .update(&self.review.files, &self.shown, self.note_file);
-        self.tree.follow(self.active_file);
     }
 
-    fn reveal_in_tree(&mut self, fi: usize) {
+    pub(crate) fn reveal_in_tree(&mut self, fi: usize) {
         self.tree.reveal(fi, &self.review.files[fi].path);
     }
 
@@ -1489,13 +1554,14 @@ impl Viewer {
         self.note_file == Some(file) || self.shown.binary_search(&file).is_ok()
     }
 
-    pub fn follow_file(&mut self, file: usize, cx: &mut Context<Self>) {
-        if !self.files.enabled && self.active_file != Some(file) && self.displays_diff_file(file) {
-            self.active_file = Some(file);
-            self.schedule_highlights(cx);
-            self.reveal_in_tree(file);
-            cx.notify();
+    pub(crate) fn sync_active_file(&mut self, file: usize, cx: &mut Context<Self>) -> bool {
+        if self.files.enabled || self.active_file == Some(file) || !self.displays_diff_file(file) {
+            return false;
         }
+        self.active_file = Some(file);
+        self.schedule_highlights(cx);
+        cx.notify();
+        true
     }
     fn new_picker(&mut self, focus: Option<FocusHandle>) -> FilePicker {
         self.picker_session += 1;
@@ -2004,13 +2070,43 @@ impl Viewer {
         cx.notify()
     }
     pub fn clamp_sidebar(requested: Pixels, width: Pixels) -> Pixels {
-        requested.clamp(px(220.), (width - px(440.)).clamp(px(220.), px(540.)))
+        let minimum = px(MIN_SIDEBAR_WIDTH);
+        requested.clamp(
+            minimum,
+            (width - px(DOCUMENT_SPACE)).clamp(minimum, px(540.)),
+        )
     }
     pub fn sidebar_size(&self, width: Pixels) -> Pixels {
         Self::clamp_sidebar(
             px(self.state.sidebar_width),
             width / self.state.zoom.factor(),
         ) * self.state.zoom.factor()
+    }
+    pub(crate) fn sidebar_resizable(&self, width: Pixels) -> bool {
+        width > self.state.zoom.px(MIN_SIDEBAR_WIDTH + DOCUMENT_SPACE)
+    }
+    pub(crate) fn minimum_document_width(&self, width: Pixels) -> Pixels {
+        let zoom = self.state.zoom;
+        zoom.px(MIN_DOCUMENT_WIDTH)
+            .min((width - zoom.px(2. * PANE_GAP)).max(px(0.)))
+    }
+    pub(crate) fn space_beside_sidebar(&self, width: Pixels) -> Pixels {
+        width - self.sidebar_size(width) - self.state.zoom.px(2. * PANE_GAP)
+    }
+    fn fit_workspace_inputs(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar_slide.is_open() {
+            return;
+        }
+        let width = w.viewport_size().width;
+        let visible = self.space_beside_sidebar(width);
+        let find_clipped = self.find_open && visible < self.find_space_required(w);
+        let draft_clipped = !self.files.enabled
+            && self
+                .inline_draft_layout(visible.max(self.minimum_document_width(width)))
+                .is_some_and(|draft| draft.span.end > visible);
+        if find_clipped || draft_clipped {
+            self.toggle_sidebar(w, cx);
+        }
     }
     pub fn dock_panel(&self, w: &Window) -> bool {
         let width = w.viewport_size().width;
@@ -2051,6 +2147,7 @@ impl Viewer {
         }
         self.filter_content_height = None;
         self.selection_point.set(None);
+        self.fit_workspace_inputs(w, cx);
         self.rebuild();
         w.refresh();
         cx.notify();
@@ -2097,13 +2194,16 @@ impl Viewer {
         self.save();
         cx.notify();
     }
+    pub(crate) fn finish_sidebar_resize(&mut self) {
+        if self.resize_start.take().is_some() {
+            self.save();
+        }
+    }
     pub fn toggle_sidebar(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_slide.is_open() && self.sidebar_focus.contains_focused(w, cx) {
             w.focus(&self.focus);
         }
-        if self.resize_start.take().is_some() {
-            self.save();
-        }
+        self.finish_sidebar_resize();
         self.sidebar_slide
             .set_animated(!self.sidebar_slide.is_open(), self.state.animations.side);
         cx.notify();
@@ -2290,7 +2390,7 @@ impl Viewer {
                     }
                 }
                 Ok(Err(e)) => {
-                    this.report_error(e.to_string());
+                    this.action_error(e.to_string(), cx);
                     cx.notify()
                 }
                 _ => {}
@@ -2383,6 +2483,9 @@ impl Viewer {
         self.note_revision += 1;
         self.reveal_panel_edit = anchor.is_none().then_some(self.note_revision);
         self.draft = Some((index, note));
+        if self.inline_draft.is_some() {
+            self.fit_workspace_inputs(w, cx);
+        }
         self.selected_diff = None;
         self.selection = None;
         self.selection_drag = None;
@@ -2553,7 +2656,9 @@ impl Viewer {
                     Ok(crate::editor::Destination::Choose(choice)) => {
                         v.editor_warning = Some((choice, line))
                     }
-                    Err(e) => v.report_error(format!("Could not locate the reviewed file: {e:#}")),
+                    Err(e) => {
+                        v.action_error(format!("Could not locate the reviewed file: {e:#}"), cx)
+                    }
                 }
                 cx.notify();
             });
@@ -2595,7 +2700,7 @@ impl Viewer {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(()) => this.success(format!("Opened in {label}"), cx),
-                    Err(e) => this.report_error(format!("Open in {label}: {e:#}")),
+                    Err(e) => this.action_error(format!("Open in {label}: {e:#}"), cx),
                 }
                 cx.notify();
             });

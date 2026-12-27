@@ -365,7 +365,7 @@ impl Viewer {
                 match step {
                     external::Step::Ready(ready) => {
                         self.pending = None;
-                        self.install_external(*ready, false, w, cx);
+                        self.install_external(*ready, external::LoadReason::Agent, w, cx);
                     }
                     external::Step::Choose(choices) => {
                         let choices: Vec<_> = choices

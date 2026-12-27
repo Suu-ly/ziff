@@ -3,7 +3,6 @@ use crate::search::Flag;
 
 const EDITABLE_WIDTH: f32 = 64.;
 const FIELD_PADDING: f32 = 8.;
-const QUERY_BORDER: f32 = 1.;
 const QUERY_PADDING: f32 = 2.;
 const OPTIONS: [(&str, Flag); 3] = [
     ("Match Case", Flag::Case),
@@ -37,13 +36,29 @@ fn query_frame(p: Palette, focused: bool) -> Div {
         .min_h(dp(28.))
         .rounded(dp(14.))
         .bg(rgb(p.surface(Surface::INPUT)))
-        .border(dp(QUERY_BORDER))
+        .border(p.border_width)
         .border_color(rgb(p.input_border(focused)))
         .p(dp(QUERY_PADDING))
 }
 
 impl Viewer {
-    pub(super) fn minimum_find_width(&self, w: &Window) -> Pixels {
+    // Measure the full panels even during dismissal so Find never squeezes
+    // into the gap as a covering panel slides away.
+    pub(crate) fn panel_covers_find(&self, w: &Window) -> bool {
+        if !(self.panel_slide.is_open() || self.panel_slide.moving()) || self.dock_panel(w) {
+            return false;
+        }
+        let width = w.viewport_size().width;
+        let z = self.state.zoom;
+        let space = if self.sidebar_slide.is_open() || self.sidebar_slide.moving() {
+            self.space_beside_sidebar(width)
+        } else {
+            width - z.px(2. * PANE_GAP)
+        };
+        space - z.px(SUPPORT_WIDTH + PANE_GAP) < self.find_space_required(w)
+    }
+
+    pub(crate) fn find_space_required(&self, w: &Window) -> Pixels {
         // Reserve both navigation arrows before typing to avoid moving the
         // panel on the first keystroke. Measure enough digits for the last hit.
         let zoom = self.state.zoom;
@@ -60,8 +75,53 @@ impl Viewer {
             .width
             .ceil();
         let controls = OPTIONS_WIDTH + OPTION_SIZE + 2. * (GAP + PANEL_PADDING);
-        let query = FIELD_WIDTH + 2. * (QUERY_BORDER + QUERY_PADDING + ARROW_SIZE + GAP);
-        zoom.px(controls + query) + counter.max(zoom.px(64.))
+        let query = FIELD_WIDTH + 2. * (QUERY_PADDING + ARROW_SIZE + GAP);
+        zoom.px(controls + query + 2. * FLOATING_INSET)
+            + border_width(w) * 2.
+            + counter.max(zoom.px(64.))
+    }
+
+    pub(super) fn find_overlay(&self, w: &Window, cx: &Context<Self>) -> impl IntoElement + Styled {
+        let zoom = self.state.zoom;
+        let slide = self.find_slide.value();
+        let view = cx.entity();
+        let panel = self.floating_find(w, cx);
+        canvas(
+            move |area, w, cx| {
+                let inset = zoom.px(FLOATING_INSET);
+                let frame = area.inset(inset);
+                let width = frame.size.width.min(zoom.px(500.)).max(px(0.));
+                let mut panel = panel.w(width).into_any_element();
+                let extent = panel.layout_as_root(
+                    size(AvailableSpace::Definite(width), AvailableSpace::MinContent),
+                    w,
+                    cx,
+                );
+                let y = frame.top() - (extent.height + inset) * (1. - slide);
+                let origin = point(frame.right() - extent.width, y);
+                let visible = Bounds::new(origin, extent).intersect(&frame);
+                view.update(cx, |v, cx| {
+                    if v.find_height.replace(extent.height) != extent.height {
+                        w.request_animation_frame();
+                        cx.notify();
+                    }
+                    v.code_surface.protect_panel(visible, frame, w);
+                });
+                let mask = ContentMask { bounds: frame };
+                w.with_content_mask(Some(mask.clone()), |w| panel.prepaint_at(origin, w, cx));
+                (panel, visible, mask)
+            },
+            move |_, (mut panel, visible, mask), w, cx| {
+                // Only the content slides under the header. Cast the shadow
+                // from the visible portion, outside the slide's clipping mask.
+                if !visible.is_empty() {
+                    let radius = zoom.px(20.).min(visible.size.height * 0.5);
+                    w.paint_shadows(visible, radius.into(), &Elevation::Floating.shadows(zoom));
+                }
+                w.with_content_mask(Some(mask), |w| panel.paint(w, cx));
+            },
+        )
+        .absolute()
     }
 
     pub(super) fn floating_find(&self, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
@@ -101,9 +161,7 @@ impl Viewer {
                             })
                             .debug_selector(move || title.into())
                             .child(glyph)
-                            .tooltip(move |w, cx| {
-                                gpui_component::tooltip::Tooltip::new(title).build(w, cx)
-                            })
+                            .tooltip(move |w, cx| tooltip(title, w, cx))
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 v.search_options.toggle(flag);
                                 v.choices.toggle(title, v.search_options.enabled(flag));
@@ -181,7 +239,6 @@ impl Viewer {
             .occlude()
             .rounded(dp(20.))
             .bg(rgb(p.surface(Surface::FLOATING_FIND)))
-            .shadow(Elevation::Menu.shadows(self.state.zoom))
             .capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" && v.dismiss_find(w, cx) {
                     w.prevent_default();

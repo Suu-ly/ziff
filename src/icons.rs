@@ -64,6 +64,7 @@ tabler_icons! {
     Filters => ("filter", 16),
     Notes => ("notes", 16),
     Settings => ("settings", 16),
+    InfoCircle => ("info-circle", 12),
     Split => ("layout-columns", 16),
     Find => ("search", 16),
     LetterCase => ("letter-case", 16),

@@ -6,6 +6,20 @@ use std::{cell::Cell, rc::Rc};
 const DISMISS_SIZE: f32 = 20.;
 const HOVER_RADIUS: f32 = 12.;
 
+fn flash_background(severity: Severity, p: Palette, intensity: f32) -> u32 {
+    let tint = match severity {
+        Severity::Success => p.success(),
+        Severity::Error => p.error(),
+        Severity::Warning if p.dark => 0xffb15a,
+        Severity::Warning => 0xffae39,
+    };
+    theme::mix(
+        p.surface(Surface::Dialog),
+        tint,
+        (22. * intensity).round() as u32,
+    )
+}
+
 #[derive(Clone, Copy)]
 enum ToastTarget {
     Review(usize),
@@ -27,7 +41,7 @@ impl ToastAction {
         if exiting {
             // Keep the same geometry without any focus or pointer handlers.
             let color = p.control_text(false);
-            return button_body(button_frame(label), label.into(), color, cx);
+            return button_body(button_frame(label, p), label.into(), color, cx);
         }
         button(id, label, false, p, cx, move |v, w, cx| match self {
             Self::Settings(adapter) => v.reveal_server(adapter, w, cx),
@@ -43,9 +57,7 @@ impl ToastTarget {
                 Self::Review(id) => format!("Dismiss toast {id}"),
                 Self::Server(_) => "Dismiss server toast".into(),
             })
-            .tooltip(|w, cx| {
-                gpui_component::tooltip::Tooltip::new("Dismiss notification").build(w, cx)
-            })
+            .tooltip(|w, cx| tooltip("Dismiss notification", w, cx))
             .absolute()
             .right_0()
             .top(dp((18. - DISMISS_SIZE) / 2.))
@@ -257,7 +269,7 @@ impl Viewer {
             .overflow_hidden()
             .rounded(dp(HOVER_RADIUS))
             .bg(rgb(p.bg))
-            .border(px(entrance.scale))
+            .border(self.colors.border_width * entrance.scale)
             .border_color(rgb(p.border))
             .text_color(rgb(p.text))
             .shadow(Elevation::Menu.shadows(self.state.zoom))
@@ -339,10 +351,7 @@ impl Viewer {
                                         choice.text,
                                         w,
                                     ))
-                                    .tooltip(move |w, cx| {
-                                        gpui_component::tooltip::Tooltip::new(title.clone())
-                                            .build(w, cx)
-                                    })
+                                    .tooltip(move |w, cx| tooltip(title.clone(), w, cx))
                                     .on_click(cx.listener(move |v, _, w, cx| {
                                         if v.hover.generation == generation
                                             && v.definition_choices().and_then(|items| items.get(i))
@@ -424,6 +433,9 @@ impl Viewer {
         };
         let card = self
             .feedback_card(p)
+            .when_some(frame.flash, |card, intensity| {
+                card.bg(rgb(flash_background(severity, p, intensity)))
+            })
             .debug_selector(move || format!("{} toast {id}", severity.name()))
             .child(body);
         target.card(card, frame.exiting, cx)
@@ -665,10 +677,7 @@ impl Viewer {
                 .debug_selector(|| selector("Language server version")),
             )
             .id(("server-details", adapter as usize))
-            .tooltip(move |w, cx| {
-                gpui_component::tooltip::Tooltip::new(format!("{} · {detail}", adapter.id()))
-                    .build(w, cx)
-            });
+            .tooltip(move |w, cx| tooltip(format!("{} · {detail}", adapter.id()), w, cx));
         let removing = matches!(
             install.status,
             Status::Ready(_) | Status::Checking | Status::Installing(_)
@@ -754,6 +763,46 @@ mod tests {
         fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             self.0.update(cx, |v, cx| v.language_server_settings(w, cx))
         }
+    }
+
+    #[gpui::test]
+    fn toast_flash_matches_the_message_and_theme(cx: &mut TestAppContext) {
+        use crate::theme::{Palette, mix};
+        use crate::viewer::{ToastFrame, ToastKind};
+
+        let data = tempfile::tempdir().unwrap();
+        cx.update(gpui_component::init);
+        let cx = cx.add_empty_window();
+        let view = cx.update(|w, cx| cx.new(|cx| Viewer::new(data.path().into(), w, cx)));
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                for theme in ["GitHub Light", "GitHub Dark", "Solarized Dark"] {
+                    let p = Palette::new(theme, false).for_dialog();
+                    let amber = if p.dark { 0xffb15a } else { 0xffae39 };
+                    for (kind, tint) in [
+                        (ToastKind::Warning, amber),
+                        (ToastKind::Definition, amber),
+                        (ToastKind::Success, p.success()),
+                        (ToastKind::Error, p.error()),
+                    ] {
+                        let frame = ToastFrame {
+                            kind,
+                            id: 1,
+                            message: "Test".into(),
+                            flash: Some(1.),
+                            progress: 1.,
+                            exiting: false,
+                        };
+                        let mut card = v.toast_card(frame, p, cx);
+                        assert_eq!(
+                            card.style().background,
+                            Some(gpui::rgb(mix(p.panel, tint, 22)).into()),
+                            "{theme} {kind:?}",
+                        );
+                    }
+                }
+            })
+        });
     }
 
     #[gpui::test]

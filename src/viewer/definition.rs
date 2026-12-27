@@ -273,6 +273,7 @@ impl Viewer {
             }
             Some([only]) => self.open_definition(only.clone(), w, cx),
             Some(_) => {
+                self.toasts.clear_definition();
                 self.hover.link.feedback = None;
                 cx.notify();
             }
@@ -334,6 +335,7 @@ impl Viewer {
         self.toasts.show(
             ToastKind::Definition,
             message.into(),
+            ToastOrigin::UserAction,
             cx.background_executor().now(),
         );
         cx.notify();
@@ -412,7 +414,7 @@ impl Viewer {
         });
         let feedback = self.hover.link.feedback.take();
         self.hover.reset();
-        self.cancel_definition();
+        self.definition_jump = None;
         if self.indexed(&revision)
             && let Some(doc) = self.loaded_document(&target)
         {
@@ -514,6 +516,7 @@ impl Viewer {
     }
 
     fn select_definition(&mut self, dest: Destination, w: &mut Window, cx: &mut Context<Self>) {
+        self.toasts.clear_definition();
         let Destination { line, bytes } = dest;
         let pos = Pos {
             file: 0,

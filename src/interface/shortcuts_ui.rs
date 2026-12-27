@@ -32,7 +32,10 @@ impl Viewer {
                 cx,
                 |v, _, cx| v.apply_shortcuts(Default::default(), cx),
             ))
-            .child(scroll_separator(&panel.edge, panel.scroll.clone(), p.border).bottom_0());
+            .child(
+                scroll_separator(&panel.edge, panel.scroll.clone(), p.border, p.border_width)
+                    .bottom_0(),
+            );
         let commands = column()
             .id("shortcut-list")
             .min_h_0()
@@ -119,7 +122,7 @@ impl Viewer {
             .flex_shrink_0()
             .rounded_full()
             .justify_center()
-            .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Clear shortcut").build(w, cx))
+            .tooltip(|w, cx| tooltip("Clear shortcut", w, cx))
             .when(!bound, |s| {
                 s.map(disabled_style::block_parent)
                     .child(disabled_style::icon(Symbol::Eraser, p))

@@ -42,3 +42,30 @@ impl Zoom {
 pub fn dp(points: f32) -> Rems {
     rems(points / 16.)
 }
+
+// CSS snaps a positive border down to an integral number of device pixels,
+// but never lets it disappear. GPUI expects the result in logical points.
+fn snapped_border(zoom: f32, scale: f32) -> Pixels {
+    px((zoom * scale).floor().max(1.) / scale)
+}
+
+pub(crate) fn border_width(window: &gpui::Window) -> Pixels {
+    snapped_border(f32::from(window.rem_size()) / 16., window.scale_factor())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_borders_at_every_zoom_level() {
+        for (level, retina) in Zoom::LEVELS.into_iter().zip([1, 1, 2, 2, 2, 2, 3, 3, 4]) {
+            let zoom = Zoom(level).factor();
+            assert_eq!(
+                snapped_border(zoom, 1.),
+                px(if level == 200 { 2. } else { 1. })
+            );
+            assert_eq!(snapped_border(zoom, 2.), px(retina as f32 / 2.));
+        }
+    }
+}

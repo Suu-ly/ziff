@@ -235,17 +235,104 @@ fn workspace_slide_crosses_the_divider_without_moving_its_hit_target(
     assert_eq!(cx.debug_bounds("Resize sidebar").unwrap(), moved);
     advance_animation(cx, WORKSPACE_MS);
 
+    // Narrowing the window mid-drag must release the grip without losing
+    // the preferred width. GPUI can retain stale bounds for a removed handle.
+    cx.simulate_mouse_down(moved.center(), MouseButton::Left, Default::default());
+    assert!(cx.update(|_, cx| view.read(cx).resize_start.is_some()));
     cx.simulate_resize(size(px(620.), px(700.)));
     cx.run_until_parked();
-    let overlay_divider = cx.debug_bounds("Resize sidebar").unwrap();
+    assert!(cx.update(|_, cx| view.read(cx).resize_start.is_none()));
+    cx.simulate_mouse_up(moved.center(), MouseButton::Left, Default::default());
     let diff = cx.debug_bounds("Diff pane").unwrap();
-    assert!(diff.left() < overlay_divider.left());
+    assert_eq!(diff.left(), px(232.));
+    assert_eq!(diff.size.width, px(416.));
+    assert_eq!(
+        cx.debug_bounds("Document viewport").unwrap().right(),
+        px(608.)
+    );
+    assert!(cx.debug_bounds("sidebar-0").unwrap().right() < diff.left());
+    let old_grip = point(px(227.), diff.center().y);
+    cx.simulate_mouse_down(old_grip, MouseButton::Left, Default::default());
+    assert!(cx.update(|_, cx| view.read(cx).resize_start.is_none()));
+    cx.simulate_mouse_up(old_grip, MouseButton::Left, Default::default());
     cx.simulate_keystrokes("cmd-d");
     advance_animation(cx, 25);
-    assert_eq!(cx.debug_bounds("Resize sidebar").unwrap(), overlay_divider);
     assert_eq!(cx.debug_bounds("File pane").unwrap().size, diff.size);
     advance_animation(cx, WORKSPACE_MS - 25);
     assert_eq!(cx.debug_bounds("File pane").unwrap(), diff);
+    assert!(cx.debug_bounds("tracked-0").unwrap().right() < diff.left());
+    cx.simulate_resize(size(px(1220.), px(900.)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.debug_bounds("Resize sidebar").unwrap().left(),
+        moved.left()
+    );
+    assert_eq!(
+        cx.update(|_, cx| px(view.read(cx).state.sidebar_width)),
+        initial_width + px(20.)
+    );
+}
+
+#[gpui::test]
+fn narrow_documents_keep_their_width_and_visible_scrollbars(cx: &mut gpui::TestAppContext) {
+    use gpui::{MouseButton, point};
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.state.animations.side = false;
+            v.state.animations.workspace = false;
+            for _ in 0..6 {
+                v.change_zoom(1, w, cx);
+            }
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(850.), px(900.)));
+    cx.run_until_parked();
+    for (files, pane) in [(false, "Diff pane"), (true, "File pane")] {
+        if files {
+            cx.simulate_keystrokes("cmd-d");
+            cx.run_until_parked();
+            click(cx, "tracked-0", false);
+        }
+        let doc = cx.debug_bounds(pane).unwrap();
+        let viewport = cx.debug_bounds("Document viewport").unwrap();
+        assert_eq!(doc.left(), px(464.));
+        assert_eq!(doc.size.width, px(802.));
+        assert_eq!(viewport.right(), px(826.));
+        assert!(doc.right() > px(850.));
+        if files {
+            // Move off the first line to show the thumb, then drag it
+            // at the right edge of the visible part of the source file.
+            let scroll = cx.update(|_, cx| view.read(cx).document_scroll().clone());
+            scroll.scroll_by(px(40.));
+            advance_animation(cx, 16);
+            let list = scroll.viewport_bounds();
+            let start = point(viewport.right() - px(8.), list.top() + px(24.));
+            let end = point(start.x, list.bottom() - px(12.));
+            cx.simulate_mouse_move(start, None, Default::default());
+            cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+            cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            assert!(scroll.logical_scroll_top().item_ix > 10);
+        } else {
+            assert_eq!(
+                cx.debug_bounds("Diff gutter").unwrap().left(),
+                viewport.right()
+            );
+        }
+        cx.simulate_keystrokes("cmd-b");
+        cx.run_until_parked();
+        let centered = cx.debug_bounds(pane).unwrap();
+        assert_eq!(centered.size, doc.size);
+        assert_eq!(centered.left(), px(24.));
+        assert_eq!(centered.right(), px(826.));
+        cx.simulate_keystrokes("cmd-b");
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds(pane).unwrap(), doc);
+    }
 }
 
 #[gpui::test]
@@ -1860,7 +1947,32 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("Definition notice").is_some());
-    cx.executor().advance_clock(Duration::from_millis(4100));
+    // A real retry used to delete the visible warning before resolving the token.
+    advance_animation(cx, 1500);
+    let initial = cx.debug_bounds("Definition notice").unwrap();
+    let ids = cx.update(|_, cx| view.read(cx).toasts.ids());
+    let flash =
+        |cx: &mut VisualTestContext| toast_flashes(&view, cx).first().map(|&(_, value)| value);
+    assert_eq!(flash(cx), None);
+    cx.simulate_click(at, command);
+    let until = Instant::now() + Duration::from_secs(4);
+    loop {
+        cx.run_until_parked();
+        if flash(cx).is_some() {
+            break;
+        }
+        assert!(Instant::now() < until, "no flash on repeated command-click");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    advance_animation(cx, 54);
+    assert!((flash(cx).unwrap() - 1.).abs() < 0.001);
+    assert_eq!(cx.debug_bounds("Definition notice").unwrap(), initial);
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), ids);
+    advance_animation(cx, 246);
+    assert_eq!(flash(cx), None);
+    advance_animation(cx, 2699);
+    assert!(cx.update(|_, cx| view.read(cx).toasts.definition().is_some()));
+    cx.executor().advance_clock(Duration::from_millis(1));
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).toasts.definition().is_none()));
     assert!(cx.debug_bounds("File attribution").is_some());

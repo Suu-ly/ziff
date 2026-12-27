@@ -41,6 +41,79 @@ pub(super) fn show_notes(view: &Entity<Viewer>, cx: &mut VisualTestContext, comm
 }
 
 #[gpui::test]
+fn sidebar_checks_the_active_draft_column_on_open_resize_and_zoom(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(1120.), px(900.)));
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.state.animations.side = false;
+            for _ in 0..6 {
+                v.change_zoom(1, w, cx);
+            }
+        })
+    });
+    let start = |cx: &mut VisualTestContext, side| {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                let line = v.review.files[0]
+                    .lines
+                    .iter()
+                    .position(|line| match side {
+                        Side::Base => line.old == Some(1),
+                        Side::Source => line.new == Some(1),
+                    })
+                    .unwrap();
+                let from = Pos {
+                    file: 0,
+                    side,
+                    line,
+                    byte: 0,
+                };
+                v.begin_range_note((from, Pos { byte: 1, ..from }), w, cx);
+            })
+        });
+        cx.run_until_parked();
+    };
+    let check = |cx: &mut VisualTestContext, open, text: &str| {
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.sidebar_slide.is_open(), open);
+            assert!(v.ui.note.read(cx).focus_handle(cx).is_focused(w));
+            assert_eq!(v.ui.note.read(cx).value().as_str(), text);
+        });
+        let viewport = cx.debug_bounds("Document viewport").unwrap();
+        let draft = cx.debug_bounds("Diff note editor").unwrap();
+        assert!(
+            draft.right() <= viewport.right(),
+            "{draft:?} outside {viewport:?}"
+        );
+    };
+
+    // The left column still fits, even though the right one extends offscreen.
+    start(cx, Side::Base);
+    cx.simulate_input("left");
+    check(cx, true, "left");
+    cx.simulate_resize(size(px(850.), px(900.)));
+    check(cx, false, "left");
+    cx.simulate_keystrokes("escape cmd-b");
+    cx.simulate_resize(size(px(1120.), px(900.)));
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).sidebar_slide.is_open()));
+    start(cx, Side::Source);
+    check(cx, false, "");
+
+    cx.simulate_keystrokes("escape cmd-0 cmd-b");
+    cx.run_until_parked();
+    cx.update(|w, cx| view.update(cx, |v, cx| v.begin_file_note(0, w, cx)));
+    cx.simulate_input("whole file");
+    check(cx, true, "whole file");
+    cx.simulate_keystrokes("cmd-= cmd-= cmd-= cmd-= cmd-=");
+    check(cx, false, "whole file");
+}
+
+#[gpui::test]
 fn panel_edit_only_scrolls_to_reveal_clipped_fields(cx: &mut gpui::TestAppContext) {
     use gpui::Focusable;
 
@@ -1496,7 +1569,17 @@ fn stacked_range_notes_keep_one_scaled_gap_while_editing(cx: &mut gpui::TestAppC
         assert!((editor.left() - first.left()).abs() <= px(1.));
         assert!((editor.right() - first.right()).abs() <= px(1.));
         assert!((editor.top() - first.bottom() - gap).abs() <= px(1.));
+        let left = gpui::point(editor.left() - gap / 2., editor.center().y);
+        let right = gpui::point(editor.right() + gap / 2., editor.center().y);
+        cx.update(|_, cx| {
+            let surface = &view.read(cx).code_surface;
+            assert!(surface.covered_at(left) && surface.covered_at(right));
+        });
         cx.update(|w, cx| view.update(cx, |v, cx| v.cancel_note(w, cx)));
         cx.run_until_parked();
+        cx.update(|_, cx| {
+            let surface = &view.read(cx).code_surface;
+            assert!(!surface.covered_at(left) && !surface.covered_at(right));
+        });
     }
 }

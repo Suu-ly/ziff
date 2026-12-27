@@ -1,5 +1,14 @@
 # Ziff changelog
 
+## 3.0.0 — 2026-12-27
+
+- Click the additions and deletions in the header to compare file and line counts across the whole review, the filtered results and the active group.
+- Ziff starts installed language servers earlier, including in file previews. If a ⌘-click takes longer than 150 ms, you can follow the definition lookup in the lower-left corner or press Escape to cancel it.
+- In narrow windows, the sidebar moves out of the way when it would cover Find or an inline note draft. Your text and focus stay in place. Press ⌘F to bring Find back into view when Settings or Notes covers it.
+- When an action repeats the same message, the notification flashes in place and restarts its timer if it has one. Background updates never trigger a flash. You can turn off flashes in **Settings → Animations → Floating panels**.
+- Preview background colors on a sample file tree and syntax-highlighted code in Settings. The macOS window buttons now follow the top row when the window resizes.
+- Integration authors should pass the current palette as the second argument to `integration::button_frame(id, palette)` when upgrading to 3.0.
+
 ## 2.0.2 — 2026-12-25
 
 - Choose **Add note** in a diff header to comment on the whole file. You can save multiple notes above the first line. Switching between SVG preview and source keeps your draft.
