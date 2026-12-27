@@ -2,6 +2,7 @@
 mod adapter;
 pub mod install;
 mod packages;
+mod progress;
 mod protocol;
 mod sessions;
 #[cfg(test)]
@@ -9,6 +10,7 @@ pub(crate) mod tests;
 mod workspace;
 pub use adapter::LanguageAdapter;
 use anyhow::Result;
+pub use progress::DefinitionProgress;
 pub use sessions::ServerRegistry;
 use std::{
     path::PathBuf,
@@ -140,7 +142,12 @@ pub trait HoverService {
     fn hover(&mut self, tools: &Tools, symbol: Symbol) -> Reply<HoverContent>;
 }
 pub trait DefinitionService {
-    fn definitions(&mut self, tools: &Tools, symbol: Symbol) -> Reply<Vec<Definition>>;
+    fn definitions(&mut self, tools: &Tools, symbol: Symbol) -> DefinitionRequest;
+}
+
+pub struct DefinitionRequest {
+    pub reply: Reply<Vec<Definition>>,
+    pub progress: DefinitionProgress,
 }
 
 impl DocumentKey {

@@ -1523,6 +1523,136 @@ fn source_tree_reads_links_and_submodules_without_following_them() {
 }
 
 #[gpui::test]
+fn slow_command_click_shows_only_the_current_lookup_in_both_views(cx: &mut gpui::TestAppContext) {
+    use crate::lsp::{
+        LanguageAdapter::TypeScript,
+        install::Status,
+        tests::{mock_server, wait_for},
+    };
+    use std::time::{Duration, Instant};
+    let repo = repository();
+    fs::write(repo.path().join("pending.ts"), "first second\n").unwrap();
+    fs::write(repo.path().join("main.ts"), "const a = 1;").unwrap();
+    commit(repo.path(), "base");
+    run(repo.path(), &["switch", "-qc", "topic"]);
+    fs::write(repo.path().join("indexing.ts"), "first second\n").unwrap();
+    commit(repo.path(), "topic");
+    let (data, view, cx) = open_view(&repo, cx);
+    let log = data.path().join("mock-server.log");
+    let tools = mock_server(data.path());
+    cx.update(|_, cx| {
+        view.read(cx).language_servers[&TypeScript]
+            .clone()
+            .update(cx, |s, cx| {
+                s.status = Status::Ready(tools);
+                cx.notify();
+            });
+        view.update(cx, |v, cx| {
+            v.review.source_worktree = None;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let command = Modifiers {
+        platform: true,
+        ..Default::default()
+    };
+    let at = |cx: &mut VisualTestContext, x| {
+        let line = cx.debug_bounds("code-0-0-source").unwrap();
+        gpui::point(line.left() + px(x), line.center().y)
+    };
+    let message =
+        |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).definition_message(cx));
+    let ids = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).toasts.ids());
+    let check_toast = |cx: &mut VisualTestContext| {
+        let active = ids(cx);
+        assert_eq!(active.len(), 1);
+        advance_animation(cx, 300);
+        assert_eq!(ids(cx), active);
+        let toast = cx.debug_bounds("Definition progress toast").unwrap();
+        let (height, inset) =
+            cx.update(|w, cx| (w.viewport_size().height, view.read(cx).state.zoom.px(16.)));
+        assert!((toast.left() - inset).abs() <= px(1.));
+        assert!((height - toast.bottom() - inset).abs() <= px(1.));
+        assert!(toast.contains(&cx.debug_bounds("Spinner").unwrap().center()));
+    };
+    // The dispatcher and protocol reader run on real threads. Wait for them
+    // without advancing the simulated click timer beyond its boundary.
+    let expect_progress = |cx: &mut VisualTestContext, expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while message(cx).as_deref() != Some(expected) {
+            assert!(
+                Instant::now() < deadline,
+                "Expected {expected}, got {:?}",
+                message(cx)
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let first = at(cx, 3.);
+    cx.simulate_mouse_move(first, None, command);
+    cx.run_until_parked();
+    wait_for(&log, "progress sent");
+    wait_for(&log, "textDocument/definition");
+    advance_animation(cx, 200);
+    assert_eq!(message(cx), None);
+    assert!(ids(cx).is_empty());
+    cx.simulate_click(first, command);
+    advance_animation(cx, 149);
+    assert_eq!(message(cx), None);
+    assert!(ids(cx).is_empty());
+    advance_animation(cx, 1);
+    expect_progress(cx, "Indexing (42%)");
+    check_toast(cx);
+    assert_eq!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .matches("textDocument/definition")
+            .count(),
+        1
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(message(cx), None);
+    assert!(ids(cx).is_empty());
+    wait_for(&log, "$/cancelRequest");
+
+    cx.simulate_keystrokes("cmd-d");
+    advance_animation(cx, WORKSPACE_MS);
+    // Single click opens a preview. No clock advance is needed for didOpen.
+    click(cx, "tracked-2", false);
+    wait_for(&log, "opened pending.ts");
+    assert_eq!(message(cx), None);
+    let first = at(cx, 3.);
+    cx.simulate_click(first, command);
+    cx.run_until_parked();
+    advance_animation(cx, 150);
+    expect_progress(cx, "Finding definition…");
+    check_toast(cx);
+    // Progress outlives ordinary timed notices. Closing it leaves the lookup running.
+    advance_animation(cx, 8500);
+    assert_eq!(ids(cx), [2]);
+    click(cx, "Dismiss toast 2", false);
+    advance_animation(cx, 350);
+    advance_animation(cx, 100);
+    assert!(ids(cx).is_empty());
+    assert_eq!(message(cx).as_deref(), Some("Finding definition…"));
+    let second = at(cx, 50.);
+    cx.simulate_click(second, command);
+    cx.run_until_parked();
+    assert_eq!(message(cx), None);
+    advance_animation(cx, 150);
+    expect_progress(cx, "Finding definition…");
+    check_toast(cx);
+    click(cx, "tracked-1", true);
+    wait_for(&log, "opened main.ts");
+    assert_eq!(message(cx), None);
+    assert!(ids(cx).is_empty());
+    advance_animation(cx, 200);
+    assert_eq!(message(cx), None);
+}
+
+#[gpui::test]
 fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
     use crate::lsp::{LanguageAdapter, install::Status};
     use std::time::{Duration, Instant};
@@ -1987,6 +2117,19 @@ fn visible_source_falls_back_and_debounces_scroll_changes(cx: &mut gpui::TestApp
     let records = fs::read_to_string(&log).unwrap();
     assert!(!records.contains("opened c.ts"));
     assert_eq!(records.matches("initialize\n").count(), 1);
+
+    // Open the same file while its diff warm-up is still waiting. The
+    // installed server should receive didOpen without another clock advance.
+    cx.update(|_, cx| view.update(cx, |v, cx| v.jump(2, None, cx)));
+    cx.run_until_parked();
+    advance(cx, 60);
+    let destination = crate::viewer::FileDestination {
+        path: "c.ts".into(),
+        line: None,
+    };
+    cx.update(|w, cx| view.update(cx, |v, cx| v.open_in_file_view(destination, w, cx)));
+    cx.run_until_parked();
+    wait_for(&log, "opened c.ts");
 }
 
 #[gpui::test]

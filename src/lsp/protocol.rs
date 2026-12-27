@@ -1,4 +1,4 @@
-use super::{LanguageAdapter, Tools};
+use super::{LanguageAdapter, Tools, progress::ServerProgress};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -26,15 +26,27 @@ pub struct LspClient {
     hover_requests: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+pub(super) struct Launch<'a> {
+    pub tools: &'a Tools,
+    pub root: &'a Path,
+    pub stopped: &'a AtomicBool,
+    pub progress: ServerProgress,
+}
+
 // IDs 1 and 0 are reserved for the initialize/shutdown handshake. All other
 // replies go to the owning session, where they can complete in any order.
 impl LspClient {
-    pub fn start(
-        tools: &Tools,
-        root: &Path,
-        stopped: &AtomicBool,
+    pub(super) fn start(
+        launch: Launch<'_>,
         deliver: impl Fn(Option<Value>) + Send + 'static,
     ) -> Result<Self> {
+        let Launch {
+            tools,
+            root,
+            stopped,
+            progress,
+        } = launch;
+        progress.starting(tools.adapter);
         let uri = Url::from_directory_path(root)
             .map_err(|_| anyhow::anyhow!("Invalid workspace path"))?;
         let folders = json!([{"uri":uri.as_str(),"name":"Review"}]);
@@ -65,8 +77,10 @@ impl LspClient {
         thread::spawn(move || {
             let mut reader = BufReader::new(output);
             while let Ok(message) = read_message(&mut reader) {
-                if message.get("method").is_some() {
-                    if message.get("id").is_some()
+                if let Some(method) = message.get("method") {
+                    if method == "$/progress" && message.get("id").is_none() {
+                        progress.update(&message["params"]);
+                    } else if message.get("id").is_some()
                         && write_message(&writer, client_reply(&message, adapter, &roots)).is_err()
                     {
                         break;
@@ -106,6 +120,7 @@ impl LspClient {
                 "processId":std::process::id(),"rootUri":uri.as_str(),"workspaceFolders":folders,
                 "initializationOptions":settings,
                 "capabilities":{"general":{"positionEncodings":["utf-16"]},
+                    "window":{"workDoneProgress":true},
                     "workspace":{"configuration":true,"workspaceFolders":true},
                     "textDocument":document_caps}
             }}),

@@ -380,7 +380,21 @@ impl Viewer {
 
     fn toast_card(&self, frame: ToastFrame, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
         let id = frame.id;
+        let target = ToastTarget::Review(id);
         let severity = match frame.kind {
+            ToastKind::DefinitionProgress => {
+                let message = row().min_w_0().gap_2().child(spinner(p.dim, 12)).child(
+                    label(frame.message, p.text)
+                        .min_w_0()
+                        .line_height(dp(18.))
+                        .truncate(),
+                );
+                let card = self
+                    .feedback_card(p)
+                    .debug_selector(|| "Definition progress toast".into())
+                    .child(target.body(message, frame.exiting, p, cx));
+                return target.card(card, frame.exiting, cx);
+            }
             ToastKind::Error => Severity::Error,
             ToastKind::Success => Severity::Success,
             ToastKind::Warning
@@ -395,7 +409,7 @@ impl Viewer {
             .when(frame.kind == ToastKind::Filter, |s| {
                 s.debug_selector(|| "Filter toast".into())
             });
-        let body = ToastTarget::Review(id).body(message, frame.exiting, p, cx);
+        let body = target.body(message, frame.exiting, p, cx);
         let action = |a: ToastAction| a.button(frame.exiting, p, cx);
         let body = match frame.kind {
             ToastKind::Indentation => body
@@ -412,7 +426,7 @@ impl Viewer {
             .feedback_card(p)
             .debug_selector(move || format!("{} toast {id}", severity.name()))
             .child(body);
-        ToastTarget::Review(id).card(card, frame.exiting, cx)
+        target.card(card, frame.exiting, cx)
     }
 
     pub(super) fn toast_stack(

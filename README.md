@@ -84,7 +84,9 @@ When you view a supported file or diff, Ziff looks for an installed language ser
 
 When an automatic download or Go build starts, the window that requested it shows a notice for eight seconds. Hover to pause the timer or click **Open Settings** to see that server. If the installation finishes while the notice is visible, the message changes to confirm success for the rest of those eight seconds.
 
-Ziff normally waits 300 ms on a file tab. Hovering over a symbol or requesting a definition can start setup sooner. When you cycle through recent tabs, Ziff waits until you release **Ctrl** before starting setup for the selected file.
+Ziff starts warming an installed server as soon as a file's text is ready, including in single-click previews. First-time setup still waits 300 ms on a file tab unless you hover over a symbol or request a definition. When you cycle through recent tabs, Ziff waits until you release **Ctrl** before starting setup for the selected file.
+
+Each window keeps up to four servers. Background warm-up and diagnostics give priority to servers you've used for navigation. Visiting a fifth project can still require a fresh start.
 
 Ziff downloads tsgo for TypeScript and JavaScript (including TSX and JSX), rust-analyzer for Rust, ty for Python and Kotlin LSP for Kotlin. The Kotlin package includes its own runtime and is about 350 MB. Ziff builds gopls when Go is installed. Swift uses SourceKit-LSP from Xcode or an installed Swift toolchain.
 
@@ -97,6 +99,8 @@ Servers analyze the selected snapshot in a temporary directory. Local edits are 
 In JavaScript and TypeScript, Ziff strikes through declarations marked with a JSDoc `@deprecated` tag. With tsgo enabled, Ziff also marks deprecated references and imports reported for each visible revision.
 
 Holding ⌘ over a source identifier requests its definition immediately. After 75 ms on that identifier, Ziff starts preparing a single destination in the background. Moving within the identifier keeps the timer running. Leaving it or releasing ⌘ cancels preparation. Clicking skips the delay. If a server returns no definition, Ziff checks for a unique declaration linked by a tracked import. Only the server supplies hover types.
+
+If a ⌘-click takes longer than 150 ms, a toast in the lower-left corner shows the current step or the server's progress until the destination opens. Dismiss the toast to hide it, or press **Esc** to cancel the lookup. Hovering and background warm-up don't show this toast.
 
 ## Install
 

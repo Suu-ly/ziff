@@ -1,7 +1,7 @@
 use super::*;
 use crate::lsp::byte_at_utf16;
 use crate::{
-    lsp::{Definition, DefinitionService},
+    lsp::{Definition, DefinitionProgress, DefinitionService, install::Status},
     snapshot::{self, Document, Listing},
 };
 use std::ops::Range;
@@ -9,9 +9,47 @@ use std::ops::Range;
 #[derive(Default)]
 pub(super) struct Link {
     request: Option<Task<()>>,
+    progress: Option<DefinitionProgress>,
+    feedback: Option<ClickFeedback>,
     targets: Option<Vec<Definition>>,
     pub(super) clicked: bool,
     prefetch: Option<Preparation>,
+}
+
+// This timer belongs to the click, even if the lookup began on hover. Move it
+// with the jump when the link is reset to open a single destination.
+struct ClickFeedback {
+    visible_at: Instant,
+    _wake: Task<()>,
+}
+
+impl ClickFeedback {
+    fn new(cx: &mut Context<Viewer>) -> Self {
+        const DELAY: Duration = Duration::from_millis(150);
+        let visible_at = cx.background_executor().now() + DELAY;
+        let delay = cx.background_executor().timer(DELAY);
+        let wake = cx.spawn(async move |view, cx| {
+            delay.await;
+            let _ = view.update(cx, |_, cx| cx.notify());
+        });
+        Self {
+            visible_at,
+            _wake: wake,
+        }
+    }
+}
+
+pub(super) struct Jump {
+    _task: Task<()>,
+    feedback: Option<ClickFeedback>,
+    origin: ListOffset,
+}
+
+impl Jump {
+    pub(super) fn scrolled(&self, scroll: ListOffset) -> bool {
+        scroll.item_ix != self.origin.item_ix
+            || (scroll.offset_in_item - self.origin.offset_in_item).abs() > px(1.)
+    }
 }
 
 struct Destination {
@@ -160,8 +198,12 @@ impl Viewer {
                 return;
             };
             let Ok(Some(rx)) = view.update(cx, |v, _| {
-                (v.hover.generation == generation)
-                    .then(|| v.hover.sessions.definitions(&tools, symbol))
+                if v.hover.generation != generation {
+                    return None;
+                }
+                let request = v.hover.sessions.definitions(&tools, symbol);
+                v.hover.link.progress = Some(request.progress);
+                Some(request.reply)
             }) else {
                 return;
             };
@@ -206,7 +248,15 @@ impl Viewer {
         cx.notify();
     }
 
-    pub(crate) fn follow_definition(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn click_definition(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.hover.link.clicked && self.hover.link.request.is_some() {
+            self.toasts.begin_definition();
+            self.hover.link.feedback = Some(ClickFeedback::new(cx));
+        }
+        self.follow_definition(w, cx);
+    }
+
+    pub(super) fn follow_definition(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.hover.link.request.is_none() {
             return;
         }
@@ -222,8 +272,37 @@ impl Viewer {
                 self.show_definition_notice(cx);
             }
             Some([only]) => self.open_definition(only.clone(), w, cx),
-            _ => cx.notify(),
+            Some(_) => {
+                self.hover.link.feedback = None;
+                cx.notify();
+            }
+            None => cx.notify(),
         }
+    }
+
+    pub(crate) fn definition_message(&self, cx: &App) -> Option<String> {
+        let link = &self.hover.link;
+        let feedback = match &self.definition_jump {
+            Some(jump) => jump.feedback.as_ref()?,
+            None => link.feedback.as_ref()?,
+        };
+        if cx.background_executor().now() < feedback.visible_at {
+            return None;
+        }
+        if self.definition_jump.is_some() {
+            return Some("Opening definition…".into());
+        }
+        // The spinner redraws the view. Sample the latest state here rather
+        // than waking the UI for every server progress notification.
+        if let Some(progress) = &link.progress {
+            return Some(progress.message());
+        }
+        let adapter = self.hover.symbol.as_ref()?.document.adapter()?;
+        let stage = match self.language_servers[&adapter].read(cx).status {
+            Status::Installing(stage) => stage,
+            _ => "Checking",
+        };
+        Some(format!("{stage} {}…", adapter.id()))
     }
 
     #[cfg(test)]
@@ -331,6 +410,7 @@ impl Viewer {
                 && job.revision == revision
                 && job.generation == self.files.generation
         });
+        let feedback = self.hover.link.feedback.take();
         self.hover.reset();
         self.cancel_definition();
         if self.indexed(&revision)
@@ -349,17 +429,19 @@ impl Viewer {
             return;
         };
         let origin = self.document_scroll().logical_scroll_top();
-        self.definition_jump = Some(cx.spawn_in(w, async move |view, cx| {
+        let task = cx.spawn_in(w, async move |view, cx| {
             let prepared = job.work.await;
             let _ = cx.update(|w, cx| {
                 view.update(cx, |v, cx| {
-                    v.definition_jump = None;
+                    let Some(jump) = v.definition_jump.take() else {
+                        return;
+                    };
+                    cx.notify();
                     let scroll = v.document_scroll().logical_scroll_top();
                     if v.files.generation != job.generation
                         || v.review.source_root() != job.revision.0
                         || v.review.head != job.revision.1
-                        || scroll.item_ix != origin.item_ix
-                        || (scroll.offset_in_item - origin.offset_in_item).abs() > px(1.)
+                        || jump.scrolled(scroll)
                     {
                         return;
                     }
@@ -389,7 +471,12 @@ impl Viewer {
                     v.highlight_destination(document, cx);
                 })
             });
-        }));
+        });
+        self.definition_jump = Some(Jump {
+            _task: task,
+            feedback,
+            origin,
+        });
         cx.notify();
     }
 
@@ -466,6 +553,67 @@ mod tests {
                     .collect(),
             );
         }
+    }
+
+    #[gpui::test]
+    fn feedback_follows_a_slow_click_until_navigation_finishes(cx: &mut gpui::TestAppContext) {
+        use crate::viewer::ToastKind;
+        let data = tempfile::tempdir().unwrap();
+        let (_repo, revision) = fixture(&[("lib.ts", "abc")]);
+        State::for_repo(data.path()).save(data.path()).unwrap();
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|w, cx| Viewer::new(data.path().into(), w, cx));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.review.root = revision.repo;
+                v.review.head = revision.commit;
+                v.sync_snapshot(cx);
+            })
+        });
+        cx.run_until_parked();
+        let target = Definition {
+            path: "lib.ts".into(),
+            range: Position { line: 0, utf16: 0 }..Position { line: 0, utf16: 3 },
+        };
+        for count in [0, 2, 1] {
+            cx.update(|w, cx| {
+                view.update(cx, |v, cx| {
+                    v.hover.link.request = Some(Task::ready(()));
+                    v.hover.link.progress = Some(Default::default());
+                    v.click_definition(w, cx);
+                })
+            });
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(150));
+            cx.update(|w, cx| {
+                view.update(cx, |v, cx| {
+                    let progress = |v: &mut Viewer, cx: &mut gpui::Context<Viewer>| {
+                        v.review_toasts(cx)
+                            .into_iter()
+                            .find(|t| t.kind == ToastKind::DefinitionProgress)
+                    };
+                    let toast = progress(v, cx).unwrap();
+                    assert_eq!(toast.message.as_ref(), "Preparing workspace…");
+                    v.hover.link.targets = Some(vec![target.clone(); count]);
+                    v.follow_definition(w, cx);
+                    assert_eq!(v.definition_choices().is_some(), count > 1);
+                    assert_eq!(
+                        progress(v, cx).map(|t| (t.id, t.message)),
+                        (count == 1).then_some((toast.id, "Opening definition…".into()))
+                    );
+                    if count != 1 {
+                        v.cancel_definition();
+                    }
+                })
+            });
+            cx.run_until_parked();
+            assert!(cx.update(|_, cx| view.read(cx).definition_message(cx).is_none()));
+        }
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).selected_code()).as_deref(),
+            Some("abc")
+        );
     }
 
     #[gpui::test]

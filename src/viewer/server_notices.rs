@@ -33,6 +33,7 @@ pub(crate) enum ToastKind {
     Warning,
     Success,
     Definition,
+    DefinitionProgress,
     Filter,
     Indentation,
 }
@@ -40,7 +41,7 @@ pub(crate) enum ToastKind {
 impl ToastKind {
     fn duration(self) -> Option<Duration> {
         match self {
-            Self::Error | Self::Filter | Self::Indentation => None,
+            Self::Error | Self::Filter | Self::Indentation | Self::DefinitionProgress => None,
             Self::Warning => Some(DISPLAY_TIME),
             Self::Success => Some(Duration::from_secs(4)),
             Self::Definition => Some(Duration::from_secs(3)),
@@ -269,12 +270,13 @@ impl IndentationComparison {
 pub(crate) struct Toasts {
     next: usize,
     messages: std::collections::BTreeMap<usize, Toast>,
+    definition_progress: Option<usize>,
     filter_message: Option<SharedString>,
     indentation: Option<IndentationComparison>,
 }
 
 impl Toasts {
-    fn insert(&mut self, kind: ToastKind, message: SharedString) {
+    fn insert(&mut self, kind: ToastKind, message: SharedString) -> usize {
         self.next += 1;
         let clock = ToastClock {
             remaining: kind.duration(),
@@ -288,6 +290,7 @@ impl Toasts {
                 clock,
             },
         );
+        self.next
     }
 
     // Errors can originate in synchronous save operations without a GPUI context.
@@ -319,6 +322,34 @@ impl Toasts {
 
     pub(super) fn clear_definition(&mut self) {
         self.messages.retain(|_, t| t.kind != ToastKind::Definition);
+    }
+
+    pub(super) fn begin_definition(&mut self) {
+        self.clear_definition();
+        self.sync_definition_progress(None);
+    }
+
+    // Keep the same card through server updates and destination loading.
+    // Remember its id after dismissal so a later update cannot reopen it.
+    fn sync_definition_progress(&mut self, message: Option<String>) {
+        match (self.definition_progress, message) {
+            (None, Some(message)) => {
+                self.definition_progress =
+                    Some(self.insert(ToastKind::DefinitionProgress, message.into()));
+            }
+            (Some(id), Some(message)) => {
+                if let Some(toast) = self.messages.get_mut(&id)
+                    && toast.message.as_ref() != message
+                {
+                    toast.message = message.into();
+                }
+            }
+            (Some(id), None) => {
+                self.messages.remove(&id);
+                self.definition_progress = None;
+            }
+            (None, None) => {}
+        }
     }
 
     pub(crate) fn definition(&self) -> Option<&str> {
@@ -416,6 +447,8 @@ struct ToastVisibility {
 
 impl Viewer {
     pub(crate) fn review_toasts(&mut self, cx: &mut Context<Self>) -> Vec<ToastFrame> {
+        self.toasts
+            .sync_definition_progress(self.definition_message(cx));
         let filter_warning =
             !self.filter_error.is_empty() && (!self.filters_open || self.files.enabled);
         self.toasts

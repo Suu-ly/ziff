@@ -199,7 +199,7 @@ pub struct Viewer {
     pub colors: Palette,
     pub(crate) previews: crate::image_preview::Previews,
     pub(crate) hover: hover::HoverState,
-    definition_jump: Option<Task<()>>,
+    definition_jump: Option<definition::Jump>,
     preparing_file: std::sync::Weak<()>,
     pub(crate) server_notices: server_notices::ServerNotices,
     pub(crate) toasts: server_notices::Toasts,

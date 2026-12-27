@@ -836,13 +836,12 @@ impl Viewer {
             .rounded_t(outer)
             .rounded_b(if groups.is_empty() { outer } else { inner })
             .bg(rgb(p.surface(Surface::Menu)))
+            .shadow(Elevation::Menu.shadows(zoom))
             .child(choice(0, None));
         let panel = column()
             .id("group-submenu")
             .debug_selector(|| "Group submenu".into())
             .w(layout.submenu_width * entrance.scale)
-            .rounded(outer)
-            .shadow(Elevation::Menu.shadows(zoom))
             .occlude()
             .gap(dp(2.))
             .child(pinned)
@@ -860,6 +859,7 @@ impl Viewer {
                         .rounded_t(inner)
                         .rounded_b(outer)
                         .bg(rgb(p.surface(Surface::Menu)))
+                        .shadow(Elevation::Menu.shadows(zoom))
                         .overflow_y_scroll()
                         .track_scroll(&menu.submenu_scroll)
                         .children(

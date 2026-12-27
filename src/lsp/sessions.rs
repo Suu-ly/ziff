@@ -1,7 +1,8 @@
 use super::{
-    Definition, DocumentKey, HoverContent, LanguageAdapter, Position, Reply, Revision, SessionKey,
-    Symbol, Tools,
-    protocol::LspClient,
+    Definition, DefinitionProgress, DefinitionRequest, DocumentKey, HoverContent, LanguageAdapter,
+    Position, Reply, Revision, SessionKey, Symbol, Tools,
+    progress::ServerProgress,
+    protocol::{Launch, LspClient},
     workspace::{self, Workspace},
 };
 use anyhow::{Context, Result, ensure};
@@ -32,14 +33,14 @@ type DeprecatedRanges = Arc<[Range<Position>]>;
 
 enum Query {
     Deprecated(SendResult<DeprecatedRanges>),
-    Definition(SendResult<Vec<Definition>>),
+    Definition(SendResult<Vec<Definition>>, DefinitionProgress),
     Hover(SendResult<HoverContent>),
     Warm(SendResult<()>),
 }
 impl Query {
     fn abandoned(&self) -> bool {
         match self {
-            Self::Definition(s) => s.is_closed(),
+            Self::Definition(s, _) => s.is_closed(),
             Self::Hover(s) => s.is_closed(),
             Self::Warm(s) => s.is_closed(),
             Self::Deprecated(s) => s.is_closed(),
@@ -47,7 +48,7 @@ impl Query {
     }
     fn fail(&self, err: &str) {
         match self {
-            Self::Definition(s) => {
+            Self::Definition(s, _) => {
                 let _ = s.try_send(Err(err.into()));
             }
             Self::Hover(s) => {
@@ -63,7 +64,7 @@ impl Query {
     }
     fn priority(&self) -> u8 {
         match self {
-            Self::Definition(_) => DEFINITION,
+            Self::Definition(..) => DEFINITION,
             Self::Hover(_) => 1,
             Self::Warm(_) => WARM,
             Self::Deprecated(_) => 3,
@@ -195,10 +196,11 @@ impl super::HoverService for ServerRegistry {
     }
 }
 impl super::DefinitionService for ServerRegistry {
-    fn definitions(&mut self, tools: &Tools, symbol: Symbol) -> Reply<Vec<Definition>> {
-        let (tx, rx) = async_channel::bounded(1);
-        self.submit(tools, symbol, Query::Definition(tx));
-        rx
+    fn definitions(&mut self, tools: &Tools, symbol: Symbol) -> DefinitionRequest {
+        let (tx, reply) = async_channel::bounded(1);
+        let progress = DefinitionProgress::default();
+        self.submit(tools, symbol, Query::Definition(tx, progress.clone()));
+        DefinitionRequest { reply, progress }
     }
 }
 impl ServerRegistry {
@@ -294,24 +296,41 @@ impl Pool {
             // Keep initialized sessions and workers serving an interaction.
             self.workers.retain(|k, w| k == &key || !w.preparing());
         }
-        if !self.workers.contains_key(&key)
-            && self.workers.len() >= MAX_SERVERS
-            && let Some(oldest) = self
-                .workers
-                .iter()
-                .min_by_key(|(_, w)| (!w.preparing(), w.used))
-                .map(|(k, _)| k.clone())
-        {
-            self.workers.remove(&oldest);
+        if !self.workers.contains_key(&key) && !self.make_room(priority) {
+            // A skipped warm-up or diagnostic closes its receiver silently.
+            return;
         }
         let worker = self.workers.entry(key.clone()).or_insert_with(|| {
             Worker::start(key, tools, self.runtime.clone(), discovery, priority)
         });
         self.runtime.starts.promote(&worker.startup, priority);
+        if let Query::Definition(_, progress) = &work.query {
+            progress.attach(&worker.progress);
+        }
         worker.used = Instant::now();
+        if priority < WARM {
+            worker.last_interaction = Some(worker.used);
+        }
         if let Err(mpsc::SendError(Event::Work(work))) = worker.tx.send(Event::Work(work)) {
             work.query.fail("Language server disconnected");
         }
+    }
+
+    fn make_room(&mut self, priority: u8) -> bool {
+        if self.workers.len() < MAX_SERVERS {
+            return true;
+        }
+        // Background traffic must neither displace an interactive session
+        // nor promote one ahead of a more recent navigation.
+        let victim = self
+            .workers
+            .iter()
+            .filter(|(_, worker)| priority < WARM || worker.last_interaction.is_none())
+            .min_by_key(|(_, worker)| (worker.last_interaction, !worker.preparing(), worker.used))
+            .map(|(key, _)| key.clone());
+        let Some(key) = victim else { return false };
+        self.workers.remove(&key);
+        true
     }
 }
 
@@ -356,9 +375,10 @@ enum Event {
 struct Worker {
     tx: mpsc::Sender<Event>,
     used: Instant,
+    last_interaction: Option<Instant>,
     stopped: Arc<AtomicBool>,
     startup: Arc<AtomicU8>,
-    ready: Arc<AtomicBool>,
+    progress: ServerProgress,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -368,7 +388,7 @@ impl Drop for Worker {
 }
 impl Worker {
     fn preparing(&self) -> bool {
-        !self.ready.load(Ordering::Acquire) && self.startup.load(Ordering::Acquire) >= WARM
+        self.startup.load(Ordering::Acquire) >= WARM && !self.progress.running()
     }
 
     fn start(
@@ -384,8 +404,8 @@ impl Worker {
         let stopped = done.clone();
         let startup = Arc::new(AtomicU8::new(priority));
         let waiting = startup.clone();
-        let ready = Arc::new(AtomicBool::new(false));
-        let initialized = ready.clone();
+        let progress = ServerProgress::default();
+        let status = progress.clone();
         thread::spawn(move || {
             let session = runtime.starts.start(&waiting, || {
                 ensure!(!done.load(Ordering::Acquire), "Startup cancelled");
@@ -393,7 +413,13 @@ impl Worker {
                 ensure!(!done.load(Ordering::Acquire), "Startup cancelled");
                 #[cfg(test)]
                 let started = Instant::now();
-                let client = LspClient::start(&tools, workspace.path(), &done, move |response| {
+                let launch = Launch {
+                    tools: &tools,
+                    root: workspace.path(),
+                    stopped: &done,
+                    progress: status.clone(),
+                };
+                let client = LspClient::start(launch, move |response| {
                     let _ = events.send(response.map_or(Event::Stop, Event::Response));
                 })?;
                 #[cfg(test)]
@@ -404,7 +430,7 @@ impl Worker {
             });
             match session {
                 Ok(mut session) => {
-                    initialized.store(true, Ordering::Release);
+                    status.initialized();
                     let error = session
                         .run(&rx, &done)
                         .err()
@@ -430,9 +456,10 @@ impl Worker {
         Self {
             tx,
             used: Instant::now(),
+            last_interaction: None,
             stopped,
             startup,
-            ready,
+            progress,
         }
     }
 }
@@ -589,7 +616,7 @@ impl Session {
 
     fn schedule(&mut self, work: Work) -> Result<()> {
         let path = &work.document.path;
-        if let Query::Definition(reply) = &work.query
+        if let Query::Definition(reply, _) = &work.query
             && let Some(targets) = self.definitions.lookup(&work)
         {
             let _ = reply.try_send(Ok(targets));
@@ -620,7 +647,7 @@ impl Session {
                 return Ok(());
             }
             Query::Deprecated(_) if self.client.diagnostics => "textDocument/diagnostic",
-            Query::Definition(_) if self.client.definition => "textDocument/definition",
+            Query::Definition(..) if self.client.definition => "textDocument/definition",
             Query::Hover(_) if self.client.hover => "textDocument/hover",
             _ => {
                 work.query.fail("Unsupported language server operation");
@@ -757,7 +784,7 @@ impl Session {
                     }
                 }
             }
-            Query::Definition(_) => {
+            Query::Definition(..) => {
                 #[cfg(test)]
                 if std::env::var_os("DIFFUSE_TEST_TSGO").is_some() {
                     eprintln!("server definition response {:?}", pending.sent.elapsed());
@@ -778,7 +805,7 @@ impl Session {
                     ));
                 }
                 for q in pending.replies {
-                    if let Query::Definition(tx) = q {
+                    if let Query::Definition(tx, _) = q {
                         let _ = tx.try_send(Ok(targets.clone()));
                     }
                 }

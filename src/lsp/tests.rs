@@ -193,7 +193,11 @@ fn real_language_servers() {
                     break;
                 }
             }
-            match servers.definitions(&tools, item.clone()).recv_blocking() {
+            match servers
+                .definitions(&tools, item.clone())
+                .reply
+                .recv_blocking()
+            {
                 Ok(Ok(results)) => {
                     definition |= results
                         .iter()
@@ -245,7 +249,15 @@ while True:
     print(method,file=log)
     if method=='textDocument/didOpen':
         print('opened '+args['textDocument']['uri'].rsplit('/',1)[-1],file=log)
+        if args['textDocument']['uri'].endswith('/indexing.ts'):
+            send(method='window/workDoneProgress/create',id='create',params={'token':'scan'})
+    if msg.get('id')=='create':
+        assert msg['result'] is None
+        send(method='$/progress',params={'token':'scan','value':{'kind':'begin','title':'Indexing'}})
+        send(method='$/progress',params={'token':'scan','value':{'kind':'report','percentage':42}})
+        print('progress sent',file=log)
     if method=='initialize':
+        assert args['capabilities']['window']['workDoneProgress']
         send(id=msg['id'],result={'capabilities':{'hoverProvider':True,'definitionProvider':True,'diagnosticProvider':{'interFileDependencies':True,'workspaceDiagnostics':False}}})
     elif method=='textDocument/diagnostic':
         assert 'position' not in args
@@ -268,6 +280,7 @@ while True:
         else: send(id=msg['id'],result={'contents':'Result'})
     elif method=='textDocument/definition':
         url=args['textDocument']['uri']
+        if url.endswith(('/indexing.ts','/pending.ts')): continue
         pos={'line':0,'character':6}
         r={'start':pos,'end':{'line':0,'character':12}}
         target=url.rsplit('/',1)[0]+'/target.ts'
@@ -277,6 +290,7 @@ while True:
             targets.append({'uri':url.rsplit('/',1)[0]+'/other.ts','range':r})
         send(id=msg['id'],result=[] if url.endswith('/target.ts') else targets)
     elif method=='$/cancelRequest':
+        send(method='$/progress',params={'token':'scan','value':{'kind':'end'}})
         send(id=args['id'],error={'code':-32800,'message':'cancelled'})
     elif method=='shutdown':
         assert 'params' not in msg
@@ -315,12 +329,90 @@ fn a_click_promotes_the_visible_documents_startup() {
     let click = sessions.definitions(&tools, item);
     // Cancelling speculative jobs must leave the promoted worker alone.
     sessions.cancel_preparation();
-    let target = click.recv_blocking().unwrap().unwrap();
+    let target = click.reply.recv_blocking().unwrap().unwrap();
     warm.recv_blocking().unwrap().unwrap();
     assert_eq!(target[0].path, Path::new("target.ts"));
     let records = fs::read_to_string(data.path().join("mock-server.log")).unwrap();
     assert_eq!(records.matches("initialize\n").count(), 1);
     assert_eq!(records.matches("opened main.ts").count(), 1);
+}
+
+#[test]
+fn background_work_preserves_interactive_sessions_and_their_recency() {
+    let data = tempfile::tempdir().unwrap();
+    let tools = mock_server(data.path());
+    let log = data.path().join("mock-server.log");
+    let files: Vec<_> = ["a", "b", "c", "d", "e"]
+        .into_iter()
+        .flat_map(|dir| {
+            [
+                (format!("{dir}/main.ts"), "answer"),
+                (format!("{dir}/target.ts"), "const answer = 42;"),
+            ]
+        })
+        .collect();
+    let (_dir, rev) = fixture(
+        &files
+            .iter()
+            .map(|(p, s)| (p.as_str(), *s))
+            .collect::<Vec<_>>(),
+    );
+    let mut sessions = ServerRegistry::default();
+    let item = |dir: &str| symbol(&rev, &format!("{dir}/main.ts"), 0, 0);
+    let starts = || {
+        fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|l| *l == "initialize")
+            .count()
+    };
+    let lookup = |sessions: &mut ServerRegistry, dir: &str| {
+        let targets = sessions
+            .definitions(&tools, item(dir))
+            .reply
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert_eq!(targets[0].path, PathBuf::from(format!("{dir}/target.ts")));
+    };
+    for name in ["a", "b", "c"] {
+        lookup(&mut sessions, name);
+    }
+    sessions
+        .warm(&tools, item("d").document)
+        .recv_blocking()
+        .unwrap()
+        .unwrap();
+    // The newest worker only served a warm-up. Replacing it keeps A, B and C.
+    lookup(&mut sessions, "e");
+    lookup(&mut sessions, "a");
+    assert_eq!(starts(), 5);
+    assert!(
+        sessions
+            .warm(&tools, item("d").document)
+            .recv_blocking()
+            .is_err()
+    );
+    assert!(
+        sessions
+            .deprecated(&tools, item("d").document)
+            .recv_blocking()
+            .is_err()
+    );
+    // Updating diagnostics for B must not make it more recent than C, E or A.
+    sessions
+        .deprecated(&tools, item("b").document)
+        .recv_blocking()
+        .unwrap()
+        .unwrap();
+    assert_eq!(starts(), 5);
+    lookup(&mut sessions, "d");
+    for name in ["a", "c", "e"] {
+        lookup(&mut sessions, name);
+    }
+    assert_eq!(starts(), 6);
+    lookup(&mut sessions, "b");
+    assert_eq!(starts(), 7);
 }
 
 #[test]
@@ -345,6 +437,7 @@ fn definition_cache_is_bounded_and_retired_with_the_session() {
         item.position.utf16 += index % 6;
         let result = sessions
             .definitions(&tools, item)
+            .reply
             .recv_blocking()
             .unwrap()
             .unwrap();
@@ -369,6 +462,7 @@ fn definition_cache_is_bounded_and_retired_with_the_session() {
     for _ in 0..2 {
         let missing = sessions
             .definitions(&tools, symbol(&rev, "target.ts", 0, 6))
+            .reply
             .recv_blocking()
             .unwrap()
             .unwrap();
@@ -393,6 +487,7 @@ fn dispatch_cancels_stale_requests_and_preserves_healthy_sessions() {
     wait_for(&log, "textDocument/hover");
     let definition = sessions
         .definitions(&tools, symbol(&rev, "main.ts", 1, 0))
+        .reply
         .recv_blocking()
         .unwrap()
         .unwrap();
@@ -401,6 +496,7 @@ fn dispatch_cancels_stale_requests_and_preserves_healthy_sessions() {
     assert_eq!(definition[0].range.start.utf16, 6);
     let repeated = sessions
         .definitions(&tools, symbol(&rev, "main.ts", 1, 0))
+        .reply
         .recv_blocking()
         .unwrap()
         .unwrap();
@@ -743,7 +839,10 @@ fn real_local_imports() {
             }
             let start = Instant::now();
             loop {
-                let response = servers.definitions(&tools, item.clone()).recv_blocking();
+                let response = servers
+                    .definitions(&tools, item.clone())
+                    .reply
+                    .recv_blocking();
                 let found = matches!(&response, Ok(Ok(defs)) if defs.iter().any(|d|d.path==Path::new(target)));
                 if found
                     || start.elapsed() > Duration::from_secs(10)

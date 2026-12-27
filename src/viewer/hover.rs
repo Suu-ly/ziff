@@ -25,12 +25,17 @@ pub(crate) struct CodePointer {
     pub click: bool,
 }
 
+struct Warmup {
+    document: DocumentKey,
+    waiting_for_delay: bool,
+    _task: Task<()>,
+}
+
 #[derive(Default)]
 pub(crate) struct HoverState {
     pub(super) deprecations: super::deprecations::Deprecations,
     first_diff_frame: bool,
-    warmed: Option<DocumentKey>,
-    warm_task: Option<Task<()>>,
+    warmup: Option<Warmup>,
     pub errors: HashMap<LanguageAdapter, String>,
     pub(super) sessions: ServerRegistry,
     pub(super) symbol: Option<Symbol>,
@@ -59,8 +64,7 @@ impl HoverState {
         self.pointer = None;
     }
     pub(super) fn cancel_preparation(&mut self) {
-        self.warm_task = None;
-        self.warmed = None;
+        self.warmup = None;
         self.sessions.cancel_preparation();
     }
 
@@ -68,8 +72,7 @@ impl HoverState {
         self.reset();
         self.deprecations.accept_revision(review);
         self.first_diff_frame = true;
-        self.warm_task = None;
-        self.warmed = None;
+        self.warmup = None;
         self.sessions.retain(
             [&review.head, &review.base].map(|commit| Revision::for_review(review, commit)),
         );
@@ -118,12 +121,11 @@ impl Viewer {
             }
             if self
                 .hover
-                .warmed
+                .warmup
                 .as_ref()
-                .is_some_and(|d| d.adapter() == Some(adapter))
+                .is_some_and(|warmup| warmup.document.adapter() == Some(adapter))
             {
-                self.hover.warmed = None;
-                self.hover.warm_task = None;
+                self.hover.warmup = None;
             }
             self.hover.errors.remove(&adapter);
         }
@@ -182,7 +184,12 @@ impl Viewer {
         let index = self.visible_source(cards, viewport, cx);
         let immediate = !cards.is_empty() && std::mem::take(&mut self.hover.first_diff_frame);
         let path = index.map(|i| self.review.files[i].path.as_path());
-        if self.hover.warmed.as_ref().map(|doc| doc.path.as_path()) == path {
+        let scheduled = self
+            .hover
+            .warmup
+            .as_ref()
+            .map(|w| w.document.path.as_path());
+        if !immediate && scheduled == path {
             return;
         }
         let document = path.map(|path| self.source_document(path.to_owned()));
@@ -210,7 +217,26 @@ impl Viewer {
             .tab()
             .filter(|tab| !self.files.cycling_tabs() && tab.text().is_some())
             .map(|tab| self.source_document(tab.path.clone()));
-        self.schedule_warm(document, WARM_DELAY, cx);
+        // Start known tools as soon as the file is readable. Keep the dwell
+        // before a preview can trigger discovery or a first-use installation.
+        let installed = document
+            .as_ref()
+            .and_then(DocumentKey::adapter)
+            .is_some_and(|adapter| {
+                matches!(
+                    self.language_servers[&adapter].read(cx).status,
+                    Status::Ready(_)
+                )
+            });
+        self.schedule_warm(
+            document,
+            if installed {
+                Duration::ZERO
+            } else {
+                WARM_DELAY
+            },
+            cx,
+        );
     }
 
     fn schedule_warm(
@@ -219,23 +245,32 @@ impl Viewer {
         delay: Duration,
         cx: &mut Context<Self>,
     ) {
-        if self.hover.warmed == document {
+        // An immediate request can skip a pending delay, but must leave
+        // server setup and already submitted work alone.
+        if let Some(current) = &self.hover.warmup
+            && Some(&current.document) == document.as_ref()
+            && (!current.waiting_for_delay || !delay.is_zero())
+        {
             return;
         }
-        self.hover.warm_task = None;
-        self.hover.warmed = document.clone();
-        let Some(document) = document else { return };
-        let Some(adapter) = document.adapter() else {
-            return;
-        };
-        self.hover.warm_task = Some(cx.spawn(async move |view, cx| {
+        self.hover.warmup = document.and_then(|document| Warmup::start(document, delay, cx));
+    }
+}
+
+impl Warmup {
+    fn start(document: DocumentKey, delay: Duration, cx: &mut Context<Viewer>) -> Option<Self> {
+        let adapter = document.adapter()?;
+        let key = document.clone();
+        let task = cx.spawn(async move |view, cx| {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
             let Ok(Some(ready)) = view.update(cx, |v, cx| {
-                if v.hover.warmed.as_ref() != Some(&document) {
+                let warmup = v.hover.warmup.as_mut()?;
+                if warmup.document != document {
                     return None;
                 }
+                warmup.waiting_for_delay = false;
                 v.server_ready(adapter, cx)
             }) else {
                 return;
@@ -244,7 +279,7 @@ impl Viewer {
                 return;
             };
             let Ok(Some(rx)) = view.update(cx, |v, _| {
-                (v.hover.warmed.as_ref() == Some(&document))
+                (v.hover.warmup.as_ref()?.document == document)
                     .then(|| v.hover.sessions.warm(&tools, document))
             }) else {
                 return;
@@ -255,8 +290,16 @@ impl Viewer {
                     cx.notify();
                 });
             }
-        }));
+        });
+        Some(Self {
+            document: key,
+            waiting_for_delay: !delay.is_zero(),
+            _task: task,
+        })
     }
+}
+
+impl Viewer {
     pub(crate) fn hover_code(
         &mut self,
         pointer: CodePointer,
@@ -279,10 +322,13 @@ impl Viewer {
             return;
         }
         // A click on the current line supersedes a pending jump even between words.
-        if click && document.line(self, pos).is_some() {
-            self.definition_jump = None;
+        if click && document.line(self, pos).is_some() && self.definition_jump.take().is_some() {
+            cx.notify();
         }
         let Some(word) = self.code_word_at(document, pos, layout, point) else {
+            if click && self.hover.link.clicked && document.line(self, pos).is_some() {
+                self.dismiss_hover(cx);
+            }
             return;
         };
         if self.hover.key != Some(word.key) {
@@ -312,7 +358,7 @@ impl Viewer {
             }
             self.preview_definition(w, cx);
             if click {
-                self.follow_definition(w, cx);
+                self.click_definition(w, cx);
             }
         }
     }
@@ -487,6 +533,12 @@ impl Viewer {
         })
     }
     pub(crate) fn dismiss_scrolled_hover(&mut self, cx: &mut Context<Self>) {
+        if let Some(jump) = &self.definition_jump
+            && jump.scrolled(self.document_scroll().logical_scroll_top())
+        {
+            self.definition_jump = None;
+            cx.notify();
+        }
         if self.hover_scrolled() {
             self.dismiss_hover(cx);
         }
