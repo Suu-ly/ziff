@@ -27,7 +27,7 @@ impl CardFrame {
         if let Some(color) = self.outline {
             w.paint_quad(
                 outline(self.bounds, rgb(color), BorderStyle::default())
-                    .border_widths(crate::zoom::border_width(w))
+                    .border_widths(w.rem_size() * (2. / 16.))
                     .corner_radii(w.rem_size() * (CARD_RADIUS / 16.)),
             );
         }

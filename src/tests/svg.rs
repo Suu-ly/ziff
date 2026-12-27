@@ -422,6 +422,36 @@ fn raster_comparison_playback_and_file_cache(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+fn toolbar_icons_follow_the_fold_state_and_sidebar_shortcut(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let moving = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            (v.fold_icon.moving(), v.sidebar_icon.moving())
+        })
+    };
+    assert_eq!(moving(cx), (false, false));
+    click(cx, "Collapse all");
+    assert_eq!(moving(cx), (true, false));
+    advance_animation(cx, 75);
+    cx.simulate_keystrokes("cmd-b");
+    cx.run_until_parked();
+    assert_eq!(moving(cx), (true, true));
+    advance_animation(cx, 75);
+    assert_eq!(moving(cx), (false, true));
+    advance_animation(cx, 75);
+    assert_eq!(moving(cx), (false, false));
+    click(cx, "Expand all");
+    assert_eq!(moving(cx), (true, false));
+    cx.update(|_, cx| view.update(cx, |v, _| v.state.animations.side = false));
+    cx.simulate_keystrokes("cmd-b");
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).sidebar_slide.is_open()));
+    assert_eq!(moving(cx), (true, false));
+}
+
+#[gpui::test]
 fn review_check_is_transient_and_cancels_on_uncheck(cx: &mut gpui::TestAppContext) {
     let repo = setup();
     let (_data, view, cx) = open_view(&repo, cx);

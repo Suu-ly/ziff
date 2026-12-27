@@ -16,6 +16,8 @@ mod hover_docs;
 mod hover_style;
 mod hover_ui;
 use hover_ui::ToastLayout;
+mod icon_motion;
+use icon_motion::ButtonIcon;
 mod image_ui;
 pub(crate) mod keyboard;
 use keyboard::{list_button, reveal_focus, scroll_button};
@@ -29,6 +31,7 @@ use scrollbar::TrackStyle;
 pub(crate) mod selection_scroll;
 mod shortcuts_ui;
 mod startup;
+mod workspace_selector;
 mod workspace_ui;
 use crate::{
     cards::{CARD_BOTTOM, CARD_RADIUS, HEADER_HEIGHT, gap_after},
@@ -107,11 +110,6 @@ fn review_tick(color: u32, started: Option<std::time::Instant>) -> impl IntoElem
     .size(dp(12.))
     .flex_shrink_0()
     .into_any_element()
-}
-#[derive(Clone, Copy)]
-enum ViewSelector {
-    Workspace,
-    DiffLayout,
 }
 
 pub(crate) const EDITORS: [(&str, &str); 3] = [
@@ -388,6 +386,13 @@ fn filled_dialog_control(id: impl Into<ElementId>, selected: bool, p: Palette) -
     }
 }
 
+fn button_typography(element: Div, cx: &App) -> Div {
+    element
+        .text_size(dp(12.))
+        .font_family(Theme::global(cx).font_family.clone())
+        .font_weight(FontWeight::MEDIUM)
+}
+
 pub fn button_body(
     frame: Stateful<Div>,
     text: SharedString,
@@ -399,13 +404,7 @@ pub fn button_body(
         .px_3()
         .text_color(rgb(color))
         .debug_selector(|| text.to_string())
-        .child(
-            div()
-                .text_size(dp(12.))
-                .font_family(Theme::global(cx).font_family.clone())
-                .font_weight(FontWeight::MEDIUM)
-                .child(text),
-        )
+        .child(button_typography(div(), cx).child(text))
 }
 
 pub(crate) fn button(
@@ -633,7 +632,7 @@ pub fn spinner(color: u32, size: u8) -> impl IntoElement {
 fn icon_button(
     id: impl Into<ElementId>,
     name: impl Into<SharedString>,
-    glyph: Symbol,
+    glyph: impl Into<ButtonIcon>,
     selected: bool,
     p: Palette,
     cx: &Context<Viewer>,
@@ -649,7 +648,7 @@ fn icon_button(
 fn icon_control(
     id: impl Into<ElementId>,
     name: impl Into<SharedString>,
-    glyph: Symbol,
+    glyph: impl Into<ButtonIcon>,
     selected: bool,
     p: Palette,
 ) -> Stateful<Div> {
@@ -660,10 +659,7 @@ fn icon_control(
         .relative()
         .debug_selector(|| name.to_string())
         .tooltip(move |w, cx| tooltip(tip.clone(), w, cx))
-        .child(match glyph {
-            Symbol::Loading => spinner(p.text, 16).into_any_element(),
-            _ => glyph.icon(p.control_text(selected)).into_any_element(),
-        })
+        .child(glyph.into().element(p, selected))
 }
 
 fn paths_tooltip(f: &crate::git::File) -> String {
@@ -874,8 +870,15 @@ impl Viewer {
         }
     }
 
-    fn topbar(&self, totals: Div, w: &Window, cx: &Context<Self>) -> Div {
+    fn topbar(&mut self, totals: Div, w: &Window, cx: &Context<Self>) -> Div {
         let p = self.colors;
+        let hidden = !self.sidebar_slide.is_open();
+        if !self.state.animations.side {
+            self.sidebar_icon.snap(hidden);
+        }
+        let sidebar = self
+            .sidebar_icon
+            .frame(hidden, cx.background_executor().now());
         let compact = w.viewport_size().width < self.state.zoom.px(400.);
         let stacked = w.viewport_size().width < self.state.zoom.px(800.);
         let branch_pickers = || {
@@ -895,17 +898,13 @@ impl Viewer {
                 "toggle-sidebar",
                 self.state.shortcuts.caption(
                     Shortcut::Sidebar,
-                    if self.sidebar_slide.is_open() {
-                        "Hide file sidebar"
-                    } else {
+                    if hidden {
                         "Show file sidebar"
+                    } else {
+                        "Hide file sidebar"
                     },
                 ),
-                if self.sidebar_slide.is_open() {
-                    Symbol::HideSidebar
-                } else {
-                    Symbol::ShowSidebar
-                },
+                ButtonIcon::sidebar(hidden, sidebar),
                 false,
                 p,
                 cx,
@@ -1290,81 +1289,42 @@ impl Viewer {
                 )
             })
     }
-    fn view_selector(&self, kind: ViewSelector, w: &Window, cx: &Context<Self>) -> Div {
+    fn diff_layout_selector(&self, w: &Window, cx: &Context<Self>) -> Div {
         let p = self.colors;
-        let group = row().gap_1().bg(rgb(p.panel));
-        let (id, options, second_selected, group) = match kind {
-            ViewSelector::Workspace => (
-                "review-mode",
-                [("Diff", Symbol::Diff), ("File", Symbol::File)],
-                self.files.enabled,
-                group
-                    .debug_selector(|| "Workspace view switcher".into())
-                    .h(dp(TAB_HEIGHT))
-                    .p(self.state.zoom.px(VIEW_SELECTOR_INSET) - p.border_width)
-                    .border(p.border_width)
-                    .border_color(rgb(p.sidebar_border))
-                    .flex_shrink_0()
-                    .rounded_full(),
-            ),
-            ViewSelector::DiffLayout => (
-                "diff-layout",
-                [("Inline", Symbol::Inline), ("Side by side", Symbol::Split)],
-                self.state.split,
-                group
-                    .w_full()
-                    .p_1()
-                    .rounded_t(dp(20.))
-                    .rounded_b(dp(GROUP_INNER_RADIUS)),
-            ),
-        };
-        group.children(
-            options
-                .into_iter()
-                .enumerate()
-                .map(|(index, (name, icon))| {
-                    let second = index == 1;
-                    let selected = second_selected == second;
-                    let icon_color = if selected {
-                        p.control_text(selected)
-                    } else {
-                        p.dim
-                    };
-                    let segment =
-                        button(
-                            (id, index),
+        let bind = self.layout_focus.bind(w, &self.settings_scroll);
+        let options = [("Inline", Symbol::Inline), ("Side by side", Symbol::Split)];
+        row()
+            .gap_1()
+            .bg(rgb(p.panel))
+            .w_full()
+            .p_1()
+            .rounded_t(dp(20.))
+            .rounded_b(dp(GROUP_INNER_RADIUS))
+            .children(
+                options
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (name, icon))| {
+                        let split = index == 1;
+                        let selected = self.state.split == split;
+                        let ink = if selected { p.accent } else { p.dim };
+                        let segment = button(
+                            ("diff-layout", index),
                             name,
                             selected,
                             p,
                             cx,
-                            move |v, w, cx| match kind {
-                                ViewSelector::Workspace => v.switch_view(second, w, cx),
-                                ViewSelector::DiffLayout => v.switch_layout(second, cx),
-                            },
+                            move |v, _, cx| v.switch_layout(split, cx),
                         )
                         .gap_1()
                         .flex_row_reverse()
-                        .child(match kind {
-                            ViewSelector::Workspace => icon
-                                .icon_at(icon_color, 12)
-                                .debug_selector(move || format!("{name} mode icon")),
-                            ViewSelector::DiffLayout => icon.icon(icon_color),
-                        });
-                    match kind {
-                        ViewSelector::Workspace => segment
-                            .h(dp(TAB_HEIGHT - 2. * VIEW_SELECTOR_INSET))
-                            .debug_selector(move || format!("{name} view")),
-                        ViewSelector::DiffLayout => self
-                            .layout_focus
-                            .bind(w, &self.settings_scroll)(
-                            segment.flex_1(), index, selected
-                        ),
-                    }
-                }),
-        )
+                        .child(icon.icon(ink));
+                        bind(segment.flex_1(), index, selected)
+                    }),
+            )
     }
 
-    fn toolbar(&self, w: &Window, cx: &Context<Self>) -> Div {
+    fn toolbar(&mut self, frame: WorkspaceFrame, cx: &Context<Self>) -> Div {
         let p = self.colors;
         let switching = self.is_loading(LoadTrigger::Repository);
         let document = self.document_target(WorkspaceMode::Diff);
@@ -1372,11 +1332,15 @@ impl Viewer {
         let folded = !switching
             && !displayed.is_empty()
             && displayed.iter().all(|i| self.collapsed.contains(i));
+        if self.files.enabled || switching {
+            self.fold_icon.snap(folded);
+        }
+        let fold = self.fold_icon.frame(folded, cx.background_executor().now());
         search_row()
             .px(dp(PANE_GAP))
             .w_full()
             .justify_end()
-            .child(self.view_selector(ViewSelector::Workspace, w, cx))
+            .child(self.workspace_selector(frame, cx))
             .when(switching, |bar| bar.child(div().flex_1()))
             .when(
                 (self.files.enabled || self.groups.visible()) && !switching,
@@ -1418,11 +1382,7 @@ impl Viewer {
                     icon_button(
                         ("fold", self.document_layout),
                         if folded { "Expand all" } else { "Collapse all" },
-                        if folded {
-                            Symbol::Expand
-                        } else {
-                            Symbol::Collapse
-                        },
+                        ButtonIcon::fold(folded, fold),
                         false,
                         p,
                         cx,
@@ -1655,15 +1615,15 @@ impl Viewer {
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let progress = self.panel_slide.value();
-        let panel = progress > 0.;
-        let dock = panel && self.dock_panel(w);
         let z = self.state.zoom;
-        let panel_space = z.px(SUPPORT_WIDTH + PANE_GAP);
+        // The gutter and the panel's left edge share one eased distance from the window edge.
+        let panel_space = z.px(SUPPORT_WIDTH + PANE_GAP) * self.panel_slide.value();
+        let panel = panel_space > px(0.);
+        let dock = panel && self.dock_panel(w);
         let layout = workspace_ui::WorkspaceLayout::new(
             self,
             w.viewport_size().width,
-            if dock { panel_space * progress } else { px(0.) },
+            if dock { panel_space } else { px(0.) },
         );
         let find_visible = !self.is_loading(LoadTrigger::Repository)
             && (self.find_open || self.find_slide.moving());
@@ -1697,7 +1657,7 @@ impl Viewer {
                 let right = if self.panel_covers_find(w) {
                     px(0.)
                 } else {
-                    panel_space * progress
+                    panel_space
                 };
                 s.child(
                     self.find_overlay(w, cx)
@@ -1707,36 +1667,19 @@ impl Viewer {
                         .bottom(dp(PANE_GAP)),
                 )
             })
-            .when(panel, |s| s.child(self.right_panel(dock, progress, w, cx)))
-    }
-    fn side_panel(&self, dock: bool) -> Div {
-        column()
-            .absolute()
-            .top_0()
-            .bottom(dp(PANE_GAP))
-            .occlude()
-            .overflow_hidden()
-            .rounded(dp(CARD_RADIUS))
-            .bg(rgb(self.colors.surface(Surface::SidePanel)))
-            .when(!dock, |s| {
-                s.shadow(Elevation::Menu.shadows(self.state.zoom))
+            .when(panel, |s| {
+                s.child(self.right_panel(dock, panel_space, w, cx))
             })
     }
     fn right_panel(
         &self,
         dock: bool,
-        progress: f32,
+        panel_space: Pixels,
         w: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let p = self.colors;
-        let settings = self.panel_content == Page::Settings;
-        let (bar_id, scroll, edge) = if settings {
-            ("settings-bar", &self.settings_scroll, &self.settings_edge)
-        } else {
-            ("notes-bar", &self.notes_scroll, &self.notes_edge)
-        };
-        self.side_panel(dock)
+        let zoom = self.state.zoom;
+        let panel = column()
             .id("supporting-pane")
             .debug_selector(|| {
                 if dock {
@@ -1745,9 +1688,51 @@ impl Viewer {
                     "Overlay panel".into()
                 }
             })
-            .right(dp(PANE_GAP - (1. - progress) * (SUPPORT_WIDTH + PANE_GAP)))
-            .w(dp(SUPPORT_WIDTH))
+            .absolute()
+            .top_0()
+            .bottom(dp(PANE_GAP))
+            .occlude()
+            .overflow_hidden()
+            .rounded(dp(CARD_RADIUS))
+            .bg(rgb(self.colors.surface(Surface::SidePanel)))
             .track_focus(&self.panel_focus)
+            // Follow the left edge without resizing the scroll viewport.
+            .child(
+                self.panel_contents(w, cx)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .bottom_0()
+                    .w(dp(SUPPORT_WIDTH)),
+            );
+        if !dock {
+            return panel
+                .right(panel_space - zoom.px(SUPPORT_WIDTH))
+                .w(dp(SUPPORT_WIDTH))
+                .shadow(Elevation::Menu.shadows(zoom));
+        }
+
+        // The panel vanishes before the gutter crosses the fixed outer margin.
+        let gap = zoom.px(PANE_GAP);
+        let backdrop = self.colors.panel;
+        panel.right(gap).w((panel_space - gap).max(px(0.))).child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, w, _| crate::cards::mask_corners(bounds, backdrop, w),
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+    fn panel_contents(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let p = self.colors;
+        let settings = self.panel_content == Page::Settings;
+        let (bar_id, scroll, edge) = if settings {
+            ("settings-bar", &self.settings_scroll, &self.settings_edge)
+        } else {
+            ("notes-bar", &self.notes_scroll, &self.notes_edge)
+        };
+        column()
             .child(
                 row()
                     .px_4()
@@ -2774,7 +2759,7 @@ impl Viewer {
                 .child(div().flex_1())
                 .child(animated_switch(slide, p))
         };
-        let layouts = self.view_selector(ViewSelector::DiffLayout, w, cx);
+        let layouts = self.diff_layout_selector(w, cx);
         let whitespace = display_switch(
             "show-whitespace",
             "Show whitespace changes",
@@ -3511,7 +3496,7 @@ impl Render for Viewer {
                 },
             )
             .child(self.topbar(counts_button, w, cx))
-            .child(self.toolbar(w, cx))
+            .child(self.toolbar(frame, cx))
             .child(page)
             .when(self.resize_start.is_some(), |s| {
                 s.child(self.sidebar_drag(cx))

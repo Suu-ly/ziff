@@ -56,6 +56,7 @@ impl Viewer {
             return div().h(dp(ICON_BUTTON_SIZE));
         };
         let p = self.colors;
+        let info_color = if self.counts_open { p.accent } else { p.dim };
         let anchor = self.counts_anchor.clone();
         let button = control("line-counts", self.counts_open, p)
             .track_focus(&self.counts_focus)
@@ -65,7 +66,7 @@ impl Viewer {
             .pr(dp(10.))
             .gap_2()
             .child(changes(counts.current(), p))
-            .child(Symbol::InfoCircle.icon(p.dim))
+            .child(Symbol::InfoCircle.icon(info_color))
             .on_click(cx.listener(|v, _, w, cx| {
                 w.focus(&v.counts_focus);
                 v.counts_open = !v.counts_open;

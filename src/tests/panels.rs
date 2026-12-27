@@ -672,6 +672,122 @@ fn invoking_find_reveals_the_field_but_escape_still_closes_find_first(
     check_focus(cx);
 }
 
+// Schedule the reversal in the future so the slide holds the sampled frame
+// while GPUI renders and hit-tests on the wall clock.
+fn panel_frame(opening: bool, elapsed: std::time::Duration) -> crate::motion::Slide {
+    let start = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut slide = crate::motion::Slide::panel(!opening);
+    slide.set_at(opening, start);
+    slide.set_at(!opening, start + elapsed);
+    slide
+}
+
+#[gpui::test]
+fn docked_panels_reveal_and_floating_panels_slide_in_both_directions(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::motion::PANEL_DURATION;
+    use std::time::Duration;
+
+    let repo = comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    notes::show_notes(&view, cx, &[&"A wrapped comment. ".repeat(100)]);
+    for (width, panel) in [(850., "Overlay panel"), (1600., "Docked panel")] {
+        cx.simulate_resize(size(px(width), px(640.)));
+        for (page, viewport, content) in [
+            (Page::Notes, "Notes viewport", "review-note-0"),
+            (Page::Settings, "Settings options", "Settings content"),
+        ] {
+            cx.update(|w, cx| {
+                view.update(cx, |v, cx| {
+                    v.open_panel(page, w, cx);
+                    v.panel_slide.finish();
+                })
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    let scroll = if page == Page::Notes {
+                        &v.notes_scroll
+                    } else {
+                        &v.settings_scroll
+                    };
+                    scroll.set_offset(point(px(0.), px(-127.)));
+                    // Keep the diff thumb visible as the panel crosses the outer gap.
+                    v.scroll.scroll_to(gpui::ListOffset {
+                        item_ix: 2,
+                        offset_in_item: px(0.),
+                    });
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            let full = cx.debug_bounds(panel).unwrap();
+            let close = cx.debug_bounds("Close").unwrap();
+            let scroll_area = cx.debug_bounds(viewport).unwrap();
+            let body = cx.debug_bounds(content).unwrap();
+            assert_eq!(full.right(), px(width - 12.));
+            assert_eq!(full.size.width, px(360.));
+
+            // Sample either side of the gap and the former scrollbar overlap.
+            for (opening, elapsed) in [
+                (false, PANEL_DURATION / 2),
+                (false, Duration::from_millis(250)),
+                (false, Duration::from_millis(260)),
+                (false, Duration::from_millis(300)),
+                (false, Duration::from_millis(330)),
+                (false, Duration::from_millis(390)),
+                (true, PANEL_DURATION * 3 / 8),
+            ] {
+                let progress = cx.update(|_, cx| {
+                    view.update(cx, |v, cx| {
+                        v.panel_slide = panel_frame(opening, elapsed);
+                        cx.notify();
+                        v.panel_slide.value()
+                    })
+                });
+                cx.run_until_parked();
+                let frame = cx.debug_bounds(panel).unwrap();
+                let shift = frame.origin - full.origin;
+                assert_eq!(cx.debug_bounds("Close"), Some(close + shift));
+                assert_eq!(cx.debug_bounds(viewport), Some(scroll_area + shift));
+                assert_eq!(cx.debug_bounds(content), Some(body + shift));
+                let travel = (px(width) - full.left()) * (1. - progress);
+                if panel == "Docked panel" {
+                    let gutter = cx.debug_bounds("Diff gutter").unwrap();
+                    assert!((gutter.right() - (full.left() + travel)).abs() <= px(0.5));
+                    // The gutter reaches the outer margin only after the panel vanishes.
+                    assert_eq!(frame.right(), full.right());
+                    assert_eq!(frame.left(), gutter.right().min(full.right()));
+                } else {
+                    assert_eq!(frame.size, full.size);
+                    assert!(frame.right() > px(width));
+                    assert!((shift.x - travel).abs() <= px(1.));
+                }
+                if opening && panel == "Docked panel" {
+                    // The close button straddles the clip. Its hidden part is
+                    // still inside the window, in the 12 dp right margin.
+                    let hidden = point(frame.right() + px(4.), close.center().y);
+                    assert!((close + shift).contains(&hidden));
+                    cx.simulate_click(hidden, Default::default());
+                    cx.run_until_parked();
+                    assert!(cx.update(|_, cx| view.read(cx).page == page));
+                }
+                if opening {
+                    // The bottom of the viewport must still receive input during the reveal.
+                    cx.simulate_event(gpui::ScrollWheelEvent {
+                        position: point(frame.center().x, frame.bottom() - px(4.)),
+                        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(16.))),
+                        ..Default::default()
+                    });
+                    cx.run_until_parked();
+                    assert!(cx.debug_bounds(content).unwrap().top() > body.top());
+                }
+            }
+        }
+    }
+}
+
 #[gpui::test]
 fn animation_settings_settle_running_motion_and_persist(cx: &mut gpui::TestAppContext) {
     let old: State = serde_json::from_str("{}").unwrap();

@@ -108,11 +108,15 @@ impl Symbol {
         self.icon_at(color, self.asset().1)
     }
     pub fn icon_at(self, color: u32, size: u8) -> Svg {
-        let (path, _) = self.asset();
         svg()
-            .path(format!("tabler/{size}/{path}"))
+            .path(self.path_at(size))
             .size(dp(f32::from(size)))
             .flex_shrink_0()
             .text_color(rgb(color))
+    }
+
+    pub(crate) fn path_at(self, size: u8) -> SharedString {
+        let (path, _) = self.asset();
+        format!("tabler/{size}/{path}").into()
     }
 }

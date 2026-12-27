@@ -75,6 +75,10 @@ fn workspace_slide_keeps_the_divider_panels_and_viewports_independent(
     cx.run_until_parked();
     let fixed = [
         "Workspace view switcher",
+        "Diff view",
+        "File view",
+        "Diff mode icon",
+        "File mode icon",
         "Resize indicator",
         "Docked panel",
         "Find box",
@@ -147,6 +151,7 @@ fn workspace_slide_keeps_the_divider_panels_and_viewports_independent(
     assert_eq!(cx.debug_bounds("Diff pane").unwrap().left(), left);
     assert_eq!(cx.debug_bounds("File pane").unwrap().left(), right);
     assert_eq!(cx.debug_bounds("Workspace fade"), Some(fade));
+    assert_eq!(fixed.map(|id| cx.debug_bounds(id).expect(id)), chrome);
     advance_animation(cx, WORKSPACE_MS);
     assert_eq!(cx.debug_bounds("Diff pane").unwrap(), diff);
     assert!(!cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));

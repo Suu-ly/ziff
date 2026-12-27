@@ -1,5 +1,11 @@
 # Ziff changelog
 
+## 3.0.1 — 2026-12-27
+
+- The selected tab now slides between Diff and File while the labels and icons stay in place.
+- The sidebar and Collapse All icons animate as their controls change state. The line-count info icon uses your accent color while the breakdown is open.
+- Docked Notes and Settings panels now open in place, while floating panels slide in from the edge. You can scroll the panel as it opens.
+
 ## 3.0.0 — 2026-12-27
 
 - Click the additions and deletions in the header to compare file and line counts across the whole review, the filtered results and the active group.

@@ -241,6 +241,53 @@ const RADIUS_CURVE: Curve = Curve::Cubic {
     y: [0., 1.],
 };
 
+const ICON_DURATION: Duration = Duration::from_millis(150);
+const ICON_CURVE: Curve = Curve::Cubic {
+    x: [0.34, 0.64],
+    y: [1.56, 1.],
+};
+
+#[derive(Default)]
+pub(crate) struct IconMotion {
+    target: bool,
+    transition: Option<(Instant, f32)>,
+}
+
+impl IconMotion {
+    #[cfg(test)]
+    pub(crate) fn moving(&self) -> bool {
+        self.transition.is_some()
+    }
+
+    // This curve overshoots, so a reversal must start at the displayed value
+    // rather than invert the curve to recover a phase.
+    pub(crate) fn frame(&mut self, target: bool, now: Instant) -> Option<f32> {
+        let current = self.transition.and_then(|(started, from)| {
+            let elapsed = now.saturating_duration_since(started);
+            if elapsed >= ICON_DURATION {
+                return None;
+            }
+            let phase = elapsed.as_secs_f64() / ICON_DURATION.as_secs_f64();
+            Some(from + (f32::from(self.target) - from) * ICON_CURVE.value(phase) as f32)
+        });
+        if self.target != target {
+            let from = current.unwrap_or(f32::from(self.target));
+            self.target = target;
+            self.transition = Some((now, from));
+            return Some(from);
+        }
+        if current.is_none() {
+            self.transition = None;
+        }
+        current
+    }
+
+    pub(crate) fn snap(&mut self, target: bool) {
+        self.target = target;
+        self.transition = None;
+    }
+}
+
 struct RadiusTransition {
     started: Instant,
     from: f32,
@@ -298,6 +345,35 @@ impl ChoiceMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn toggle_icons_overshoot_in_both_directions_and_settle_after_150ms() {
+        let mut icon = IconMotion::default();
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        assert_eq!(icon.frame(false, t), None);
+        assert_eq!(icon.frame(true, t), Some(0.));
+        assert!((icon.frame(true, ms(75)).unwrap() - 1.0874).abs() < 0.0001);
+        assert!(icon.frame(true, ms(149)).is_some());
+        assert_eq!(icon.frame(true, ms(150)), None);
+        assert_eq!(icon.frame(false, ms(150)), Some(1.));
+        assert!((icon.frame(false, ms(225)).unwrap() + 0.0874).abs() < 0.0001);
+        assert_eq!(icon.frame(false, ms(300)), None);
+    }
+
+    #[test]
+    fn reversing_an_icon_preserves_its_position_even_during_overshoot() {
+        let mut icon = IconMotion::default();
+        let t = Instant::now();
+        icon.frame(true, t);
+        let reverse = t + ICON_DURATION / 2;
+        let position = icon.frame(true, reverse);
+        assert_eq!(icon.frame(false, reverse), position);
+        assert_eq!(icon.frame(false, reverse + ICON_DURATION), None);
+        assert_eq!(icon.frame(true, reverse + ICON_DURATION), Some(0.));
+        icon.snap(true);
+        assert_eq!(icon.frame(true, reverse + ICON_DURATION), None);
+    }
+
     #[test]
     fn interrupted_settings_choices_keep_their_displayed_radius() {
         let t = Instant::now();
