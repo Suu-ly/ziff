@@ -25,6 +25,26 @@ pub(crate) fn matching_remote(
         .map(str::to_owned)
 }
 
+impl super::Revision {
+    fn fetch_specs(&self, missing: &[&str]) -> Vec<String> {
+        let reference = self
+            .source_ref
+            .as_deref()
+            .filter(|r| r.starts_with("refs/") && git2::Reference::is_valid_name(r));
+        missing
+            .iter()
+            .map(|&id| {
+                if id == self.source {
+                    reference.unwrap_or(id)
+                } else {
+                    id
+                }
+                .to_owned()
+            })
+            .collect()
+    }
+}
+
 impl Snapshot {
     fn validate(&self) -> Result<()> {
         let v = &self.version;
@@ -41,28 +61,44 @@ impl Snapshot {
         Ok(())
     }
 
-    fn fetch(&self, op: &Operation, root: &Path, remote: &str) -> Result<()> {
-        let version = &self.version;
-        if !op.has_commit(root, &version.source)
-            && let Some(reference) = &version.source_ref
-            && reference.starts_with("refs/")
-            && git2::Reference::is_valid_name(reference)
-        {
-            // Some servers only advertise the version ref. Verify the object even if it moved.
-            let _ = op.fetch_object(root, remote, reference);
-        }
-        // Target history uses the review version's tip even if no local branch tracks it.
-        for id in [&version.source, &version.base, &version.target] {
-            if !op.has_commit(root, id) {
-                op.fetch_object(root, remote, id).context(
-                    "Could not fetch the review revision. Check Git access and your network.",
-                )?;
-                ensure!(
-                    op.has_commit(root, id),
-                    "This review revision is unavailable. Refresh the review."
-                );
+    fn missing_commits<'a>(&'a self, op: &Operation, root: &Path) -> Vec<&'a str> {
+        let v = &self.version;
+        let mut ids = Vec::new();
+        for id in [&v.source, &v.base, &v.target] {
+            if !ids.contains(&id.as_str()) && !op.has_commit(root, id) {
+                ids.push(id.as_str());
             }
         }
+        ids
+    }
+
+    fn fetch(&self, op: &Operation, root: &Path, remote: &str) -> Result<()> {
+        let missing = self.missing_commits(op, root);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        op.report("Fetching review commits…");
+        let first = self.version.fetch_specs(&missing);
+        // A moved or missing version ref can fail the whole batch. A successful
+        // fetch can also return a newer commit, so check the exact IDs either way.
+        let result = op.fetch_refs(root, remote, &first);
+        ensure!(op.current(), "Cancelled");
+        let remaining = self.missing_commits(op, root);
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        const FAILED: &str =
+            "Could not fetch the review revision. Check Git access and your network.";
+        if first == remaining {
+            result.context(FAILED)?;
+        } else {
+            let ids: Vec<_> = remaining.iter().map(|id| (*id).to_owned()).collect();
+            op.fetch_refs(root, remote, &ids).context(FAILED)?;
+        }
+        ensure!(
+            remaining.iter().all(|id| op.has_commit(root, id)),
+            "This review revision is unavailable. Refresh the review."
+        );
         Ok(())
     }
 
@@ -73,6 +109,7 @@ impl Snapshot {
         remote: &str,
     ) -> Result<(Review, git::RevisionPins)> {
         self.validate()?;
+        op.report("Checking review commits…");
         self.fetch(op, root, remote)?;
         let mut branches = git::ReviewRemote::new(
             remote,
@@ -80,6 +117,7 @@ impl Snapshot {
             &self.destination,
         );
         branches.refresh(op, root);
+        op.begin_comparison()?;
         let mut pins = git::RevisionPins {
             source: Some(self.version.source.clone()),
             target: Some(self.version.target.clone()),
@@ -154,6 +192,8 @@ mod tests {
                 ".",
             ],
         )?;
+        let review_base = commit()?;
+        let target = commit()?;
         let source = commit()?;
         let reference = "refs/merge-requests/0/5/1";
         git::git(origin, &["update-ref", reference, &source])?;
@@ -164,8 +204,8 @@ mod tests {
             discussions: None,
             version: crate::integration::Revision {
                 source: source.clone(),
-                base: base.clone(),
-                target: base.clone(),
+                base: review_base.clone(),
+                target: target.clone(),
                 source_ref: Some(reference.into()),
             },
         };
@@ -173,10 +213,61 @@ mod tests {
         std::fs::write(local.join("untracked"), "unsaved")?;
         let refs = git::git(local, &["show-ref", "--head"])?;
         assert!(git::git(local, &["cat-file", "-e", &source]).is_err());
+        // Count real fetches without contacting an external service.
+        use std::os::unix::fs::PermissionsExt;
+        let upload = local.join("upload");
+        std::fs::write(
+            &upload,
+            r#"#!/bin/sh
+echo fetch >> "$0.log"
+exec git-upload-pack "$@"
+"#,
+        )?;
+        std::fs::set_permissions(&upload, std::fs::Permissions::from_mode(0o755))?;
+        git::git(
+            local,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                upload.to_str().unwrap(),
+            ],
+        )?;
+        let count = || {
+            std::fs::read_to_string(local.join("upload.log"))
+                .unwrap()
+                .lines()
+                .count()
+        };
         request.fetch(&Operation::default(), local, "origin")?;
-        git::git(local, &["cat-file", "-e", &source])?;
+        assert_eq!(count(), 1);
+        for sha in [&source, &review_base, &target] {
+            git::git(local, &["cat-file", "-e", sha])?;
+        }
+        request.fetch(&Operation::default(), local, "origin")?;
+        assert_eq!(count(), 1);
+        let exact = commit()?;
+        request.version.source = exact.clone();
+        request.version.target = exact.clone();
+        assert_eq!(
+            request.missing_commits(&Operation::default(), local),
+            [exact.as_str()]
+        );
+        // The advertised version ref still points to the previous source.
+        request.fetch(&Operation::default(), local, "origin")?;
+        assert_eq!(count(), 3);
+        git::git(local, &["cat-file", "-e", &exact])?;
+        request.version.source = source.clone();
+        request.version.target = target.clone();
+        git::git(origin, &["update-ref", "refs/heads/main", &source])?;
+        assert_eq!(
+            String::from_utf8(git::git(local, &["rev-parse", "HEAD"])?)?.trim(),
+            base
+        );
         let op = Operation::default();
-        let (_, missing) = request.compare(&op, local, "origin")?;
+        let (compared, missing) = request.compare(&op, local, "origin")?;
+        assert_eq!(compared.head, source);
+        assert_eq!(compared.base, review_base);
+        assert_eq!(compared.target_tip, target);
         assert_eq!(missing.source.as_deref(), Some(source.as_str()));
         assert_eq!(
             missing.target.as_deref(),

@@ -1017,6 +1017,30 @@ impl Viewer {
             .value()
             .is_empty()
             .then(|| text.placeholder(hint, p.dim, width - zoom.px(button_width), w));
+        let progress = self
+            .review_busy()
+            .then(|| self.load_progress())
+            .flatten()
+            .map(|(message, token)| {
+                let (text, height) = text.message(message, None, width - zoom.px(88.), p, w);
+                let height = height.max(zoom.px(BUTTON_HEIGHT + 8.));
+                let cancel = button(
+                    ("cancel-review", session),
+                    "Cancel",
+                    false,
+                    p,
+                    cx,
+                    move |v, w, cx| v.cancel_load(&token, w, cx),
+                )
+                .debug_selector(|| "Cancel review".into());
+                let content = row()
+                    .w_full()
+                    .h(height * entrance.scale)
+                    .pr(dp(12.))
+                    .child(text.flex_1().min_w_0())
+                    .child(div().pb(dp(8.)).child(cancel));
+                (content, height)
+            });
         let message = if let Some(error) = &picker.review_error {
             Some(text.message(error, Some(Severity::Error), width, p, w))
         } else if picker.loading_history || external.is_some() {
@@ -1064,7 +1088,9 @@ impl Viewer {
         } else {
             row_height * picker.results.len() + bottom_padding
         };
-        let list_height = (notice_height + rows_height)
+        let list_height = progress
+            .as_ref()
+            .map_or(notice_height + rows_height, |(_, height)| *height)
             .min(row_height * 8 + bottom_padding)
             .min((available - fixed_height).max(px(0.)));
         let height = if picker.loading_history {
@@ -1140,14 +1166,18 @@ impl Viewer {
                 cx.stop_propagation();
                 cx.notify();
             }));
-        let results = (!picker.loading_history && list_height > px(0.)).then(|| {
-            self.picker_results(
+        let results = if let Some((progress, _)) = progress {
+            Some(progress)
+        } else if !picker.loading_history && list_height > px(0.) {
+            Some(self.picker_results(
                 layout,
                 scrolling.map(|(element, _)| element),
                 |ix| self.picker_row(ix, width, &text, w, cx),
                 cx,
-            )
-        });
+            ))
+        } else {
+            None
+        };
         let popup = if let Some(ui) = external {
             ui.modal(crate::integration::ReviewModal {
                 host: crate::integration::ReviewHost {

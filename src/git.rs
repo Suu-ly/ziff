@@ -1,4 +1,5 @@
 mod review_remote;
+mod tracking;
 mod working;
 use crate::{operation::Operation, worktrees::Checkout};
 use anyhow::{Context, Result, bail, ensure};
@@ -10,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+pub(crate) use tracking::TrackingRef;
 pub(crate) use working::{Snapshot, WORKTREE, WORKTREE_LABEL};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,33 +181,15 @@ impl RemoteBranch {
         format!("refs/remotes/{}/{}", self.remote, self.branch)
     }
 
-    pub fn fetch(&self, root: &Path) -> Result<String> {
-        let tracking = self.tracking_ref();
-        let spec = format!("refs/heads/{}:{tracking}", self.branch);
-        // Ignore configured ref maps and pruning, including single-branch clones.
-        git(
-            root,
-            &[
-                "fetch",
-                "--no-tags",
-                "--no-prune",
-                "--no-recurse-submodules",
-                "--no-write-fetch-head",
-                "--refmap=",
-                "--",
-                &self.remote,
-                &spec,
-            ],
-        )
-        .with_context(|| format!("Could not fetch {}/{}", self.remote, self.branch))?;
-        value(
+    pub(crate) fn short_name(&self, op: &Operation, root: &Path) -> Result<String> {
+        op.value(
             root,
             &[
                 "rev-parse",
                 "--verify",
                 "--abbrev-ref",
                 "--end-of-options",
-                &tracking,
+                &self.tracking_ref(),
             ],
         )
     }
@@ -380,7 +364,10 @@ fn default_branch(refs: &[BranchRef<'_>]) -> Option<DefaultBranch> {
     })
 }
 
-fn branches(op: &Operation, root: &Path) -> Result<(Vec<Branch>, Option<DefaultBranch>)> {
+pub(crate) fn branches(
+    op: &Operation,
+    root: &Path,
+) -> Result<(Vec<Branch>, Option<DefaultBranch>)> {
     let listing = op.git(
         root,
         &[
@@ -487,24 +474,27 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
 }
 
 impl Operation {
+    fn git_output(&self, root: &Path, args: &[&str]) -> Result<std::process::Output> {
+        self.output(
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args([
+                    "-c",
+                    "diff.suppressBlankEmpty=false",
+                    "-c",
+                    "color.ui=false",
+                    "-c",
+                    "core.quotePath=true",
+                ])
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0"),
+        )
+        .context("Launch Git")
+    }
+
     pub(crate) fn git(&self, root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-        let output = self
-            .output(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(root)
-                    .args([
-                        "-c",
-                        "diff.suppressBlankEmpty=false",
-                        "-c",
-                        "color.ui=false",
-                        "-c",
-                        "core.quotePath=true",
-                    ])
-                    .args(args)
-                    .env("GIT_TERMINAL_PROMPT", "0"),
-            )
-            .context("Launch Git")?;
+        let output = self.git_output(root, args)?;
         ensure!(
             output.status.success(),
             "{}",
@@ -575,6 +565,7 @@ pub struct Comparison<'a> {
     pub remote: ReviewRemote,
     pub loaded: Option<(&'a Path, &'a str, &'a str)>,
 }
+#[cfg(test)]
 pub fn compare_with_progress(
     comparison: Comparison<'_>,
     current: impl Fn() -> bool,
@@ -668,10 +659,9 @@ pub fn compare_in(
             return resolve(sha);
         }
         match remote {
-            Some(head) => head
-                .tip
-                .clone()
-                .with_context(|| format!("Could not verify {name} on the remote")),
+            Some(head) => head.tip.clone().with_context(|| {
+                format!("Could not verify {name} on the remote. Check Git access and retry.")
+            }),
             None => resolve(name),
         }
     };

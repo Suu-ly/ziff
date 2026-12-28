@@ -285,6 +285,284 @@ fn remote_fixture() -> (tempfile::TempDir, tempfile::TempDir) {
 }
 
 #[test]
+fn latest_respects_mappings_and_falls_back_for_unmapped_tracking_refs() {
+    use git::TrackingRef::Existing;
+    let (upstream, local) = remote_fixture();
+    let origin = upstream.path();
+    let root = local.path();
+    let mapped = "refs/remotes/origin/topic";
+    let unmapped = "refs/remotes/origin/team/other";
+    let original = revision_id(root, "main");
+    run(origin, &["branch", "release/topic", "main"]);
+    run(
+        root,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/release/*:refs/remotes/origin/*",
+        ],
+    );
+    run(root, &["fetch", "-q", "origin"]);
+    run(root, &["update-ref", unmapped, &original]);
+    run(origin, &["commit", "--allow-empty", "-qm", "move topic"]);
+    run(origin, &["branch", "-f", "release/topic", "team/published"]);
+    let op = crate::operation::Operation::default();
+    op.fetch_latest(root, [Existing(mapped)]).unwrap();
+    assert_eq!(
+        revision_id(root, mapped),
+        revision_id(origin, "release/topic")
+    );
+    assert_ne!(revision_id(root, mapped), revision_id(origin, "topic"));
+
+    // An exact mapping no longer covers team/other. Its same-name fallback remains usable.
+    run(
+        root,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/release/topic:refs/remotes/origin/topic",
+        ],
+    );
+    op.fetch_latest(root, [Existing(mapped), Existing(unmapped)])
+        .unwrap();
+    assert_eq!(
+        revision_id(root, unmapped),
+        revision_id(origin, "team/other")
+    );
+    assert_eq!(
+        revision_id(root, mapped),
+        revision_id(origin, "release/topic")
+    );
+    assert_eq!(revision_id(root, "HEAD"), original);
+    assert_eq!(revision_id(root, "origin/main"), original);
+}
+
+#[test]
+fn latest_protects_a_discovered_destination_claimed_by_another_remote() {
+    let (upstream, local) = remote_fixture();
+    let root = local.path();
+    let discovery = git::discover_branches(root, &[]).unwrap();
+    let selected = discovery
+        .heads
+        .iter()
+        .find(|b| b.name == "origin/topic")
+        .unwrap();
+    run(
+        root,
+        &["remote", "add", "team", upstream.path().to_str().unwrap()],
+    );
+    run(
+        root,
+        &[
+            "config",
+            "remote.team.fetch",
+            "+refs/heads/main:refs/remotes/origin/topic",
+        ],
+    );
+    let before = git::git(root, &["show-ref"]).unwrap();
+    let op = crate::operation::Operation::default();
+    let discovered = git::TrackingRef::Discovered(selected.fetch.as_ref().unwrap());
+    let error = op.fetch_latest(root, [discovered]).unwrap_err();
+    assert!(error.to_string().contains("origin/topic"));
+    assert_eq!(git::git(root, &["show-ref"]).unwrap(), before);
+
+    // Once tracked, the configured source belongs to team despite the local prefix.
+    run(root, &["fetch", "-q", "team"]);
+    run(upstream.path(), &["branch", "-f", "main", "topic"]);
+    run(
+        root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            root.join("offline").to_str().unwrap(),
+        ],
+    );
+    op.fetch_latest(root, [git::TrackingRef::Existing(&selected.full)])
+        .unwrap();
+    assert_eq!(
+        revision_id(root, &selected.full),
+        revision_id(upstream.path(), "main")
+    );
+}
+
+#[test]
+fn latest_rejects_ambiguous_and_excluded_branches_before_fetching() {
+    use git::TrackingRef::Existing;
+    let (upstream, local) = remote_fixture();
+    let root = local.path();
+    let main = "refs/remotes/origin/main";
+    let topic = "refs/remotes/origin/topic";
+    run(root, &["update-ref", topic, "main"]);
+    run(upstream.path(), &["branch", "-f", "main", "topic"]);
+    let before = git::git(root, &["show-ref"]).unwrap();
+    let op = crate::operation::Operation::default();
+    for spec in [
+        "+refs/heads/topic:refs/remotes/origin/main",
+        "^refs/heads/topic",
+    ] {
+        run(root, &["config", "--add", "remote.origin.fetch", spec]);
+        assert!(
+            op.fetch_latest(root, [Existing(main), Existing(topic)])
+                .is_err(),
+            "{spec}"
+        );
+        assert_eq!(git::git(root, &["show-ref"]).unwrap(), before);
+        run(
+            root,
+            &[
+                "config",
+                "--replace-all",
+                "remote.origin.fetch",
+                "+refs/heads/main:refs/remotes/origin/main",
+            ],
+        );
+    }
+}
+
+#[gpui::test]
+fn selecting_and_refreshing_latest_fetches_both_tracking_refs(cx: &mut gpui::TestAppContext) {
+    let (upstream, local) = remote_fixture();
+    let origin = upstream.path();
+    let root = local.path();
+    let original = revision_id(root, "main");
+    run(
+        root,
+        &["update-ref", "refs/remotes/origin/topic", &original],
+    );
+    let (_data, view, cx) = open_view(&local, cx);
+    let choose = |cx: &mut VisualTestContext, side, name| {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.pick_revision(PickerKind::Branch(side), w, cx);
+                let id = v
+                    .picker
+                    .as_ref()
+                    .unwrap()
+                    .branches
+                    .iter()
+                    .position(|b| b.name == name)
+                    .unwrap();
+                v.choose_result(id, w, cx);
+            })
+        });
+        cx.run_until_parked();
+    };
+    let refresh = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+        cx.run_until_parked();
+    };
+    let check = |cx: &mut VisualTestContext, head: &str, tip: &str| {
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.review.head, head, "{}", v.error);
+            assert_eq!(v.review.target_tip, tip);
+            assert_eq!(v.review.base, tip);
+            assert!(v.load_progress().is_none());
+        });
+    };
+    choose(cx, RefSide::Target, "origin/main");
+    run(origin, &["branch", "-f", "main", "topic"]);
+    run(origin, &["commit", "--allow-empty", "-qm", "advanced"]);
+    choose(cx, RefSide::Source, "origin/topic");
+    let advanced = revision_id(origin, "topic");
+    let tip = revision_id(origin, "main");
+    check(cx, &advanced, &tip);
+    assert_eq!(revision_id(root, "origin/main"), tip);
+    assert_eq!(revision_id(root, "origin/topic"), advanced);
+    // Rewrite both tips and keep the checkout untouched.
+    run(origin, &["branch", "-f", "main", &original]);
+    run(origin, &["switch", "-q", "main"]);
+    run(origin, &["branch", "-f", "topic", &tip]);
+    refresh(cx);
+    check(cx, &tip, &original);
+    assert_eq!(revision_id(root, "HEAD"), original);
+    // Latest must not trust the commit that happened to be first when the picker opened.
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.pick_revision(PickerKind::Commit(RefSide::Source), w, cx);
+        })
+    });
+    cx.run_until_parked();
+    run(origin, &["switch", "-q", "topic"]);
+    run(
+        origin,
+        &["commit", "--allow-empty", "-qm", "moved while choosing"],
+    );
+    cx.simulate_input("Latest");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let current = revision_id(origin, "topic");
+    check(cx, &current, &original);
+    advance_animation(cx, 200);
+    assert!(cx.update(|_, cx| view.read(cx).toasts.ids().is_empty()));
+    // A deleted target must fail the whole comparison, even with a cached ref.
+    run(origin, &["branch", "-D", "main"]);
+    run(origin, &["commit", "--allow-empty", "-qm", "late source"]);
+    refresh(cx);
+    check(cx, &current, &original);
+    assert_eq!(revision_id(root, "origin/topic"), current);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.error.contains("origin/main"), "{}", v.error);
+        assert!(!v.error.contains("origin/topic"), "{}", v.error);
+    });
+}
+
+#[gpui::test]
+fn slow_picker_shows_one_cancellable_toast_and_ignores_late_results(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let (release, gate) = async_channel::bounded(1);
+    let head = cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.comparison_gate = Some(gate);
+            v.pick_revision(PickerKind::Branch(RefSide::Source), w, cx);
+            let main = v
+                .picker
+                .as_ref()
+                .unwrap()
+                .branches
+                .iter()
+                .position(|b| b.name == "main")
+                .unwrap();
+            v.choose_result(main, w, cx);
+            v.review.head.clone()
+        })
+    });
+    cx.run_until_parked();
+    let count = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.review_toasts(cx)
+                    .iter()
+                    .filter(|t| t.kind == crate::viewer::ToastKind::LoadProgress)
+                    .count()
+            })
+        })
+    };
+    advance_animation(cx, 149);
+    assert_eq!(count(cx), 0);
+    advance_animation(cx, 1);
+    assert_eq!(count(cx), 1);
+    cx.simulate_keystrokes("escape");
+    advance_animation(cx, 350);
+    assert_eq!(count(cx), 1);
+    let cancel = cx.debug_bounds("Cancel comparison").unwrap();
+    cx.simulate_click(cancel.center(), Default::default());
+    cx.run_until_parked();
+    assert_eq!(count(cx), 0);
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.review.head, head);
+        assert!(v.pending.is_none() && v.incoming.is_none() && v.load_progress().is_none());
+        assert!(v.error.is_empty());
+    });
+}
+
+#[test]
 fn remote_discovery_respects_tracking_refs_and_only_fetches_the_selected_head() {
     let (upstream, local) = remote_fixture();
     let root = local.path();
@@ -335,8 +613,19 @@ fn remote_discovery_respects_tracking_refs_and_only_fetches_the_selected_head() 
         .iter()
         .find(|r| r.name == "origin/team/published")
         .unwrap();
+    let op = crate::operation::Operation::default();
+    op.fetch_latest(
+        root,
+        [git::TrackingRef::Discovered(branch.fetch.as_ref().unwrap())],
+    )
+    .unwrap();
     assert_eq!(
-        branch.fetch.as_ref().unwrap().fetch(root).unwrap(),
+        branch
+            .fetch
+            .as_ref()
+            .unwrap()
+            .short_name(&op, root)
+            .unwrap(),
         branch.name
     );
     assert_eq!(

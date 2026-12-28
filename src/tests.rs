@@ -37,6 +37,13 @@ fn run(root: &Path, args: &[&str]) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+fn revision_id(root: &Path, name: &str) -> String {
+    String::from_utf8(git::git(root, &["rev-parse", "--verify", name]).unwrap())
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
 fn commit(root: &Path, message: &str) {
     run(root, &["add", "--all"]);
     run(root, &["commit", "--quiet", "-m", message]);
@@ -865,7 +872,9 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     for branch in ["i", unicode_branch] {
         run(root, &["branch", branch, "main"]);
     }
-    let remote_branch = format!("origin/{}/{}", "長い名前".repeat(15), "abcdef".repeat(24));
+    let published = format!("{}/{}", "長い名前".repeat(15), "abcdef".repeat(24));
+    let remote_branch = format!("origin/{published}");
+    run(root, &["branch", &published, "main"]);
     run(root, &["remote", "add", "origin", root.to_str().unwrap()]);
     run(
         root,

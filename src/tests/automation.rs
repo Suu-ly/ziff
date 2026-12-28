@@ -32,6 +32,188 @@ pub(super) fn request(
 }
 
 #[gpui::test]
+fn cancelling_a_cli_load_reports_cancellation_and_preserves_the_view(
+    cx: &mut gpui::TestAppContext,
+) {
+    let repo = panels::comparison(1);
+    let root = repo.path();
+    let (_data, view, cx) = open_with(&repo, integration::fixture(root), cx);
+    let before = request(cx, &view, root, Intent::Status);
+    let (reply, result) = std::sync::mpsc::channel();
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            let intent = Intent::OpenReview {
+                link: "review:slow".into(),
+                selection: None,
+            };
+            v.agent_request(
+                Request {
+                    directory: root.into(),
+                    intent,
+                    reply,
+                },
+                w,
+                cx,
+            );
+            let (_, token) = v.load_progress().unwrap();
+            v.cancel_load(&token, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(result.try_recv().unwrap()["error"]["code"], "cancelled");
+    assert_eq!(request(cx, &view, root, Intent::Status), before);
+}
+
+#[gpui::test]
+fn cli_latest_fetches_the_implicit_default_and_preserves_pins(cx: &mut gpui::TestAppContext) {
+    let (upstream, checkout) = integration::remote_review_checkout();
+    let root = checkout.path();
+    let origin = upstream.path();
+    let (_data, view, cx) = open_view(&checkout, cx);
+    let compare = |cx: &mut VisualTestContext, target: &str, target_rev| {
+        request(
+            cx,
+            &view,
+            root,
+            Intent::Compare {
+                direct: false,
+                source: "main".into(),
+                target: target.into(),
+                source_rev: None,
+                target_rev,
+            },
+        )
+    };
+    let old = revision_id(root, "origin/main");
+    run(origin, &["commit", "--allow-empty", "-qm", "new default"]);
+    let tip = revision_id(origin, "main");
+    let pinned = compare(cx, "", Some(old.clone()));
+    assert_eq!(pinned["target"]["commit"], old, "{pinned}");
+    assert_eq!(revision_id(root, "origin/main"), old);
+
+    let implicit = compare(cx, "", None);
+    assert_eq!(implicit["target"]["commit"], tip, "{implicit}");
+    let explicit = compare(cx, "origin/main", None);
+    assert_eq!(explicit["target"], implicit["target"], "{explicit}");
+}
+
+#[gpui::test]
+fn cli_latest_rejects_a_skipped_shallow_update(cx: &mut gpui::TestAppContext) {
+    let (upstream, checkout) = integration::remote_review_checkout();
+    let root = checkout.path();
+    let (_data, view, cx) = open_view(&checkout, cx);
+    let before = request(cx, &view, root, Intent::Status);
+    let old = revision_id(root, "origin/main");
+    run(
+        upstream.path(),
+        &["commit", "--allow-empty", "-qm", "new root"],
+    );
+    let shallow = tempfile::tempdir().unwrap();
+    run(
+        shallow.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            "--depth=1",
+            upstream.path().to_str().unwrap(),
+            ".",
+        ],
+    );
+    run(
+        root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            shallow.path().to_str().unwrap(),
+        ],
+    );
+    // Git can exit successfully while skipping a ref that requires new shallow roots.
+    let reply = request(
+        cx,
+        &view,
+        root,
+        Intent::Compare {
+            direct: false,
+            source: "main".into(),
+            target: "origin/main".into(),
+            source_rev: None,
+            target_rev: None,
+        },
+    );
+    assert_eq!(reply["error"]["code"], "load_failed", "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("origin/main")
+    );
+    assert_eq!(revision_id(root, "origin/main"), old);
+    assert_eq!(request(cx, &view, root, Intent::Status), before);
+}
+
+#[gpui::test]
+fn remote_comparisons_verify_each_remote_and_skip_pins(cx: &mut gpui::TestAppContext) {
+    let (upstream, checkout) = integration::remote_review_checkout();
+    let origin = upstream.path();
+    let root = checkout.path();
+    run(root, &["remote", "add", "team", origin.to_str().unwrap()]);
+    run(
+        root,
+        &[
+            "update-ref",
+            "refs/remotes/team/remote-topic",
+            "origin/main",
+        ],
+    );
+    let (_data, view, cx) = open_view(&checkout, cx);
+    run(
+        origin,
+        &["commit", "--allow-empty", "-qm", "updated target"],
+    );
+    let rev = |name| revision_id(origin, name);
+    let send = |cx: &mut VisualTestContext, source_rev| {
+        request(
+            cx,
+            &view,
+            root,
+            Intent::Compare {
+                direct: false,
+                source: "team/remote-topic".into(),
+                target: "origin/main".into(),
+                source_rev,
+                target_rev: None,
+            },
+        )
+    };
+    let ready = send(cx, None);
+    assert_eq!(ready["status"], "ready", "{ready}");
+    assert_eq!(ready["source"]["commit"], rev("remote-topic"));
+    assert_eq!(ready["target"]["commit"], rev("main"));
+    run(
+        root,
+        &[
+            "remote",
+            "set-url",
+            "team",
+            root.join("missing").to_str().unwrap(),
+        ],
+    );
+    let offline = send(cx, None);
+    assert!(
+        offline["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("team/remote-topic")
+    );
+    assert_eq!(request(cx, &view, root, Intent::Status), ready);
+    let pinned = send(cx, Some(rev("remote-topic")));
+    assert_eq!(pinned["status"], "ready", "{pinned}");
+    assert_eq!(pinned["source"]["revision"], "commit");
+}
+
+#[gpui::test]
 fn local_actions_follow_the_mounted_snapshot_and_save_exact_notes(cx: &mut gpui::TestAppContext) {
     let repo = panels::comparison(1);
     let root = repo.path();

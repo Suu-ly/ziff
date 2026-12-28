@@ -196,6 +196,43 @@ struct BranchSnapshot {
     merged: Arc<[git::Branch]>,
 }
 
+impl ComparisonRequest {
+    pub(super) fn refresh_latest(
+        &mut self,
+        op: &Operation,
+        root: &std::path::Path,
+        refs: &[git::Branch],
+    ) -> anyhow::Result<()> {
+        let tracking = |side, name: &str| {
+            if let Some((selected, branch)) = &self.fetch
+                && *selected == side
+            {
+                Some(git::TrackingRef::Discovered(branch))
+            } else {
+                git::Branch::tracking_ref(refs, name)
+            }
+        };
+        let mut latest = Vec::new();
+        if self.pins.source.is_none() && self.remote.source.is_none() {
+            latest.extend(tracking(RefSide::Source, &self.source));
+        }
+        if self.pins.target.is_none() && self.remote.target.is_none() {
+            latest.extend(tracking(RefSide::Target, &self.target));
+        }
+        op.fetch_latest(root, latest)?;
+        if let Some((side, branch)) = &self.fetch {
+            let name = branch.short_name(op, root)?;
+            match side {
+                RefSide::Source => self.source = name,
+                RefSide::Target => self.target = name,
+            }
+        }
+        self.remote.refresh(op, root);
+        self.remote.unpin_latest(&mut self.pins);
+        Ok(())
+    }
+}
+
 impl BranchSnapshot {
     fn new(heads: Arc<[git::Branch]>, refs: Arc<[git::Branch]>) -> Self {
         let merged = git::merge_branches(&refs, &heads);
@@ -656,6 +693,8 @@ impl Viewer {
                     && side.pin(&pins).is_none()
                 {
                     self.dismiss_picker(w, cx);
+                    // Keep the MR's recorded comparison while rechecking both labels.
+                    self.refresh(cx);
                     return;
                 }
                 side.set_pin(&mut pins, choice.pinned_sha.map(str::to_owned));

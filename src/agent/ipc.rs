@@ -17,6 +17,15 @@ use std::{
 pub(super) const MAX_MESSAGE: u64 = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(240);
 
+fn reply_timeout(loads_review: bool) -> Duration {
+    if loads_review {
+        // Allow sign-in, API calls, the full fetch and comparison, plus dispatch.
+        TIMEOUT + crate::operation::FETCH_TIMEOUT + crate::operation::COMPARISON_TIMEOUT
+    } else {
+        TIMEOUT
+    }
+}
+
 fn socket_path(profile: &str) -> Result<PathBuf> {
     ensure!(
         profile
@@ -106,7 +115,7 @@ fn connect(path: &Path, launch: bool) -> Result<UnixStream> {
 
 pub(super) fn send(request: &Invocation, launch: bool) -> Result<Value> {
     let stream = connect(&socket_path(&request.profile)?, launch)?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_read_timeout(Some(reply_timeout(launch)))?;
     write(&stream, request)?;
     read(&stream).context("Could not confirm command result")
 }
@@ -123,6 +132,10 @@ fn handle(
         "Expected an absolute directory"
     );
     let intent = registry.resolve(&request)?;
+    let timeout = reply_timeout(matches!(
+        intent,
+        Intent::OpenReview { .. } | Intent::Compare { .. }
+    ));
     let (reply, result) = mpsc::channel();
     if requests
         .try_send(Request {
@@ -135,7 +148,7 @@ fn handle(
         bail!("Ziff is busy or closing");
     }
     result
-        .recv_timeout(TIMEOUT)
+        .recv_timeout(timeout)
         .context("Ziff did not confirm the result")
 }
 
@@ -173,6 +186,13 @@ pub(crate) fn listen(registry: Registry) -> Result<async_channel::Receiver<Reque
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_deadline_allows_login_and_a_full_fetch_only_for_loads() {
+        let combined = Duration::from_secs(180 + 15 + 300 + 45);
+        assert!(reply_timeout(true) > combined);
+        assert_eq!(reply_timeout(false), Duration::from_secs(240));
+    }
 
     #[test]
     fn socket_confirms_results_and_rejects_other_profiles_and_versions_before_dispatch() {

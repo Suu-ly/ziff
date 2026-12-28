@@ -28,6 +28,20 @@ fn prepare(
             source_rev,
             target_rev,
         } => {
+            if source_rev.is_none() || target_rev.is_none() {
+                let (refs, default) = git::branches(op, directory)?;
+                let target = if target.is_empty() {
+                    default.as_ref().map_or(source.as_str(), |d| &d.name)
+                } else {
+                    &target
+                };
+                let latest = [(source.as_str(), &source_rev), (target, &target_rev)]
+                    .into_iter()
+                    .filter(|(_, pin)| pin.is_none())
+                    .filter_map(|(name, _)| git::Branch::tracking_ref(&refs, name));
+                op.fetch_latest(directory, latest)?;
+            }
+            op.begin_comparison()?;
             let mut review = git::compare_in(
                 op,
                 git::Comparison {
@@ -45,6 +59,7 @@ fn prepare(
                 || op.current(),
                 |_, _| {},
             )?;
+            op.report("Indexing changes…");
             let index = Index::prepare(&mut review.files, || op.current())
                 .context("Comparison timed out")?;
             Ok(Prepared::Local(Box::new(review), Arc::new(index)))
@@ -52,6 +67,7 @@ fn prepare(
         Intent::OpenReview { link, selection } => {
             let provider = provider.context("Review extension unavailable")?;
             provider.validate(&link).map_err(anyhow::Error::msg)?;
+            op.report("Checking your account…");
             let session = provider.authenticate(op)?;
             let step = external::prepare_agent_review(
                 provider,
@@ -302,8 +318,12 @@ impl Viewer {
                 let generation = self.generation;
                 let provider = self.integration.as_ref().map(|i| i.provider.clone());
                 let window = self.window;
-                let owner = Arc::new(());
-                let op = Operation::new(Arc::downgrade(&owner), Duration::from_secs(45));
+                let token = Arc::downgrade(self.review_load.insert(Arc::new(())));
+                let api_budget =
+                    matches!(open, Intent::OpenReview { .. }).then_some(external::LOAD_TIMEOUT);
+                let mut op = Operation::cli(token.clone(), api_budget);
+                self.track_progress(&mut op, token.clone(), cx);
+                cx.notify();
                 let worker = op.clone();
                 let task = cx.background_spawn(async move {
                     prepare(open, &directory, provider.as_deref(), &worker)
@@ -314,12 +334,24 @@ impl Viewer {
                     let result = task.await;
                     let _ = window.update(cx, |_, w, cx| {
                         let _ = this.update(cx, |v, cx| {
+                            if generation != v.generation {
+                                let _ = reply.send(error(
+                                    "superseded",
+                                    "The comparison changed during loading",
+                                ));
+                                return;
+                            }
+                            if token.strong_count() == 0 {
+                                let _ = reply.send(error("cancelled", "Loading cancelled"));
+                                return;
+                            }
+                            v.review_load = None;
+                            v.clear_progress();
+                            cx.notify();
                             let response = if let Some(conflict) = v.switch_conflict() {
                                 conflict
-                            } else if generation != v.generation {
-                                error("superseded", "The comparison changed during loading")
-                            } else if !op.current() {
-                                error("timeout", "Loading the comparison timed out")
+                            } else if op.remaining().is_zero() {
+                                error("timeout", op.timeout_message())
                             } else {
                                 match result {
                                     Ok(prepared) => v.install_agent_review(prepared, w, cx),
@@ -329,7 +361,6 @@ impl Viewer {
                             let _ = reply.send(response);
                         });
                     });
-                    drop(owner);
                 })
                 .detach();
             }

@@ -11,6 +11,7 @@ mod hover;
 mod loading;
 pub(crate) use loading::ReviewCounts;
 mod notes;
+mod progress;
 mod recovery;
 mod refresh;
 mod revisions;
@@ -311,7 +312,8 @@ pub struct Viewer {
     pub(crate) picker_gate: Option<async_channel::Receiver<()>>,
     #[cfg(test)]
     pub(crate) discovery_gate: Option<async_channel::Receiver<()>>,
-    comparison_generation: Arc<AtomicU64>,
+    comparison_owner: Option<Arc<()>>,
+    progress: Option<progress::LoadProgress>,
     pub(crate) search_generation: Arc<AtomicU64>,
     pub search_options: Options,
     #[cfg(test)]
@@ -765,7 +767,8 @@ impl Viewer {
             picker_gate: None,
             #[cfg(test)]
             discovery_gate: None,
-            comparison_generation: Default::default(),
+            comparison_owner: None,
+            progress: None,
             search_generation: Default::default(),
             search_options: Default::default(),
             #[cfg(test)]
@@ -1127,9 +1130,8 @@ impl Viewer {
         self.editor_warning = None;
         self.editor_request += 1;
         self.generation += 1;
-        let generation = self.generation;
-        let versions = self.comparison_generation.clone();
-        versions.store(generation as u64, Ordering::Release);
+        self.comparison_owner = None;
+        self.clear_progress();
         self.incoming = None;
         self.syntax.pause();
         self.hover.deprecations.pause();
@@ -1150,7 +1152,12 @@ impl Viewer {
         }
         self.begin_comparison(request.trigger == LoadTrigger::Refresh);
         let generation = self.generation;
-        let versions = self.comparison_generation.clone();
+        let token = Arc::downgrade(self.comparison_owner.insert(Arc::new(())));
+        let mut op = crate::operation::Operation::new(token.clone(), Duration::MAX);
+        if request.trigger != LoadTrigger::Repository {
+            self.track_progress(&mut op, token, cx);
+        }
+        let refs = self.review.refs.clone();
         let root = self.state.repo.clone();
         self.pending = Some(request.clone());
         self.error.clear();
@@ -1182,23 +1189,14 @@ impl Viewer {
         })
         .detach();
         let work = cx.background_spawn(async move {
-            let current = || versions.load(Ordering::Acquire) == generation as u64;
+            let current = || op.current();
             let mut request = request;
-            if let Some((side, remote)) = request.fetch {
-                anyhow::ensure!(current(), "Comparison cancelled");
-                let name = remote.fetch(&root)?;
-                match side {
-                    RefSide::Source => request.source = name,
-                    RefSide::Target => request.target = name,
-                }
+            if request.trigger != LoadTrigger::Repository {
+                request.refresh_latest(&op, &root, &refs)?;
             }
-            if refresh || matches!(request.trigger, LoadTrigger::Picker(PickerKind::Branch(_))) {
-                request
-                    .remote
-                    .refresh(&crate::operation::Operation::default(), &root);
-                request.remote.unpin_latest(&mut request.pins);
-            }
-            let mut review = git::compare_with_progress(
+            op.begin_comparison()?;
+            let mut review = git::compare_in(
+                &op,
                 git::Comparison {
                     direct: false,
                     root: &root,
@@ -1228,6 +1226,7 @@ impl Viewer {
                     .await
                     .map_err(|_| anyhow::anyhow!("Comparison interrupted"))?;
             }
+            op.report("Indexing changes…");
             let index = Arc::new(
                 Index::prepare(&mut review.files, current)
                     .ok_or_else(|| anyhow::anyhow!("Comparison cancelled"))?,
@@ -1252,7 +1251,11 @@ impl Viewer {
                     return;
                 }
                 this.pending = None;
-
+                this.comparison_owner = None;
+                // A CLI request may already be loading during repository startup.
+                if this.review_load.is_none() {
+                    this.clear_progress();
+                }
                 match result {
                     Ok((review, index, mapped)) => {
                         let preserve = refresh

@@ -425,6 +425,53 @@ fn loading_protects_the_link_and_panel(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+fn cancelling_inline_progress_keeps_the_link_and_previous_comparison(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (upstream, checkout) = remote_review_checkout();
+    let (_data, view, cx) = open_with(&checkout, fixture(upstream.path()), cx);
+    let (release, gate) = async_channel::bounded(1);
+    cx.simulate_keystrokes("cmd-n");
+    advance_animation(cx, 250);
+    let input = cx.debug_bounds("Picker placeholder").unwrap();
+    cx.simulate_input("review:21");
+    let head = cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.comparison_gate = Some(gate);
+            v.submit_review(None, cx);
+            v.review.head.clone()
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    advance_animation(cx, 250);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.review_busy());
+        assert_eq!(v.load_progress().unwrap().0, "Indexing changes…");
+        assert!(v.toasts.ids().is_empty());
+    });
+    let message = cx.debug_bounds("Picker message").unwrap();
+    assert_eq!(message.left(), input.left());
+    let cancel = cx.debug_bounds("Cancel review").unwrap();
+    cx.simulate_click(cancel.center(), Default::default());
+    cx.run_until_parked();
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.load_progress().is_none() && v.session.is_none());
+        assert_eq!(v.review.head, head);
+        assert!(v.picker.as_ref().unwrap().review_error.is_none());
+        assert_eq!(v.ui.quick.read(cx).value().as_str(), "review:21");
+        assert!(v.review_link(None, cx).is_some());
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).session.is_some()));
+}
+
+#[gpui::test]
 fn timeout_unlocks_the_panel_for_retry(cx: &mut gpui::TestAppContext) {
     let repo = panels::comparison(1);
     let (_data, view, cx) = open_with(&repo, fixture(repo.path()), cx);

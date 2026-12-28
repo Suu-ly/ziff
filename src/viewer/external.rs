@@ -5,8 +5,6 @@ use crate::integration::{
 use anyhow::{Context as _, Result, ensure};
 
 pub(super) const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
-const TIMED_OUT: &str =
-    "Loading the review timed out after 15 seconds. Check your network and retry.";
 
 pub(super) fn link_error(integration: &Integration, input: &str) -> Option<String> {
     if input.trim().is_empty() {
@@ -107,6 +105,7 @@ impl Load {
     ) -> Result<Step> {
         let current = || op.current();
         ensure!(current(), "Cancelled");
+        op.report("Resolving the review link…");
         let target = match self.link {
             Link::Request(target) => target,
             Link::Input(input) => {
@@ -120,6 +119,7 @@ impl Load {
                 choices.pop().context("No reviews found.")?.target
             }
         };
+        op.report("Checking the local repository…");
         let Some(remote) = integration::matching_remote(op, &self.checkout, |url| {
             provider.matches_remote(&target, url)
         }) else {
@@ -131,11 +131,13 @@ impl Load {
             return Ok(Step::Checkout(target));
         };
         ensure!(current(), "Cancelled");
+        op.report("Loading the review…");
         let snapshot = provider.load(Request {
             operation: op,
             value: &target,
         })?;
         let (mut review, display_pins) = snapshot.compare(op, &self.checkout, &remote)?;
+        op.report("Indexing changes…");
         let index = Index::prepare(&mut review.files, current)
             .ok_or_else(|| anyhow::anyhow!("Cancelled"))?;
         let notes = snapshot.notes(&review, provider.id(), &target, &provider.label(&target));
@@ -200,6 +202,7 @@ impl Viewer {
             self.dismiss_picker(w, cx);
             self.commit_swatches();
             self.review_load = None;
+            self.clear_progress();
             let mut picker = self.new_picker(w.focused(cx));
             picker.kind = PickerKind::External;
             self.picker = Some(picker);
@@ -283,8 +286,10 @@ impl Viewer {
 
     fn load_external(&mut self, load: Load, cx: &mut Context<Self>) {
         let token = Arc::downgrade(self.review_load.insert(Arc::new(())));
-        let op = Operation::new(token.clone(), load.budget);
+        let mut op = Operation::new(token.clone(), load.budget);
         let reason = load.reason;
+        self.track_progress(&mut op, token.clone(), cx);
+        op.report("Checking your account…");
         self.watch_external(op.clone(), token.clone(), reason, cx);
         let worker = op.clone();
         let window = self.window;
@@ -306,9 +311,15 @@ impl Viewer {
             (session, result)
         });
         let loading = self.storage.loading();
+        #[cfg(test)]
+        let gate = self.comparison_gate.take();
         cx.spawn(async move |this, cx| {
             let _loading = loading;
             let (session, result) = task.await;
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.recv().await;
+            }
             if token.strong_count() == 0 {
                 return;
             }
@@ -318,6 +329,7 @@ impl Viewer {
                         return;
                     }
                     v.review_load = None;
+                    v.clear_progress();
                     if session == SessionChange::SignedIn
                         && let Some(i) = &v.integration
                     {
@@ -325,7 +337,7 @@ impl Viewer {
                     }
                     let remaining = op.remaining();
                     if remaining.is_zero() {
-                        v.review_failed(reason, TIMED_OUT.into(), cx);
+                        v.review_failed(reason, op.timeout_message().into(), cx);
                         return;
                     }
                     match result {
@@ -369,16 +381,12 @@ impl Viewer {
                 if left.is_zero() {
                     let _ = this.update(cx, |v, cx| {
                         v.review_load = None;
-                        let message = if op.signing_in() {
-                            "Sign-in timed out. Please try again."
-                        } else {
-                            TIMED_OUT
-                        };
-                        v.review_failed(reason, message.into(), cx);
+                        v.clear_progress();
+                        v.review_failed(reason, op.timeout_message().into(), cx);
                     });
                     return;
                 }
-                // The browser sign-in deadline may have replaced the network deadline.
+                // Sign-in, fetch and comparison each have their own deadline.
                 delay = left.min(Duration::from_millis(200));
             }
         })

@@ -1,5 +1,12 @@
 # Ziff changelog
 
+## 3.0.2 — 2026-12-28
+
+- Selecting a branch, choosing **Latest** or refreshing now fetches both remote sides set to **Latest**. Ziff respects Git fetch mappings, preserves pinned revisions and keeps the previous comparison open if verification fails.
+- Slow branch and commit changes show progress. Choose **Cancel** to stop loading and keep your current comparison.
+- When you omit `--target`, `ziff compare` now fetches the latest remote default branch unless you pin its revision.
+- External reviews fetch missing commits together. Git fetch has up to five minutes including retries, separate from the 15-second API timeout.
+
 ## 3.0.1 — 2026-12-27
 
 - The selected tab now slides between Diff and File while the labels and icons stay in place.

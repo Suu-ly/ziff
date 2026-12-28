@@ -42,6 +42,7 @@ pub(crate) enum ToastKind {
     Success,
     Definition,
     DefinitionProgress,
+    LoadProgress,
     Filter,
     Indentation,
 }
@@ -49,7 +50,11 @@ pub(crate) enum ToastKind {
 impl ToastKind {
     fn duration(self) -> Option<Duration> {
         match self {
-            Self::Error | Self::Filter | Self::Indentation | Self::DefinitionProgress => None,
+            Self::Error
+            | Self::Filter
+            | Self::Indentation
+            | Self::DefinitionProgress
+            | Self::LoadProgress => None,
             Self::Warning => Some(DISPLAY_TIME),
             Self::Success => Some(Duration::from_secs(4)),
             Self::Definition => Some(Duration::from_secs(3)),
@@ -328,7 +333,17 @@ pub(crate) struct Toasts {
 }
 
 impl Toasts {
-    fn insert(&mut self, kind: ToastKind, message: SharedString) -> usize {
+    pub(super) fn update_progress(&mut self, id: usize, message: &'static str) {
+        if let Some(toast) = self.messages.get_mut(&id) {
+            toast.message = message.into();
+        }
+    }
+
+    pub(super) fn remove_progress(&mut self, id: usize) {
+        self.messages.remove(&id);
+    }
+
+    pub(super) fn insert(&mut self, kind: ToastKind, message: SharedString) -> usize {
         self.next += 1;
         let clock = ToastClock {
             remaining: kind.duration(),

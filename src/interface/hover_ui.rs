@@ -391,6 +391,31 @@ impl Viewer {
         let id = frame.id;
         let target = ToastTarget::Review(id);
         let severity = match frame.kind {
+            ToastKind::LoadProgress => {
+                let message = row()
+                    .min_w_0()
+                    .gap_2()
+                    .child(spinner(p.dim, 12))
+                    .child(label(frame.message, p.text).flex_1().min_w_0().truncate())
+                    .when_some(self.load_progress(), |row, (_, token)| {
+                        row.child(
+                            button(
+                                ("cancel-comparison", id),
+                                "Cancel",
+                                false,
+                                p,
+                                cx,
+                                move |v, w, cx| v.cancel_load(&token, w, cx),
+                            )
+                            .debug_selector(|| "Cancel comparison".into()),
+                        )
+                    });
+                let card = self
+                    .feedback_card(p)
+                    .debug_selector(|| "Comparison progress toast".into())
+                    .child(message);
+                return target.card(card, frame.exiting, cx);
+            }
             ToastKind::DefinitionProgress => {
                 let message = row().min_w_0().gap_2().child(spinner(p.dim, 12)).child(
                     label(frame.message, p.text)

@@ -1,4 +1,5 @@
 use super::{DefaultBranch, Operation, RemoteBranch, RevisionPins};
+use anyhow::{Result, ensure};
 use std::{path::Path, time::Duration};
 
 /// The remote backing a review stays attached to each side until the user
@@ -47,15 +48,33 @@ impl ReviewRemote {
     }
 
     pub fn refresh(&mut self, op: &Operation, root: &Path) {
-        let op = op.limited(Duration::from_secs(5).min(op.remaining() / 2));
-        let Some(listing) = self.list_heads(&op, root) else {
+        if self.source.is_none() && self.target.is_none() {
+            return;
+        }
+        op.report("Checking remote branches…");
+        let lookup = op.limited(Duration::from_secs(5).min(op.remaining() / 2));
+        let Some(listing) = self.list_heads(&lookup, root) else {
             return;
         };
+        let mut missing = Vec::new();
         for head in [&mut self.source, &mut self.target].into_iter().flatten() {
-            head.tip = head
-                .branch
-                .as_ref()
-                .and_then(|b| listing.load_tip(&op, root, b));
+            head.tip = head.branch.as_ref().and_then(|branch| {
+                let name = branch.head_ref();
+                let sha = listing.commit(&name)?;
+                if !op.has_commit(root, sha) && !missing.contains(&name) {
+                    missing.push(name);
+                }
+                Some(sha.to_owned())
+            });
+        }
+        if !missing.is_empty() {
+            op.report("Fetching remote branches…");
+            // Tip verification is optional for exact MR snapshots. An ordinary
+            // Latest comparison will reject any unverified side in compare_in.
+            let _ = op.fetch_refs(root, &listing.remote, &missing);
+            for head in [&mut self.source, &mut self.target].into_iter().flatten() {
+                head.tip = head.tip.take().filter(|sha| op.has_commit(root, sha));
+            }
         }
         // Never exclude a divergent local main from a remote branch's history.
         self.default = listing
@@ -82,19 +101,6 @@ struct RemoteListing {
 }
 
 impl RemoteListing {
-    fn load_tip(&self, op: &Operation, root: &Path, branch: &RemoteBranch) -> Option<String> {
-        let reference = branch.head_ref();
-        let sha = self.commit(&reference)?;
-        if !op.has_commit(root, sha) {
-            op.fetch_object(root, &self.remote, &reference).ok()?;
-            // A force-push can make the advertised object unavailable during fetch.
-            if !op.has_commit(root, sha) {
-                return None;
-            }
-        }
-        Some(sha.to_owned())
-    }
-
     fn commit(&self, name: &str) -> Option<&str> {
         self.refs
             .lines()
@@ -126,22 +132,31 @@ impl Operation {
             .is_ok()
     }
 
-    /// Download objects without changing checkout refs, even in a single-branch clone.
-    pub(crate) fn fetch_object(&self, root: &Path, remote: &str, name: &str) -> anyhow::Result<()> {
-        self.git(
-            root,
-            &[
-                "fetch",
-                "--no-tags",
-                "--no-prune",
-                "--no-write-fetch-head",
-                "--no-recurse-submodules",
-                "--refmap=",
-                "--",
-                remote,
-                name,
-            ],
-        )?;
+    /// Only explicit destinations may update refs, even for single-branch clones.
+    pub(crate) fn fetch_refs(&self, root: &Path, remote: &str, specs: &[String]) -> Result<()> {
+        ensure!(!specs.is_empty(), "No revisions to fetch");
+        self.begin_fetch()?;
+        self.git(root, &fetch_args(remote, specs, &[]))?;
         Ok(())
     }
+}
+
+pub(super) fn fetch_args<'a>(
+    remote: &'a str,
+    specs: &'a [String],
+    flags: &[&'a str],
+) -> Vec<&'a str> {
+    let mut args = vec![
+        "fetch",
+        "--atomic",
+        "--no-tags",
+        "--no-prune",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--refmap=",
+    ];
+    args.extend_from_slice(flags);
+    args.extend(["--", remote]);
+    args.extend(specs.iter().map(String::as_str));
+    args
 }
