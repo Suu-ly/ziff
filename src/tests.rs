@@ -4793,7 +4793,7 @@ fn reviewed_versions_and_blame_follow_git_snapshots() {
         )
         .unwrap();
         assert_eq!(
-            format!("{}\t{}\t{}", b.author, b.date, b.subject),
+            format!("{}\t{}\t{}", b.author, b.authored.date_naive(), b.subject),
             expected.trim_end()
         );
         b

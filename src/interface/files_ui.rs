@@ -93,7 +93,7 @@ impl Viewer {
         let document = self.document_target(mode);
         let files = mode == WorkspaceMode::File;
         let attribution = self
-            .attribution_pill(self.review_metadata(mode, w))
+            .attribution_pill(self.review_metadata(mode, w, cx))
             .debug_selector(move || {
                 if files {
                     "File attribution".into()

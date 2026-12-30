@@ -71,9 +71,11 @@ pub(super) struct DiffLayout {
     pub(super) unzoomed_viewport_height: f32,
 }
 
+pub(super) const PULSE_PERIOD: Duration = Duration::from_secs(2);
+
 /// Both panes sample the same pulse once per frame.
 pub(super) fn ink(p: Palette, elapsed: Duration) -> Hsla {
-    let phase = TAU * elapsed.as_secs_f32() / 2.;
+    let phase = TAU * elapsed.as_secs_f32() / PULSE_PERIOD.as_secs_f32();
     Hsla::from(rgb(p.dim)).opacity(0.19 + 0.045 * phase.cos())
 }
 

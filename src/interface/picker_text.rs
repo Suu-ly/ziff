@@ -175,33 +175,9 @@ impl PickerText {
                 None,
             )
             .unwrap_or_default();
-        let height = self.zoom.px(18.);
-        let total = lines
-            .iter()
-            .map(|line| line.size(height).height)
-            .fold(px(0.), |sum, value| sum + value);
-        let scale = self.scale;
-        let body = div().h(total * scale).child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, w, cx| {
-                    let mut at = bounds.origin;
-                    for line in &lines {
-                        let frame = (scale != 1.).then(|| popup_ui::scaled_line(line, scale));
-                        let _ = frame.as_ref().unwrap_or(line).paint(
-                            at,
-                            height * scale,
-                            TextAlign::Left,
-                            None,
-                            w,
-                            cx,
-                        );
-                        at.y += line.size(height).height * scale;
-                    }
-                },
-            )
-            .size_full(),
-        );
+        let text = popup_ui::WrappedText::new(lines.into_vec(), self.zoom.px(18.));
+        let total = text.size.height;
+        let body = text.element(self.scale);
         let body = match severity {
             Some(level) => notice_body(level, body, p, None),
             None => body.debug_selector(|| "Picker message".into()),

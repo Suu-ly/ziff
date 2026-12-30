@@ -17,23 +17,19 @@ fn breakdown(counts: ReviewCounts, p: Palette, text: &picker_text::PickerText, w
     .chain(counts.group.map(|group| ("Within group", group)));
     // Shape and measure the settled glyphs once. Each column then scales
     // with the panel instead of reflowing at intermediate font sizes.
-    let cell = |value: String, color| {
-        row()
-            .h(dp(32.))
-            .child(text.prepare(text.label(value, color), w).element())
-    };
+    let cell = |value: String, color| text.prepare(text.label(value, color), w).element();
+    let cells = || column().gap_4();
     // Size each numeric column to its longest value, including large diffs.
     let numbers = |format: fn(Totals) -> String, color| {
-        column()
+        cells()
             .items_end()
             .children(rows.clone().map(|(_, totals)| cell(format(totals), color)))
     };
     row()
         .gap_4()
-        .px_4()
-        .py_2()
+        .p_4()
         .child(
-            column()
+            cells()
                 .min_w(dp(106.))
                 .children(rows.clone().map(|(name, _)| {
                     cell(name.into(), p.text).debug_selector(move || name.into())
@@ -47,7 +43,10 @@ fn breakdown(counts: ReviewCounts, p: Palette, text: &picker_text::PickerText, w
             p.dim,
         ))
         .child(numbers(|t| format!("+{}", t.added), p.addition().ink))
-        .child(numbers(|t| format!("−{}", t.removed), p.deletion().ink))
+        .child(
+            numbers(|t| format!("−{}", t.removed), p.deletion().ink)
+                .debug_selector(|| "Removed line counts".into()),
+        )
 }
 
 impl Viewer {
@@ -104,8 +103,9 @@ impl Viewer {
                     cx.notify();
                 }
             }));
-        let style = popup_ui::Backdrop::menu(Elevation::Menu, dp(12.), dp(12.));
-        let panel = entrance.menu_surface(panel, self.state.zoom, style);
+        let panel = panel
+            .rounded(dp(12.))
+            .shadow(Elevation::Menu.shadows(self.state.zoom));
         entrance.place(move |_, _| Some((panel, Placement::ControlEnd(anchor.get()))))
     }
 }

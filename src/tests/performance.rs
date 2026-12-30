@@ -7,18 +7,106 @@ fn sample_review() -> tempfile::TempDir {
     let root = repo.path();
     run(root, &["config", "diff.suppressBlankEmpty", "true"]);
     fs::write(root.join("a.ts"), "first\n\nbefore\n\nlast\n").unwrap();
-    fs::write(root.join("before.rs"), "fn example() {}\n".repeat(120)).unwrap();
+    // Leave 120 folded lines after the three lines of context around the edit.
+    let suffix = "fn example() {}\n".repeat(123);
+    fs::write(root.join("before.rs"), &suffix).unwrap();
     fs::write(root.join("script.py"), "if flag:\n    run()\n").unwrap();
     fs::write(root.join("config.yaml"), "values:\n  item: 1\n").unwrap();
     commit(root, "base");
     run(root, &["switch", "-qc", "feature"]);
     fs::rename(root.join("before.rs"), root.join("after.rs")).unwrap();
+    fs::write(root.join("after.rs"), format!("fn added() {{}}\n{suffix}")).unwrap();
     fs::write(root.join("a.ts"), "first\n\nafter\n\nlast\n").unwrap();
     fs::write(root.join("script.py"), "if flag:\nrun()\n").unwrap();
     fs::write(root.join("config.yaml"), "values:\nitem: 1\n").unwrap();
     fs::write(root.join("hidden.test.ts"), "export const hidden = 1;\n").unwrap();
     commit(root, "changes");
     repo
+}
+
+#[gpui::test]
+fn unchanged_rename_opens_the_entire_file_in_both_layouts(cx: &mut gpui::TestAppContext) {
+    use crate::viewer::Row;
+    let repo = repository();
+    let root = repo.path();
+    let body = (1..=120).map(|i| format!("line {i}\n")).collect::<String>();
+    fs::write(root.join("before.txt"), &body).unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "feature"]);
+    fs::create_dir(root.join("src")).unwrap();
+    run(root, &["mv", "before.txt", "src/after.txt"]);
+    commit(root, "move and rename");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let click = |cx: &mut gpui::VisualTestContext, selector| {
+        let button = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+    };
+    let check_open = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(!v.has_hidden_lines(0));
+            assert_eq!(v.diff_text(0), body.trim_end());
+            assert_eq!(v.rows.len(), 122);
+            for i in 0..120 {
+                assert_eq!(v.rows[i + 1], Row::Code(0, Some(i), None));
+            }
+        });
+    };
+    for split in [true, false] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.switch_layout(split, cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(view.read(cx).rows, [Row::Header(0)]));
+        click(cx, "card-title-0");
+        check_open(cx);
+        click(cx, "Collapse all");
+        click(cx, "Expand all");
+        check_open(cx);
+        click(cx, "Collapse all");
+        cx.update(|_, cx| view.update(cx, |v, cx| v.search("line 75", true, cx)));
+        cx.run_until_parked();
+        check_open(cx);
+        click(cx, "Collapse all");
+    }
+}
+
+#[gpui::test]
+fn refresh_preserves_open_moves_and_exposes_new_edits(cx: &mut gpui::TestAppContext) {
+    let repo = repository();
+    let root = repo.path();
+    let original = "first\nsecond\nthird\nfourth\nfifth\nsixth\nseventh\neighth\nninth\ntenth\n";
+    fs::write(root.join("old.txt"), original).unwrap();
+    fs::write(root.join("other.txt"), "other file\n").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "feature"]);
+    run(root, &["mv", "other.txt", "z.txt"]);
+    commit(root, "first rename");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let refresh = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+        cx.run_until_parked();
+    };
+    cx.update(|_, cx| view.update(cx, |v, _| v.toggle_file(0)));
+    run(root, &["mv", "old.txt", "new.txt"]);
+    commit(root, "second rename");
+    refresh(cx);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.review.files[0].name(), "new.txt");
+        assert_eq!(v.review.files[1].name(), "z.txt");
+        assert_eq!(v.collapsed, [0].into());
+    });
+    fs::write(root.join("new.txt"), format!("  {original}")).unwrap();
+    commit(root, "indent first line");
+    refresh(cx);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        let file = &v.review.files[0];
+        assert_eq!(file.status, 'R');
+        assert_eq!(file.counts(false), (0, 0));
+        assert!(!file.whole());
+        assert!(v.collapsed.is_empty());
+    });
 }
 
 #[test]

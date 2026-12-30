@@ -129,11 +129,10 @@ fn header_counts_follow_filters_and_group_tabs(cx: &mut gpui::TestAppContext) {
     click(cx, "Line counts");
     advance_animation(cx, 200);
     let panel = cx.debug_bounds("Line count breakdown").unwrap();
-    assert_eq!(panel.size.height, px(112.));
-    assert_eq!(
-        cx.debug_bounds("Within group").unwrap().size.height,
-        px(32.)
-    );
+    let filtered = cx.debug_bounds("After filters").unwrap();
+    let group = cx.debug_bounds("Within group").unwrap();
+    assert!((group.top() - filtered.bottom() - px(16.)).abs() <= px(1.));
+    assert!((panel.bottom() - group.bottom() - px(16.)).abs() <= px(1.));
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.state.show_reviewed = false;
@@ -230,10 +229,21 @@ fn line_count_dropdown_tracks_the_trigger_and_dismisses_first(cx: &mut gpui::Tes
         assert_eq!(trigger.center().y, settings.center().y);
         assert!((panel.right() - trigger.right()).abs() <= px(1.));
         assert!((panel.top() - trigger.bottom() - px(4. * zoom)).abs() <= px(1.));
-        assert!((panel.size.height - px(80. * zoom)).abs() <= px(1.));
         let label = cx.debug_bounds("All files").unwrap();
-        assert!((label.left() - panel.left() - px(16. * zoom)).abs() <= px(1.));
-        assert!((label.top() - panel.top() - px(8. * zoom)).abs() <= px(1.));
+        let filtered = cx.debug_bounds("After filters").unwrap();
+        let removed = cx.debug_bounds("Removed line counts").unwrap();
+        for spacing in [
+            label.left() - panel.left(),
+            label.top() - panel.top(),
+            panel.right() - removed.right(),
+            panel.bottom() - filtered.bottom(),
+            filtered.top() - label.bottom(),
+        ] {
+            assert!(
+                (spacing - px(16. * zoom)).abs() <= px(1.),
+                "{spacing:?} at {zoom}"
+            );
+        }
         assert!(cx.debug_bounds("Within group").is_none());
     }
     click(cx, "After filters");

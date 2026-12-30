@@ -291,7 +291,7 @@ impl FileTabStrip {
                     .icon_at(p.text, 10)
                     .debug_selector(|| format!("tab-close-glyph-{}", tab.hint)),
             )
-            .tooltip(|w, cx| tooltip("Close tab", w, cx))
+            .hover_tooltip("Close tab")
             .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 cx.emit(TabEvent {
@@ -325,7 +325,7 @@ impl FileTabStrip {
             .child(icon)
             .child(self.tab_label(tab, active))
             .when(closable, |r| r.child(close))
-            .tooltip(move |w, cx| tooltip(hint.clone(), w, cx))
+            .hover_tooltip(hint)
             .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
                 // The confirmation dialog can restore focus between Enter down
                 // and up. The active header has nothing left to activate.

@@ -5,29 +5,70 @@ use gpui::{AppContext, Context, Task};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Attribution {
     pub author: String,
-    pub date: String,
+    pub authored: DateTime<FixedOffset>,
     pub sha: String,
     pub subject: String,
-    timestamp: i64,
+    body: OnceLock<Option<String>>,
 }
 
 impl Attribution {
+    pub fn author_time(&self) -> String {
+        self.authored.format("%-d %b %Y at %-I:%M %p").to_string()
+    }
+
+    pub fn body(&self) -> Option<&str> {
+        self.body.get().and_then(Option::as_deref)
+    }
+
+    pub fn needs_body(&self) -> bool {
+        self.body.get().is_none()
+    }
+
+    // Incremental blame only supplies the subject. Fetch just the hovered
+    // commit and share its body across all ranges attributed to it.
+    pub fn load_body(&self, root: &Path) {
+        self.body.get_or_init(|| {
+            let bytes = crate::git::git(
+                root,
+                &[
+                    "show",
+                    "-s",
+                    "--no-show-signature",
+                    "--no-notes",
+                    "--format=%B",
+                    "--end-of-options",
+                    &self.sha,
+                    "--",
+                ],
+            )
+            .ok()?;
+            commit_body(&String::from_utf8_lossy(&bytes))
+        });
+    }
+
     pub fn relative_date(&self) -> String {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        relative_time(self.timestamp, now)
+        relative_time(self.authored.timestamp(), now)
     }
+}
+
+// Blame reports only the first line. Git's %b would skip the whole first paragraph.
+fn commit_body(message: &str) -> Option<String> {
+    let (_, body) = message.trim_start_matches(['\r', '\n']).split_once('\n')?;
+    let body = body.trim_matches(['\r', '\n']);
+    (!body.trim().is_empty()).then(|| body.replace("\r\n", "\n"))
 }
 
 fn relative_time(timestamp: i64, now: i64) -> String {
@@ -114,8 +155,8 @@ impl FileBlame {
                             sha: sha.into(),
                             author: field("author")?.into(),
                             subject: field("summary")?.into(),
-                            date: time.with_timezone(&offset).date_naive().to_string(),
-                            timestamp,
+                            authored: time.with_timezone(&offset),
+                            body: OnceLock::new(),
                         }))
                         .clone()
                 }
@@ -351,10 +392,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn commit_body_preserves_indentation_and_paragraphs_without_repeating_the_subject() {
+        assert_eq!(commit_body("Subject\n\n"), None);
+        assert_eq!(
+            commit_body("Subject\nNext line\n"),
+            Some("Next line".into())
+        );
+        assert_eq!(
+            commit_body("Subject\r\n\r\n    code\r\n\r\nDetails\r\n"),
+            Some("    code\n\nDetails".into())
+        );
+    }
+
+    #[test]
     fn incremental_ranges_share_commits_and_report_relative_time() {
         let blame = FileBlame::parse("abc 2 4 2\nauthor John Smith\nauthor-time 150000\nauthor-tz -0330\nsummary Change spaces\nfilename old file\nabc 1 1 1\nfilename new file\ndef 1 2 2\nauthor Sam\nauthor-time 100\nauthor-tz +0800\nsummary Initial\nfilename new file\n").unwrap();
         assert!(Arc::ptr_eq(&blame.at(1).unwrap(), &blame.at(5).unwrap()));
         assert_eq!(blame.at(3).unwrap().author, "Sam");
+        assert_eq!(blame.at(3).unwrap().author_time(), "1 Jan 1970 at 8:01 AM");
+        assert_eq!(blame.at(1).unwrap().author_time(), "2 Jan 1970 at 2:10 PM");
         assert!(blame.at(0).is_none() && blame.at(6).is_none());
         assert_eq!(relative_time(150000, 150000 + 21 * 86400), "3 weeks ago");
         assert_eq!(relative_time(150000, 150061), "1 minute ago");

@@ -63,6 +63,58 @@ pub(super) fn scaled_line(line: &WrappedLine, scale: f32) -> WrappedLine {
     scaled
 }
 
+// Wrap at the settled width so no words move between lines during entry.
+pub(super) struct WrappedText {
+    pub size: Size<Pixels>,
+    lines: Vec<WrappedLine>,
+    line_height: Pixels,
+}
+
+impl WrappedText {
+    pub fn new(lines: Vec<WrappedLine>, line_height: Pixels) -> Self {
+        let mut size = Size::<Pixels>::default();
+        for line in &lines {
+            let extent = line.size(line_height);
+            size.width = size.width.max(extent.width.ceil());
+            size.height += extent.height;
+        }
+        Self {
+            size,
+            lines,
+            line_height,
+        }
+    }
+
+    pub fn element(self, scale: f32) -> Div {
+        let height = self.line_height * scale;
+        div().h(self.size.height * scale).child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, w, cx| {
+                    let mut at = bounds.origin;
+                    for line in &self.lines {
+                        let frame = (scale != 1.).then(|| scaled_line(line, scale));
+                        let _ = frame.as_ref().unwrap_or(line).paint(
+                            at,
+                            height,
+                            TextAlign::Left,
+                            None,
+                            w,
+                            cx,
+                        );
+                        at.y += line.size(height).height;
+                    }
+                },
+            )
+            .size_full(),
+        )
+    }
+}
+
+pub(super) fn control_gap(rem: Pixels) -> Pixels {
+    dp(4.).to_pixels(rem)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Placement {
     TopCenter,
@@ -70,6 +122,7 @@ pub(super) enum Placement {
     Selection(Point<Pixels>),
     Control(Bounds<Pixels>),
     ControlEnd(Bounds<Pixels>),
+    AboveEnd(Bounds<Pixels>),
     Pointer {
         at: Point<Pixels>,
         margin: Pixels,
@@ -120,9 +173,15 @@ impl Placement {
                     rem * 0.5,
                 )
             }
+            Self::AboveEnd(control) => {
+                // The caller sizes the panel to fit above the control. Keep
+                // its bottom right corner fixed throughout the entrance.
+                let pivot = point(control.right(), control.top() - control_gap(rem));
+                return (pivot - point(extent.width, extent.height), pivot);
+            }
             Self::Control(control) | Self::ControlEnd(control) => {
                 let margin = rem * 0.5;
-                let gap = rem * 0.25;
+                let gap = control_gap(rem);
                 let below = control.bottom() + gap;
                 let top = if below + extent.height <= viewport.bottom() - margin {
                     below
@@ -168,7 +227,8 @@ impl Placement {
 #[derive(Clone, Copy)]
 pub(super) struct Entrance {
     pub scale: f32,
-    pub opacity: f32,
+    opacity: f32,
+    scrim: Option<Hsla>,
 }
 
 // Lifetime follows consecutive frames of this opening. Finishing (or disabling)
@@ -182,12 +242,23 @@ impl Viewer {
         w: &mut Window,
         cx: &Context<Self>,
     ) -> Entrance {
+        Entrance::for_opening(key, self.state.animations.floating, w, cx)
+    }
+}
+
+impl Entrance {
+    pub(super) fn for_opening(
+        key: impl Into<ElementId>,
+        enabled: bool,
+        w: &mut Window,
+        cx: &App,
+    ) -> Self {
         let now = cx.background_executor().now();
         w.with_global_id(key.into(), |id, w| {
             w.with_element_state(id, |previous: Option<EntranceClock>, w| {
-                let start = previous.map_or(Some(now), |clock| clock.0).filter(|&t| {
-                    self.state.animations.floating && now.duration_since(t) < ENTRANCE_DURATION
-                });
+                let start = previous
+                    .map_or(Some(now), |clock| clock.0)
+                    .filter(|&t| enabled && now.duration_since(t) < ENTRANCE_DURATION);
                 let opacity = start.map_or(1., |t| {
                     w.request_animation_frame();
                     entrance_progress(now.duration_since(t))
@@ -195,6 +266,7 @@ impl Viewer {
                 (
                     Entrance {
                         opacity,
+                        scrim: None,
                         scale: 0.97 + 0.03 * opacity,
                     },
                     EntranceClock(start),
@@ -204,144 +276,178 @@ impl Viewer {
     }
 }
 
-// GPUI clips to rectangles. Split the backdrop into non-overlapping strips
-// around the rounded panel so the scrim and both shadows are painted only once.
-fn backdrop_regions(
-    viewport: Bounds<Pixels>,
+// GPUI clips to rectangles. Sample the rounded outline at device pixel
+// centers so even a large, zoomed corner keeps its full exterior blur.
+struct PanelMask {
     panel: Bounds<Pixels>,
-    corners: Corners<Pixels>,
-) -> Vec<Bounds<Pixels>> {
-    const STEPS: usize = 8;
-    let mut regions = Vec::with_capacity(4 + 4 * STEPS);
-    regions.push(Bounds::from_corners(
-        viewport.origin,
-        point(viewport.right(), panel.top()),
-    ));
-    regions.push(Bounds::from_corners(
-        point(viewport.left(), panel.bottom()),
-        viewport.bottom_right(),
-    ));
-    let mut sides = |top, bottom, inset| {
-        regions.push(Bounds::from_corners(
-            point(viewport.left(), top),
-            point(panel.left() + inset, bottom),
-        ));
-        regions.push(Bounds::from_corners(
-            point(panel.right() - inset, top),
-            point(viewport.right(), bottom),
-        ));
-    };
-    // A submenu has a smaller radius along the edge facing its other section.
-    let top = corners.top_left;
-    let bottom = corners.bottom_left;
-    sides(panel.top() + top, panel.bottom() - bottom, px(0.));
-    // Sample the arc more closely near the top and bottom edges.
-    let step = std::f32::consts::FRAC_PI_2 / STEPS as f32;
-    let mut start = 0.;
-    for i in 1..=STEPS {
-        let angle = i as f32 * step;
-        let end = 1. - angle.cos().max(0.);
-        let inset = 1. - (angle - step / 2.).sin();
-        sides(
-            panel.top() + top * start,
-            panel.top() + top * end,
-            top * inset,
-        );
-        sides(
-            panel.bottom() - bottom * end,
-            panel.bottom() - bottom * start,
-            bottom * inset,
-        );
-        start = end;
-    }
-    regions
+    rows: Vec<Bounds<Pixels>>,
 }
 
-pub(super) struct Backdrop {
-    elevation: Elevation,
+fn corner_inset(radius: Pixels, depth: Pixels) -> Pixels {
+    let r = f32::from(radius);
+    let d = f32::from(depth).clamp(0., r);
+    px(r - (d * (2. * r - d)).sqrt())
+}
+
+impl PanelMask {
+    fn new(panel: Bounds<Pixels>, corners: Corners<Pixels>, scale: f32) -> Self {
+        let mut rows = Vec::new();
+        let top = panel.top() + corners.top_left.max(corners.top_right);
+        let bottom = panel.bottom() - corners.bottom_left.max(corners.bottom_right);
+        rows.push(Bounds::from_corners(
+            point(panel.left(), top),
+            point(panel.right(), bottom),
+        ));
+        for (start, end, left, right, edge) in [
+            (
+                panel.top(),
+                top,
+                corners.top_left,
+                corners.top_right,
+                panel.top(),
+            ),
+            (
+                bottom,
+                panel.bottom(),
+                corners.bottom_left,
+                corners.bottom_right,
+                panel.bottom(),
+            ),
+        ] {
+            let first = f32::from(start * scale).floor() as i32;
+            let last = f32::from(end * scale).ceil() as i32;
+            for i in first..last {
+                let y = px(i as f32) / scale;
+                let depth = (y + px(0.5) / scale - edge).abs();
+                rows.push(Bounds::from_corners(
+                    point(panel.left() + corner_inset(left, depth), start.max(y)),
+                    point(
+                        panel.right() - corner_inset(right, depth),
+                        end.min(y + px(1.) / scale),
+                    ),
+                ));
+            }
+        }
+        Self { panel, rows }
+    }
+
+    // GPUI culls shadows by their unblurred bounds. Reach just inside each
+    // layer's footprint, including negative spreads, without moving the blur.
+    fn regions(&self, viewport: Bounds<Pixels>, shadow: Option<&BoxShadow>) -> Vec<Bounds<Pixels>> {
+        let panel = self.panel;
+        let interior = shadow.map_or(panel, |layer| {
+            let footprint = (panel + layer.offset).dilate(layer.spread_radius);
+            panel.intersect(&footprint.inset(px(0.01)))
+        });
+        if interior.is_empty() {
+            return vec![viewport];
+        }
+        let mut regions = Vec::with_capacity(2 + 2 * self.rows.len());
+        regions.push(Bounds::from_corners(
+            viewport.origin,
+            point(viewport.right(), interior.top()),
+        ));
+        regions.push(Bounds::from_corners(
+            point(viewport.left(), interior.bottom()),
+            viewport.bottom_right(),
+        ));
+        for row in &self.rows {
+            let strip = row.intersect(&interior);
+            if strip.size.height <= px(0.) {
+                continue;
+            }
+            regions.push(Bounds::from_corners(
+                point(viewport.left(), strip.top()),
+                point(strip.left(), strip.bottom()),
+            ));
+            regions.push(Bounds::from_corners(
+                point(strip.right(), strip.top()),
+                point(viewport.right(), strip.bottom()),
+            ));
+        }
+        regions
+    }
+}
+
+// GPUI multiplies each draw's alpha separately. Paint the scrim and shadow
+// outside the translucent panel, using the same geometry as its background.
+struct Backdrop {
+    corners: Corners<AbsoluteLength>,
+    shadows: Vec<BoxShadow>,
     scrim: Option<Hsla>,
-    top: Rems,
-    bottom: Rems,
 }
 
 impl Backdrop {
-    pub fn menu(elevation: Elevation, top: Rems, bottom: Rems) -> Self {
+    fn take(style: &mut StyleRefinement, scrim: Option<Hsla>) -> Self {
         Self {
-            elevation,
-            scrim: None,
-            top,
-            bottom,
+            corners: Corners::default().refined(style.corner_radii.clone()),
+            shadows: style.box_shadow.take().unwrap_or_default(),
+            scrim,
+        }
+    }
+
+    fn paint(&self, bounds: Bounds<Pixels>, opacity: f32, w: &mut Window) {
+        if opacity <= 0. {
+            return;
+        }
+        let viewport = w.content_mask().bounds;
+        let corners = self
+            .corners
+            .to_pixels(w.rem_size())
+            .clamp_radii_for_quad_size(bounds.size);
+        if opacity >= 1. {
+            if let Some(color) = self.scrim {
+                w.paint_quad(fill(viewport, color));
+            }
+            w.paint_shadows(bounds, corners, &self.shadows);
+            return;
+        }
+        let mask = PanelMask::new(bounds, corners, w.scale_factor());
+        if let Some(color) = self.scrim {
+            for region in mask.regions(viewport, None) {
+                w.paint_quad(fill(region, color));
+            }
+        }
+        for shadow in &self.shadows {
+            for region in mask.regions(viewport, Some(shadow)) {
+                w.with_content_mask(Some(ContentMask { bounds: region }), |w| {
+                    w.paint_shadows(bounds, corners, std::slice::from_ref(shadow));
+                });
+            }
         }
     }
 }
 
 impl Entrance {
-    pub fn picker_backdrop(self, color: Hsla, zoom: crate::zoom::Zoom) -> impl IntoElement {
-        self.backdrop(
-            Backdrop {
-                elevation: Elevation::Dialog,
-                scrim: Some(color),
-                top: dp(POPUP_RADIUS),
-                bottom: dp(POPUP_RADIUS),
-            },
-            zoom,
-        )
+    pub fn with_scrim(self, color: Hsla) -> Self {
+        Self {
+            scrim: Some(color),
+            ..self
+        }
     }
 
-    pub fn menu_surface(
-        self,
-        panel: impl IntoElement + Styled + 'static,
-        zoom: crate::zoom::Zoom,
-        style: Backdrop,
-    ) -> Div {
-        let panel = panel.rounded_t(style.top).rounded_b(style.bottom);
-        // Keep the shadow outside the scrolling list's clip and scroll offset.
+    // Keep the backdrop outside the panel's scrolling and overflow masks.
+    // A split submenu uses one surface per section but fades as a unit.
+    pub fn surface(self, mut panel: impl Styled + IntoElement + 'static) -> Div {
+        let backdrop = Backdrop::take(panel.style(), self.scrim);
+        let layer = canvas(
+            |_, _, _| (),
+            move |bounds, _, w, _| backdrop.paint(bounds, self.opacity, w),
+        )
+        .absolute()
+        .inset_0();
         column()
             .relative()
             .flex_shrink_0()
-            .child(self.backdrop(style, zoom))
+            .child(layer)
             .child(panel)
     }
 
-    // GPUI applies opacity to each paint operation. An unmasked shadow or
-    // scrim would darken the workspace through the translucent panel.
-    fn backdrop(self, style: Backdrop, zoom: crate::zoom::Zoom) -> impl IntoElement {
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, w, _| {
-                let viewport = w.content_mask().bounds;
-                let top = style.top.to_pixels(w.rem_size());
-                let bottom = style.bottom.to_pixels(w.rem_size());
-                let corners = Corners {
-                    top_left: top,
-                    top_right: top,
-                    bottom_left: bottom,
-                    bottom_right: bottom,
-                }
-                .clamp_radii_for_quad_size(bounds.size);
-                let shadows = style.elevation.shadows(zoom);
-                let paint = |w: &mut Window| {
-                    if let Some(color) = style.scrim {
-                        w.paint_quad(fill(viewport, color));
-                    }
-                    w.paint_shadows(bounds, corners, &shadows);
-                };
-                if self.opacity >= 1. {
-                    paint(w);
-                } else if self.opacity > 0. {
-                    // GPUI culls shadows by their unblurred bounds. Include
-                    // the key shadow's vertical offset at the outer edge.
-                    let edge = shadows[0].offset.y + px(0.01);
-                    let panel = bounds.inset(edge);
-                    let radii = corners.map(|r| (*r - edge).max(px(0.)));
-                    for region in backdrop_regions(viewport, panel, radii) {
-                        w.with_content_mask(Some(ContentMask { bounds: region }), paint);
-                    }
-                }
-            },
-        )
-        .absolute()
-        .inset_0()
+    pub fn fade(self, mut panel: impl Styled + IntoElement + 'static) -> AnyElement {
+        if panel.style().box_shadow.is_none() && self.scrim.is_none() {
+            return panel.opacity(self.opacity).into_any_element();
+        }
+        self.surface(panel).opacity(self.opacity).into_any_element()
     }
 
     pub fn panel(
@@ -359,7 +465,7 @@ impl Entrance {
         canvas(
             move |viewport, w, cx| {
                 let (panel, placement) = resolve(w, cx)?;
-                let mut panel = panel.opacity(self.opacity).into_any_element();
+                let mut panel = self.fade(panel);
                 let rem = w.rem_size();
                 let scaled = rem * self.scale;
                 // Use the same geometry for layout, hit testing, text and paint.
@@ -387,10 +493,16 @@ impl Entrance {
 
 #[cfg(test)]
 mod tests {
-    use super::{Elevation, Placement, backdrop_regions, entrance_progress};
-    use crate::zoom::Zoom;
-    use gpui::{Bounds, Corners, point, px, size};
+    use super::{Backdrop, Elevation, PanelMask, Placement, entrance_progress};
+    use crate::zoom::{Zoom, dp};
+    use gpui::{Bounds, Corners, Pixels, Point, StyleRefinement, Styled, point, px, size};
     use std::time::Duration;
+
+    // Bounds::contains includes both edges. Sample at device pixel centers
+    // so a shared edge between two adjacent strips is counted only once.
+    fn pixel_center(at: Point<Pixels>) -> Point<Pixels> {
+        at.map(|v| ((v * 2.).floor() + px(0.5)) / 2.)
+    }
 
     #[test]
     fn picker_backdrop_skips_the_interior_and_covers_the_exterior_once() {
@@ -398,12 +510,10 @@ mod tests {
         for height in [36., 320.] {
             let panel = Bounds::new(point(px(80.), px(64.)), size(px(540.), px(height)));
             let radius = px(20.).min(panel.size.height / 2.);
-            let regions = backdrop_regions(viewport, panel, Corners::all(radius));
+            let regions = PanelMask::new(panel, Corners::all(radius), 2.).regions(viewport, None);
             let coverage = |x, y| {
-                regions
-                    .iter()
-                    .filter(|r| r.contains(&point(px(x), px(y))))
-                    .count()
+                let at = pixel_center(point(px(x), px(y)));
+                regions.iter().filter(|r| r.contains(&at)).count()
             };
             for (x, y) in [(200., 82.), (350., 64. + height - 8.), (90., 74.)] {
                 assert_eq!(coverage(x, y), 0, "inside at {x}, {y}");
@@ -426,6 +536,91 @@ mod tests {
     }
 
     #[test]
+    fn backdrop_uses_the_panel_style_without_leaving_a_second_shadow() {
+        let shadows = Elevation::Dialog.shadows(Zoom::default());
+        let mut style = StyleRefinement::default()
+            .rounded_t(dp(24.))
+            .rounded_b(dp(8.))
+            .shadow(shadows.clone());
+        let backdrop = Backdrop::take(&mut style, Some(gpui::black()));
+        assert!(style.box_shadow.is_none());
+        assert_eq!(backdrop.shadows, shadows);
+        assert_eq!(backdrop.scrim, Some(gpui::black()));
+        let corners = backdrop.corners.to_pixels(px(20.));
+        assert_eq!(corners.top_left, px(30.));
+        assert_eq!(corners.bottom_right, px(10.));
+
+        let mut pill = StyleRefinement::default().rounded_full().shadow_md();
+        let tooltip_shadows = pill.box_shadow.clone().unwrap();
+        let backdrop = Backdrop::take(&mut pill, None);
+        assert_eq!(backdrop.shadows, tooltip_shadows);
+        let corners = backdrop
+            .corners
+            .to_pixels(px(16.))
+            .clamp_radii_for_quad_size(size(px(96.), px(34.)));
+        assert_eq!(corners, Corners::all(px(17.)));
+    }
+
+    #[test]
+    fn each_shadow_layer_keeps_its_exterior_during_entry() {
+        let viewport = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+        let zoom = Zoom::default().stepped(1);
+        for (radius, layers) in [
+            (
+                6.,
+                StyleRefinement::default().shadow_md().box_shadow.unwrap(),
+            ),
+            (16., Elevation::Floating.shadows(zoom)),
+            (17., Elevation::Menu.shadows(zoom)),
+            (28., Elevation::Dialog.shadows(zoom)),
+        ] {
+            for ms in [1, 25, 75, 149] {
+                let scale = 0.97 + 0.03 * entrance_progress(Duration::from_millis(ms));
+                let panel = Bounds::new(
+                    point(px(48.12), px(32.16)),
+                    size(px(192.) * scale, px(2. * radius) * scale),
+                );
+                let center = panel.center();
+                let radius = panel.size.height / 2.;
+                let mask = PanelMask::new(panel, Corners::all(radius), 2.);
+                for layer in &layers {
+                    let footprint = (panel + layer.offset).dilate(layer.spread_radius);
+                    let regions = mask.regions(viewport, Some(layer));
+                    assert!(regions.iter().all(|r| !r.contains(&center)));
+                    // GPUI discards clips outside the unblurred shadow.
+                    let coverage = |at| {
+                        regions
+                            .iter()
+                            .filter(|r| r.contains(&at) && !r.intersect(&footprint).is_empty())
+                            .count()
+                    };
+                    for outside in [
+                        point(center.x, panel.top() - px(1.)),
+                        point(center.x, panel.bottom() + px(1.)),
+                        point(panel.left() - px(1.), center.y),
+                        point(panel.right() + px(1.), center.y),
+                    ] {
+                        assert_eq!(
+                            coverage(pixel_center(outside)),
+                            1,
+                            "at {outside:?} after {ms} ms"
+                        );
+                    }
+                    // Check the closest exterior pixel on each scanline of the cap.
+                    let cap = point(panel.left() + radius, center.y);
+                    for row in 0..(f32::from(panel.size.height) * 2.) as usize {
+                        let y = px(32.25 + row as f32 / 2.);
+                        let dy = f32::from(y - cap.y);
+                        let dx = (f32::from(radius).powi(2) - dy * dy).sqrt();
+                        let x = ((cap.x - px(dx)) * 2. - px(0.5)).floor() / 2. + px(0.25);
+                        assert_eq!(coverage(point(x, y)), 1, "at {x:?}, {y:?} after {ms} ms");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn menu_shadow_mask_follows_both_ends_of_each_section_during_entry() {
         let viewport = Bounds::new(point(px(0.), px(0.)), size(px(850.), px(760.)));
         for (top, bottom) in [(12., 12.), (16., 16.), (16., 8.), (8., 16.)] {
@@ -440,7 +635,7 @@ mod tests {
                         bottom_left: unit * bottom,
                         bottom_right: unit * bottom,
                     };
-                    let regions = backdrop_regions(viewport, panel, corners);
+                    let regions = PanelMask::new(panel, corners, 2.).regions(viewport, None);
                     let masked = |at| regions.iter().all(|r| !r.contains(&at));
                     assert!(masked(panel.center()));
                     // Check the curve on each side of the 12 dp dropdown radius.

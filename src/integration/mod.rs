@@ -6,7 +6,9 @@ mod snapshot;
 pub use crate::agent::{
     Action as AgentAction, Arguments as AgentArguments, Input as AgentInput, Intent as AgentIntent,
 };
-pub use crate::interface::{button_body, button_frame, column, control, label, row, spinner};
+pub use crate::interface::{
+    TooltipExt, button_body, button_frame, column, control, label, row, spinner,
+};
 use crate::{
     git::RevisionPins,
     viewer::{ToastOrigin, Viewer},

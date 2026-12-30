@@ -530,7 +530,7 @@ impl Viewer {
                             )
                         },
                     )
-                    .tooltip(move |w, cx| tooltip(hint.clone(), w, cx))
+                    .hover_tooltip(hint)
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if !source.directory_current(v, ix, &folder, was_expanded) {
                             return;
@@ -574,7 +574,7 @@ impl Viewer {
                                     ),
                             ),
                         )
-                        .tooltip(move |w, cx| tooltip(hint.clone(), w, cx))
+                        .hover_tooltip(hint)
                         .on_click(cx.listener(move |v, e: &ClickEvent, w, cx| {
                             if !target.current(v) {
                                 return;
@@ -637,7 +637,7 @@ impl Viewer {
                                 )),
                         )
                     })
-                    .tooltip(file_tooltip(f.path.display().to_string()))
+                    .hover_tooltip(f.path.display().to_string())
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if target.current(v) {
                             v.select_tree_file(fi, SelectionOrigin::TreeClick, cx)
@@ -871,18 +871,7 @@ impl Viewer {
                 .hover(hover_style::row(highlighted, p))
                 .child(contents)
                 .when_some(tooltip, |row, (name, selector)| {
-                    row.tooltip(move |w, cx| {
-                        let name = name.clone();
-                        let selector = selector.clone();
-                        gpui_component::tooltip::Tooltip::element(move |w, _| {
-                            div()
-                                .max_w(w.viewport_size().width - w.rem_size() * 3.)
-                                .debug_selector(|| selector.clone())
-                                .child(name.clone())
-                        })
-                        .border(border_width(w))
-                        .build(w, cx)
-                    })
+                    tooltip_ui::picker_tooltip(row, name, selector)
                 })
                 .on_click(cx.listener(move |v, _, w, cx| {
                     if source.is_none_or(|s| s.current(v))
@@ -1116,7 +1105,7 @@ impl Viewer {
         } else {
             ElementId::from(("quick-picker", session))
         };
-        let popup = popup_frame(popup_id, p)
+        let popup = popup_surface(popup_id, p, zoom)
             .debug_selector(move || {
                 match kind {
                     PickerKind::Branch(_) => "Branch picker",
@@ -1248,16 +1237,12 @@ impl Viewer {
                 .children(fixed.map(|(element, _)| element))
                 .children(results)
         };
-        let backdrop = p.picker_backdrop(trigger.is_some());
-        let picker = div()
-            .relative()
-            .child(entrance.picker_backdrop(backdrop, zoom))
-            .child(popup);
+        let entrance = entrance.with_scrim(p.picker_backdrop(trigger.is_some()));
         if let Some(anchor) = trigger {
             // Observe the press without covering the controls underneath. The
             // trigger's own click toggles the picker, so do not dismiss it twice.
             let dropdown =
-                picker.on_mouse_down_out(cx.listener(move |v, event: &MouseDownEvent, w, cx| {
+                popup.on_mouse_down_out(cx.listener(move |v, event: &MouseDownEvent, w, cx| {
                     if !anchor.contains(&event.position)
                         && v.picker
                             .as_ref()
@@ -1285,7 +1270,7 @@ impl Viewer {
                     cx.stop_propagation()
                 }),
             )
-            .child(entrance.panel(picker, placement))
+            .child(entrance.panel(popup, placement))
             .into_any_element()
     }
 }

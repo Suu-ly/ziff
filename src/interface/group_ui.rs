@@ -139,7 +139,9 @@ impl Viewer {
         w: &mut Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let entrance = self.entrance("group-dialog-entry", w, cx);
+        let entrance = self
+            .entrance("group-dialog-entry", w, cx)
+            .with_scrim(theme::dialog_backdrop());
         let dismiss = self.group_action(Self::dismiss_group_dialog);
         let (panel, placement) = match dialog {
             GroupDialog::Create { error, .. } => (
@@ -156,7 +158,6 @@ impl Viewer {
             }
         };
         popup_backdrop("group-backdrop")
-            .bg(theme::dialog_backdrop().opacity(entrance.opacity))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, _, w, cx| {

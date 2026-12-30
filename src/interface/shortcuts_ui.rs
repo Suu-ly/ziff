@@ -8,7 +8,9 @@ impl Viewer {
         w: &mut Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let entrance = self.entrance("shortcut-entry", w, cx);
+        let entrance = self
+            .entrance("shortcut-entry", w, cx)
+            .with_scrim(theme::dialog_backdrop());
         let p = self.colors.for_dialog();
         let zoom = self.state.zoom;
         let viewport = w.viewport_size();
@@ -75,7 +77,6 @@ impl Viewer {
                 ),
             ));
         popup_backdrop("shortcut-backdrop")
-            .bg(theme::dialog_backdrop().opacity(entrance.opacity))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|v, _, w, cx| {
@@ -123,7 +124,7 @@ impl Viewer {
             .flex_shrink_0()
             .rounded_full()
             .justify_center()
-            .tooltip(|w, cx| tooltip("Clear shortcut", w, cx))
+            .hover_tooltip("Clear shortcut")
             .when(!bound, |s| {
                 s.map(disabled_style::block_parent)
                     .child(disabled_style::icon(Symbol::Eraser, p))

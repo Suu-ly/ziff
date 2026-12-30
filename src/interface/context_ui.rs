@@ -1,4 +1,3 @@
-use super::popup_ui::Backdrop;
 use super::*;
 use crate::editor::EditorTarget;
 use crate::git::{File, Review};
@@ -646,7 +645,7 @@ impl Viewer {
                         } else {
                             "Wait for the refresh to finish to add a note"
                         };
-                        r.tooltip(move |w, cx| tooltip(reason, w, cx))
+                        r.hover_tooltip(reason)
                     })
                     .when(enabled, |r| {
                         r.cursor_pointer()
@@ -669,12 +668,9 @@ impl Viewer {
                             }))
                     })
             }));
-        let radius = dp(MENU_OUTER_RADIUS);
-        let panel = entrance.menu_surface(
-            panel,
-            self.state.zoom,
-            Backdrop::menu(Elevation::Floating, radius, radius),
-        );
+        let panel = panel
+            .rounded(dp(MENU_OUTER_RADIUS))
+            .shadow(Elevation::Floating.shadows(self.state.zoom));
         let submenu = menu
             .submenu
             .map(|_| self.group_submenu(menu, &layout, w, cx));
@@ -789,9 +785,7 @@ impl Viewer {
                         .debug_selector(move || format!("Group label {index}")),
                 ),
             )
-            .when_some(hint, |r, hint| {
-                r.tooltip(move |w, cx| tooltip(hint.clone(), w, cx))
-            })
+            .when_some(hint, |r, hint| r.hover_tooltip(hint))
             .when(checked, |r| r.child(Symbol::Check.icon(p.dim)))
             .on_hover(cx.listener(move |v, over, _, cx| {
                 if *over
@@ -852,15 +846,14 @@ impl Viewer {
             .w(layout.submenu_width * entrance.scale)
             .occlude()
             .gap(dp(2.))
-            .child(entrance.menu_surface(
-                pinned,
-                zoom,
-                Backdrop::menu(
-                    Elevation::Floating,
-                    outer,
-                    if groups.is_empty() { outer } else { inner },
+            .child(
+                entrance.surface(
+                    pinned
+                        .rounded_t(outer)
+                        .rounded_b(if groups.is_empty() { outer } else { inner })
+                        .shadow(Elevation::Floating.shadows(zoom)),
                 ),
-            ))
+            )
             .when(!groups.is_empty(), |panel| {
                 let available = w.viewport_size().height - margin * 2. - zoom.px(48. + 2.);
                 let height = zoom
@@ -880,11 +873,13 @@ impl Viewer {
                             .enumerate()
                             .map(|(i, group)| choice(i + 1, Some(group))),
                     );
-                panel.child(entrance.menu_surface(
-                    list,
-                    zoom,
-                    Backdrop::menu(Elevation::Floating, inner, outer),
-                ))
+                panel.child(
+                    entrance.surface(
+                        list.rounded_t(inner)
+                            .rounded_b(outer)
+                            .shadow(Elevation::Floating.shadows(zoom)),
+                    ),
+                )
             });
         entrance.panel(
             panel,

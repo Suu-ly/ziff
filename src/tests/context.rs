@@ -81,6 +81,85 @@ fn file_status_comparison() -> tempfile::TempDir {
     repo
 }
 
+fn hover_target(cx: &mut VisualTestContext, target: &'static str) {
+    let at = cx.debug_bounds(target).expect(target).center();
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn tooltip_bounds(cx: &mut VisualTestContext) -> gpui::Bounds<Pixels> {
+    cx.debug_bounds("Hover tooltip").expect("visible tooltip")
+}
+
+fn check_tooltip_switch(cx: &mut VisualTestContext, targets: (&'static str, &'static str)) {
+    let (parent, child) = targets;
+    hover_target(cx, parent);
+    advance_animation(cx, 500);
+    advance_animation(cx, 150);
+    let original = tooltip_bounds(cx);
+    hover_target(cx, child);
+    let switched = tooltip_bounds(cx);
+    assert_ne!(switched, original, "switch to {child}");
+    advance_animation(cx, 150);
+    assert_eq!(
+        tooltip_bounds(cx),
+        switched,
+        "{child} should open at full size"
+    );
+    hover_target(cx, parent);
+    assert_eq!(tooltip_bounds(cx), original, "return to {parent}");
+    advance_animation(cx, 150);
+    assert_eq!(tooltip_bounds(cx), original);
+}
+
+#[gpui::test]
+fn tooltip_switches_instantly_between_nested_targets(cx: &mut gpui::TestAppContext) {
+    let repo = file_status_comparison();
+    let (_data, view, cx) = open_view(&repo, cx);
+    check_tooltip_switch(cx, ("sidebar-name-3", "sidebar-status-3"));
+    check_tooltip_switch(cx, ("file-name-3", "file-status-3"));
+    change_view(cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.open_snapshot_file(Path::new("src/renamed.txt"), OpenMode::Permanent, cx);
+        })
+    });
+    advance_animation(cx, 0);
+    check_tooltip_switch(cx, ("tab-label-src/renamed.txt", "close-src/renamed.txt"));
+    let close = cx.debug_bounds("close-src/renamed.txt").unwrap();
+    cx.simulate_click(close.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).files.tabs.is_empty()));
+}
+
+#[gpui::test]
+fn tooltip_keeps_the_delay_and_respects_floating_motion(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    hover_target(cx, "Open Find");
+    advance_animation(cx, 499);
+    assert!(cx.debug_bounds("Hover tooltip").is_none());
+    hover_target(cx, "review-file-0");
+    advance_animation(cx, 100);
+    assert!(cx.debug_bounds("Hover tooltip").is_none());
+    advance_animation(cx, 400);
+    let start = tooltip_bounds(cx);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_animation(Animation::Floating, cx)));
+    cx.run_until_parked();
+    let end = tooltip_bounds(cx);
+    assert!(end.size.width > start.size.width);
+    cx.simulate_event(gpui::MouseExitEvent::default());
+    hover_target(cx, "Open Find");
+    advance_animation(cx, 499);
+    assert!(cx.debug_bounds("Tip Find (⌘F)").is_none());
+    advance_animation(cx, 1);
+    assert!(cx.debug_bounds("Tip Find (⌘F)").is_some());
+    let disabled = tooltip_bounds(cx);
+    assert_ne!(disabled.origin, end.origin);
+    advance_animation(cx, 150);
+    assert_eq!(tooltip_bounds(cx), disabled);
+}
+
 #[gpui::test]
 fn tree_and_header_tooltips_follow_the_file_or_status_icon(cx: &mut gpui::TestAppContext) {
     let repo = file_status_comparison();
@@ -91,10 +170,8 @@ fn tree_and_header_tooltips_follow_the_file_or_status_icon(cx: &mut gpui::TestAp
         let (_data, view, cx) = open_view(&repo, cx);
         let mut hover = |tree, header, expected| {
             let target = if in_tree { tree } else { header };
-            let at = cx.debug_bounds(target).expect(target).center();
             assert!(cx.debug_bounds(expected).is_none(), "early {expected}");
-            cx.simulate_mouse_move(at, None, Modifiers::default());
-            cx.run_until_parked();
+            hover_target(cx, target);
             cx.executor()
                 .advance_clock(std::time::Duration::from_millis(550));
             cx.run_until_parked();

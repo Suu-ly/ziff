@@ -275,11 +275,17 @@ impl Flash {
     }
 }
 
+#[derive(PartialEq)]
+pub(super) enum SuccessTarget {
+    File(PathBuf),
+    Commit(SharedString),
+}
+
 struct Toast {
     flash: Option<Flash>,
     kind: ToastKind,
     message: SharedString,
-    path: Option<PathBuf>,
+    target: Option<SuccessTarget>,
     clock: ToastClock,
 }
 
@@ -345,14 +351,14 @@ impl Toasts {
     }
 
     pub(super) fn insert(&mut self, kind: ToastKind, message: SharedString) -> usize {
-        self.insert_with_path(kind, message, None)
+        self.insert_with_target(kind, message, None)
     }
 
-    fn insert_with_path(
+    fn insert_with_target(
         &mut self,
         kind: ToastKind,
         message: SharedString,
-        path: Option<PathBuf>,
+        target: Option<SuccessTarget>,
     ) -> usize {
         self.next += 1;
         let clock = ToastClock {
@@ -365,28 +371,28 @@ impl Toasts {
                 flash: None,
                 kind,
                 message,
-                path,
+                target,
                 clock,
             },
         );
         self.next
     }
 
-    pub(super) fn path_success(&mut self, message: SharedString, path: PathBuf, now: Instant) {
+    pub(super) fn success(&mut self, message: SharedString, target: SuccessTarget, now: Instant) {
         if let Some((&id, toast)) = self
             .messages
             .iter_mut()
             .find(|(_, t)| t.kind == ToastKind::Success && t.message == message)
         {
-            if toast.path.as_ref() == Some(&path) {
+            if toast.target.as_ref() == Some(&target) {
                 toast.refresh(message, ToastOrigin::UserAction, now);
                 return;
             }
             // Remove even an exiting card before the new one enters. Dropping
-            // its clock also cancels the old path's expiry timer.
+            // its clock also cancels the old target's expiry timer.
             self.messages.remove(&id);
         }
-        self.insert_with_path(ToastKind::Success, message, Some(path));
+        self.insert_with_target(ToastKind::Success, message, Some(target));
     }
 
     // Autosaves have no UI clock. A repeated failure leaves the card alone.

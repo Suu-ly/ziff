@@ -34,6 +34,7 @@ use gpui_component::{
     Theme, ThemeMode, VirtualListScrollHandle,
     input::{InputEvent, InputState},
 };
+use server_notices::SuccessTarget;
 pub(crate) use server_notices::{ServerMessage, ServerToast, ToastFrame, ToastKind, ToastOrigin};
 use std::sync::{
     Arc,
@@ -1050,8 +1051,21 @@ impl Viewer {
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        self.toasts
-            .path_success(message.into(), path, cx.background_executor().now());
+        self.toasts.success(
+            message.into(),
+            SuccessTarget::File(path),
+            cx.background_executor().now(),
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn copy_commit_sha(&mut self, sha: SharedString, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(sha.to_string()));
+        self.toasts.success(
+            "Commit SHA copied".into(),
+            SuccessTarget::Commit(sha),
+            cx.background_executor().now(),
+        );
         cx.notify();
     }
 
@@ -1292,10 +1306,11 @@ impl Viewer {
             Ok::<_, anyhow::Error>((review, index, mapped, fetched))
         });
         let loading = self.storage.loading();
+        let window = self.window;
         cx.spawn(async move |this, cx| {
             let _loading = loading;
             let result = work.await;
-            let _ = this.update(cx, |this, cx| {
+            let finish = |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
                 if generation != this.generation {
                     cx.background_spawn(async move { drop(result) }).detach();
                     return;
@@ -1332,7 +1347,7 @@ impl Viewer {
                             let old = std::mem::replace(&mut this.search_index, index);
                             cx.background_spawn(async move { drop(old) }).detach();
                             this.session = None;
-                            this.install_comparison(review, mapped, cx);
+                            this.install_comparison(review, mapped, w, cx);
                         }
                         this.branch_cache.record_fetch(fetched);
                     }
@@ -1354,6 +1369,9 @@ impl Viewer {
                     }
                 }
                 cx.notify();
+            };
+            let _ = window.update(cx, |_, w, cx| {
+                let _ = this.update(cx, |view, cx| finish(view, w, cx));
             });
         })
         .detach();
@@ -1363,6 +1381,7 @@ impl Viewer {
         &mut self,
         mut review: Review,
         mapped: Option<refresh::MappedRefresh>,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.branch_cache.set_repo(&review.root);
@@ -1373,9 +1392,9 @@ impl Viewer {
             if self.review.head != review.head {
                 self.files.capture_positions(mapped.moved_tab.as_ref());
             }
-            mapped.apply(self, &mut review)
+            mapped.apply(self, &mut review, w, cx)
         } else {
-            self.collapsed.clear();
+            self.collapsed = refresh::default_collapsed(&review);
             None
         };
         let file_selection = (self.selection, self.selected_diff);

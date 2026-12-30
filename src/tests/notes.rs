@@ -531,6 +531,40 @@ pub(super) fn start_inline_note(view: &Entity<Viewer>, cx: &mut VisualTestContex
 }
 
 #[gpui::test]
+fn refresh_discards_the_inline_draft_when_a_rename_loses_its_edits(cx: &mut gpui::TestAppContext) {
+    let repo = repository();
+    let root = repo.path();
+    let original = "first\nsecond\nthird\nfourth\nfifth\nsixth\n";
+    fs::write(root.join("old.txt"), original).unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "feature"]);
+    run(root, &["mv", "old.txt", "new.txt"]);
+    fs::write(root.join("new.txt"), format!("{original}extra\n")).unwrap();
+    commit(root, "rename and edit");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| view.update(cx, |v, cx| v.begin_file_note(0, w, cx)));
+    cx.run_until_parked();
+    cx.simulate_input("unfinished");
+    assert!(cx.update(|_, cx| view.read(cx).draft_row.is_some()));
+
+    fs::write(root.join("new.txt"), original).unwrap();
+    commit(root, "revert edit");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            assert_eq!(v.rows, [Row::Header(0)]);
+            assert!(v.draft.is_none() && v.inline_draft.is_none() && v.draft_row.is_none());
+            assert!(v.ui.note.read(cx).value().is_empty());
+            assert!(!v.ui.note.read(cx).focus_handle(cx).is_focused(w));
+            assert!(v.state.notes.is_empty());
+            v.begin_file_note(0, w, cx);
+            assert!(v.draft_row.is_some());
+        });
+    });
+}
+
+#[gpui::test]
 fn refresh_moves_a_new_draft_and_preserves_undo(cx: &mut gpui::TestAppContext) {
     let repo = panels::comparison(1);
     let file = repo.path().join("file00.txt");

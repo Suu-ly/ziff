@@ -166,7 +166,7 @@ impl Viewer {
                             })
                             .debug_selector(move || title.into())
                             .child(glyph)
-                            .tooltip(move |w, cx| tooltip(title, w, cx))
+                            .hover_tooltip(title)
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 v.search_options.toggle(flag);
                                 v.choices.transition_at(

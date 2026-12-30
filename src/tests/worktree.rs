@@ -566,7 +566,10 @@ fn line_blame_shares_the_diff_corner_with_the_worktree_and_forwards_scrolling(
 ) {
     use gpui::px;
     let repo = panels::comparison(2);
-    let linked = tempfile::tempdir().unwrap();
+    let linked = tempfile::Builder::new()
+        .prefix("review-worktree-with-a-long-descriptive-feature-name-")
+        .tempdir()
+        .unwrap();
     run(repo.path(), &["switch", "-q", "main"]);
     run(
         repo.path(),
@@ -591,6 +594,8 @@ fn line_blame_shares_the_diff_corner_with_the_worktree_and_forwards_scrolling(
     assert!(
         blame.right() < worktree.left() && (blame.center().y - worktree.center().y).abs() <= px(1.)
     );
+    assert!(pill.size.width > px(368.), "{pill:?}");
+    hover_blame(cx, "Diff attribution", 1.);
     cx.simulate_event(gpui::ScrollWheelEvent {
         position: pill.center(),
         delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-100.))),
@@ -598,4 +603,431 @@ fn line_blame_shares_the_diff_corner_with_the_worktree_and_forwards_scrolling(
     });
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).document_scroll().logical_scroll_top().item_ix > 0));
+}
+
+#[gpui::test]
+fn file_picker_dismisses_pending_and_visible_blame_cards(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    for elapsed in [300, 650] {
+        let (_data, view, cx) = open_view(&repo, cx);
+        cx.update(|_, cx| view.update(cx, |v, cx| v.blame_line(0, Side::Source, 1, cx)));
+        cx.run_until_parked();
+        let label = cx.debug_bounds("Line blame").unwrap();
+        cx.simulate_mouse_move(label.center(), None, Default::default());
+        advance_animation(cx, elapsed);
+        let button = cx.debug_bounds("Blame SHA");
+        assert_eq!(button.is_some(), elapsed >= 500);
+
+        cx.simulate_keystrokes("cmd-p");
+        advance_animation(cx, 500);
+        advance_animation(cx, 150);
+        assert!(cx.update(|_, cx| view.read(cx).picker.is_some()));
+        if let Some(button) = button {
+            // Old debug bounds can survive the frame. Verify the actual click target.
+            cx.update(|_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into()))
+            });
+            cx.simulate_mouse_move(button.center(), None, Default::default());
+            cx.simulate_click(button.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+                "keep"
+            );
+            assert!(cx.update(|_, cx| view.read(cx).picker.is_none()));
+        } else {
+            assert!(cx.debug_bounds("Blame SHA").is_none());
+        }
+    }
+}
+
+#[gpui::test]
+fn blame_tooltip_prefetches_the_message_halfway_through_a_sustained_hover(
+    cx: &mut gpui::TestAppContext,
+) {
+    let repo = panels::comparison(1);
+    fs::write(repo.path().join("file00.txt"), "changed\n").unwrap();
+    let body = "Include diagnostics\nAdd a test\n\n    More details.";
+    commit(repo.path(), &format!("Update the selected line\n{body}"));
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.blame_line(0, Side::Source, 1, cx)));
+    cx.run_until_parked();
+    let details = cx.update(|_, cx| view.read(cx).blame.as_ref().unwrap().details.clone());
+    let label = cx.debug_bounds("Line blame").unwrap();
+
+    cx.simulate_mouse_move(label.center(), None, Default::default());
+    advance_animation(cx, 249);
+    cx.simulate_event(gpui::MouseExitEvent::default());
+    advance_animation(cx, 500);
+    assert!(details.needs_body());
+    assert!(cx.debug_bounds("Hover tooltip").is_none());
+
+    cx.simulate_mouse_move(label.center(), None, Default::default());
+    advance_animation(cx, 249);
+    assert!(details.needs_body());
+    advance_animation(cx, 1);
+    assert_eq!(details.subject, "Update the selected line");
+    assert_eq!(details.body(), Some(body));
+    assert_eq!(cx.debug_bounds("Line blame"), Some(label));
+    advance_animation(cx, 249);
+    assert!(cx.debug_bounds("Hover tooltip").is_none());
+    advance_animation(cx, 1);
+    assert!(cx.debug_bounds("Blame message").is_some());
+    assert!(cx.debug_bounds("Blame message skeleton").is_none());
+}
+
+#[gpui::test]
+fn blame_tooltip_reserves_two_lines_while_an_instant_hover_loads_the_message(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::px;
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.blame_line(0, Side::Source, 1, cx)));
+    cx.run_until_parked();
+    let find = cx.debug_bounds("Open Find").unwrap();
+    cx.simulate_mouse_move(find.center(), None, Default::default());
+    advance_animation(cx, 500);
+
+    // Switching from another tooltip draws the first frame before the read.
+    // GPUI retains debug bounds on its two alternating frame buffers.
+    let label = cx.debug_bounds("Line blame").unwrap();
+    cx.simulate_mouse_move(label.center(), None, Default::default());
+    let skeleton = cx
+        .debug_bounds("Blame message skeleton")
+        .unwrap_or_else(|| {
+            advance_animation(cx, 16);
+            cx.debug_bounds("Blame message skeleton").unwrap()
+        });
+    let details = cx.debug_bounds("Blame details").unwrap();
+    assert_eq!(skeleton.size.height, px(36.));
+    assert_eq!(details.top() - skeleton.bottom(), px(12.));
+
+    // This commit has only a subject. No placeholder space remains.
+    assert_eq!(
+        details.top() - cx.debug_bounds("Blame subject").unwrap().bottom(),
+        px(12.)
+    );
+}
+
+#[gpui::test]
+fn blame_tooltip_only_shows_a_commit_id_for_committed_lines(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    fs::write(repo.path().join("file00.txt"), "local\nsecond\n").unwrap();
+    let (_data, view, cx) = open_view(&repo, cx);
+    let source = cx.debug_bounds("Source commit").unwrap();
+    cx.simulate_click(source.center(), Default::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+
+    // GPUI retains old debug bounds, so check for an absent SHA before showing one.
+    for (line, committed) in [(1, false), (2, true)] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.blame_line(0, Side::Source, line, cx)));
+        cx.run_until_parked();
+        let label = cx.debug_bounds("Line blame").unwrap();
+        cx.simulate_mouse_move(label.center(), None, Default::default());
+        cx.run_until_parked();
+        advance_animation(cx, 500);
+        advance_animation(cx, 150);
+        let card = cx.debug_bounds("Hover tooltip").unwrap();
+        let subject = cx.debug_bounds("Blame subject").unwrap();
+        let details = cx.debug_bounds("Blame details");
+        let sha = cx.debug_bounds("Blame SHA");
+        assert!(card.bottom() < label.top());
+        assert_eq!(details.is_some(), committed);
+        assert_eq!(sha.is_some(), committed);
+        if let Some(sha) = sha {
+            let details = details.unwrap();
+            assert!(details.right() < sha.left());
+            assert!((details.bottom() - sha.bottom() + gpui::px(2.)).abs() <= gpui::px(1.));
+            assert!((details.top() - subject.bottom() - gpui::px(12.)).abs() <= gpui::px(1.));
+        } else {
+            assert!(subject.bottom() < cx.debug_bounds("Blame message").unwrap().top());
+        }
+        cx.simulate_event(gpui::MouseExitEvent::default());
+    }
+}
+
+fn hover_blame(
+    cx: &mut gpui::VisualTestContext,
+    trigger: &'static str,
+    zoom: f32,
+) -> gpui::Bounds<gpui::Pixels> {
+    use gpui::px;
+    let label = cx.debug_bounds("Line blame").unwrap();
+    cx.simulate_mouse_move(label.center(), None, Default::default());
+    advance_animation(cx, 500);
+    let aligned = |cx: &mut gpui::VisualTestContext| {
+        let pill = cx.debug_bounds(trigger).unwrap();
+        let card = cx
+            .debug_bounds("Hover tooltip")
+            .unwrap_or_else(|| panic!("No tooltip for label {label:?}"));
+        assert!(card.size.width >= pill.size.width, "{card:?} vs {pill:?}");
+        assert!(
+            (card.right() - pill.right()).abs() <= px(1.),
+            "{card:?} vs {pill:?}"
+        );
+        assert!(
+            (pill.top() - card.bottom() - px(4. * zoom)).abs() <= px(1.),
+            "{card:?} vs {pill:?}"
+        );
+        (card, pill)
+    };
+    aligned(cx);
+    advance_animation(cx, 150);
+    let (card, pill) = aligned(cx);
+    let bridge = gpui::point(label.center().x, (pill.top() + card.bottom()) * 0.5);
+    cx.simulate_mouse_move(bridge, None, Default::default());
+    cx.simulate_mouse_move(card.center(), None, Default::default());
+    cx.run_until_parked();
+    card
+}
+
+#[gpui::test]
+fn blame_tooltip_keeps_final_line_breaks_throughout_entry(cx: &mut gpui::TestAppContext) {
+    use gpui::px;
+    let repo = panels::comparison(1);
+    let root = repo.path();
+    run(
+        root,
+        &[
+            "config",
+            "user.name",
+            "Alexandra María Fernández de la Cruz Villanueva-Santiago de los Santos",
+        ],
+    );
+    fs::write(root.join("file00.txt"), "changed\n").unwrap();
+    // A wide pill limits how far the card can shrink. Include lines near
+    // the wrapping threshold where measuring at 97% changes the line count.
+    let body = (28..=72)
+        .map(|n| "x ".repeat(n))
+        .collect::<Vec<_>>()
+        .join("\n");
+    commit(
+        root,
+        &format!(
+            "Restore the active tab and the scroll position when returning to the previous workspace\n\n{body}"
+        ),
+    );
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.blame_line(0, Side::Source, 1, cx)));
+    cx.run_until_parked();
+    let label = cx.debug_bounds("Line blame").unwrap();
+    cx.simulate_mouse_move(label.center(), None, Default::default());
+    advance_animation(cx, 500);
+    let pill = cx.debug_bounds("Diff attribution").unwrap();
+    assert!(pill.size.width > px(368.), "{pill:?}");
+    let selectors = [
+        "Blame message",
+        "Blame subject",
+        "Blame details",
+        "Blame SHA",
+    ];
+    let frames = [0, 25, 50, 75].map(|delta| {
+        advance_animation(cx, delta);
+        selectors.map(|name| cx.debug_bounds(name).unwrap())
+    });
+    let settled = frames[3];
+    for (frame, ms) in frames.into_iter().zip([0, 25, 75, 150]) {
+        let scale =
+            0.97 + 0.03 * crate::motion::entrance_progress(std::time::Duration::from_millis(ms));
+        for ((name, actual), expected) in selectors.into_iter().zip(frame).zip(settled) {
+            assert!(
+                (actual.size.height - expected.size.height * scale).abs() <= px(1.),
+                "{name} at {ms}ms: {actual:?} vs {expected:?}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn blame_tooltip_copies_full_sha_and_flashes_or_replaces_the_success(
+    cx: &mut gpui::TestAppContext,
+) {
+    let repo = panels::comparison(1);
+    let root = repo.path();
+    run(
+        root,
+        &[
+            "config",
+            "user.name",
+            "Alexandra María Fernández de la Cruz Villanueva-Santiago",
+        ],
+    );
+    fs::write(root.join("file00.txt"), "new line\nsecond\n").unwrap();
+    let body =
+        "Restore the active tab and its scroll position when you return to File view from a diff.";
+    commit(
+        root,
+        &format!("Keep file tabs open when switching views\n\n{body}"),
+    );
+    let (_data, view, cx) = open_view(&repo, cx);
+    let copy = |cx: &mut gpui::VisualTestContext, expected: &str| {
+        let sha = cx.debug_bounds("Blame SHA").unwrap().center();
+        cx.simulate_mouse_move(sha, None, Default::default());
+        cx.run_until_parked();
+        cx.simulate_click(sha, Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some(expected)
+        );
+    };
+    for (line, rev) in [(1, "HEAD"), (2, "HEAD^")] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.blame_line(0, Side::Source, line, cx)));
+        cx.run_until_parked();
+        let card = hover_blame(cx, "Diff attribution", 1.);
+        assert!(!crate::interface::blame_footer_edge(cx).scrolled());
+        let expected = revision_id(root, rev);
+        if line == 1 {
+            cx.update(|_, cx| {
+                assert_eq!(
+                    view.read(cx).blame.as_ref().unwrap().details.body(),
+                    Some(body)
+                )
+            });
+            let title = cx.debug_bounds("Blame subject").unwrap();
+            let message = cx.debug_bounds("Blame message").unwrap();
+            let details = cx.debug_bounds("Blame details").unwrap();
+            let sha = cx.debug_bounds("Blame SHA").unwrap();
+            assert!(details.size.height > gpui::px(18.), "{details:?}");
+            assert!(message.size.height > gpui::px(18.), "{message:?}");
+            for (actual, expected) in [
+                (title.left() - card.left(), 16.),
+                (title.top() - card.top(), 16.),
+                (message.top() - title.bottom(), 4.),
+                (details.top() - message.bottom(), 12.),
+                (card.bottom() - details.bottom(), 16.),
+                (card.right() - sha.right(), 12.),
+                (sha.bottom() - details.bottom(), 2.),
+            ] {
+                assert!(
+                    (actual - gpui::px(expected)).abs() <= gpui::px(1.),
+                    "{actual:?} vs {expected} in {card:?} {title:?} {message:?} {details:?} {sha:?}"
+                );
+            }
+        }
+        copy(cx, &expected);
+        assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [line]);
+        assert!(toast_flashes(&view, cx).is_empty());
+        advance_animation(cx, 200);
+        copy(cx, &expected);
+        advance_animation(cx, 54);
+        assert_eq!(toast_flashes(&view, cx), [(line, 1.)]);
+        cx.simulate_event(gpui::MouseExitEvent::default());
+    }
+}
+
+#[gpui::test]
+fn blame_tooltip_tracks_the_visible_edge_of_a_clipped_pill(cx: &mut gpui::TestAppContext) {
+    use gpui::{px, size};
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_keystrokes("cmd-= cmd-= cmd-= cmd-= cmd-= cmd-=");
+    cx.simulate_resize(size(px(1220.), px(820.)));
+    cx.update(|_, cx| view.update(cx, |v, cx| v.blame_line(0, Side::Source, 1, cx)));
+    cx.run_until_parked();
+    let viewport = cx.debug_bounds("Document viewport").unwrap();
+    let pill = cx.debug_bounds("Diff attribution").unwrap();
+    assert!(pill.right() > viewport.right(), "{pill:?} vs {viewport:?}");
+    let visible = pill.intersect(&viewport);
+    assert!(!visible.is_empty());
+    cx.simulate_mouse_move(visible.center(), None, Default::default());
+    advance_animation(cx, 500);
+    advance_animation(cx, 150);
+    let card = cx.debug_bounds("Hover tooltip").unwrap();
+    assert!(
+        (card.right() - visible.right()).abs() <= px(1.),
+        "{card:?} vs {visible:?}"
+    );
+    assert!(card.size.width >= visible.size.width);
+}
+
+#[gpui::test]
+fn file_blame_tooltip_scrolls_long_messages_above_the_footer_at_double_zoom(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{point, px, size};
+    let repo = panels::comparison(1);
+    let root = repo.path();
+    fs::write(root.join("file00.txt"), "selected line\n").unwrap();
+    commit(
+        root,
+        &format!(
+            "Preserve the selected line across workspaces\n\n{}",
+            "Details about the change.\n".repeat(50)
+        ),
+    );
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.switch_view(true, w, cx);
+            v.open_snapshot_file(Path::new("file00.txt"), OpenMode::Permanent, cx);
+        })
+    });
+    cx.run_until_parked();
+    advance_animation(cx, WORKSPACE_MS);
+    cx.simulate_keystrokes("cmd-b cmd-= cmd-= cmd-= cmd-= cmd-= cmd-=");
+    cx.update(|_, cx| view.update(cx, |v, _| v.sidebar_slide.finish()));
+    advance_animation(cx, 300);
+    cx.simulate_resize(size(px(640.), px(820.)));
+    cx.run_until_parked();
+    cx.update(|_, cx| view.update(cx, |v, cx| v.blame_line(0, Side::Source, 1, cx)));
+    cx.run_until_parked();
+    let card = hover_blame(cx, "File attribution", 2.);
+    let edge = crate::interface::blame_footer_edge(cx);
+    assert!(edge.scrolled());
+    let viewport = cx.debug_bounds("Blame viewport").unwrap();
+    let footer = cx.debug_bounds("Blame footer").unwrap();
+    let details = cx.debug_bounds("Blame details").unwrap();
+    assert_eq!(viewport.top(), card.top());
+    assert_eq!(viewport.left(), card.left());
+    assert_eq!(viewport.right(), card.right());
+    assert_eq!(footer.top(), viewport.bottom());
+    assert_eq!(footer.left(), card.left());
+    assert_eq!(footer.right(), card.right());
+    assert!((details.top() - viewport.bottom() - px(24.)).abs() <= px(1.));
+    let sha = cx.debug_bounds("Blame SHA").unwrap();
+    let subject = cx.debug_bounds("Blame subject").unwrap();
+    let message = cx.debug_bounds("Blame message").unwrap();
+    assert!(
+        card.left() >= px(0.) && card.right() <= px(640.) && card.top() >= px(0.),
+        "{card:?}"
+    );
+    assert!((subject.left() - card.left() - px(32.)).abs() <= px(1.));
+    assert!(subject.size.height > px(42.), "{subject:?}");
+    assert!(message.size.height > card.size.height);
+    assert!(sha.bottom() < card.bottom() && sha.right() < card.right());
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: card.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-100.))),
+        ..Default::default()
+    });
+    advance_animation(cx, 16);
+    assert!(cx.debug_bounds("Blame message").unwrap().top() < message.top());
+    assert!(cx.debug_bounds("Blame subject").unwrap().top() < card.top());
+    assert_eq!(cx.debug_bounds("Blame viewport"), Some(viewport));
+    assert!(edge.scrolled());
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: card.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), -message.size.height)),
+        ..Default::default()
+    });
+    advance_animation(cx, 16);
+    let end = cx.debug_bounds("Blame message").unwrap().bottom();
+    assert!(!edge.scrolled());
+    assert!(
+        (end - viewport.bottom()).abs() <= px(1.),
+        "{end:?} vs {viewport:?}"
+    );
+    assert_eq!(cx.debug_bounds("Blame details"), Some(details));
+    assert_eq!(cx.debug_bounds("Blame SHA"), Some(sha));
+    cx.simulate_click(sha.center(), Default::default());
+    let expected = revision_id(root, "HEAD");
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some(expected)
+    );
 }

@@ -151,6 +151,15 @@ fn source_blob(versions: &str) -> Option<&str> {
         .filter(|oid| !oid.bytes().all(|b| b == b'0'))
 }
 
+pub(super) fn default_collapsed(review: &Review) -> HashSet<usize> {
+    review
+        .files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, file)| file.is_unchanged_rename().then_some(i))
+        .collect()
+}
+
 impl MappedRefresh {
     // Identical contents can restore a viewport, but cannot identify a draft's file.
     pub(super) fn file_by_path(&self, old: usize) -> Option<usize> {
@@ -160,16 +169,34 @@ impl MappedRefresh {
         }
     }
 
-    pub(super) fn apply(&self, view: &mut Viewer, review: &mut Review) -> Option<Viewport> {
-        let mut collapsed = HashSet::new();
+    pub(super) fn apply(
+        &self,
+        view: &mut Viewer,
+        review: &mut Review,
+        w: &mut Window,
+        cx: &mut Context<Viewer>,
+    ) -> Option<Viewport> {
+        let mut collapsed = default_collapsed(review);
         for (old, new) in self.files.iter().enumerate() {
             let Some(id) = new.map(FileMatch::index) else {
                 continue;
             };
+            let previous = &view.review.files[old];
+            let file = &mut review.files[id];
+            // Use the new default when a move gains or loses edits.
+            let unchanged_rename = file.is_unchanged_rename();
+            if previous.is_unchanged_rename() != unchanged_rename {
+                if unchanged_rename && view.inline_draft.is_some_and(|a| a.file() == old) {
+                    view.discard_collapsed_draft(w, cx);
+                }
+                continue;
+            }
             if view.collapsed.contains(&old) {
                 collapsed.insert(id);
+            } else {
+                collapsed.remove(&id);
             }
-            review.files[id].restore_expansions(&view.review.files[old]);
+            file.restore_expansions(previous);
         }
         view.collapsed = collapsed;
         // Navigation during a slow load supersedes the anchor sent to the worker.

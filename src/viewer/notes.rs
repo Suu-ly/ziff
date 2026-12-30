@@ -106,6 +106,14 @@ impl Viewer {
             .filter(|a| self.groups.filter.includes(a.file()))
     }
 
+    pub(super) fn discard_collapsed_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.ui.note.read(cx).focus_handle(cx).is_focused(w) {
+            self.focus_after_note_edit(w);
+        }
+        self.discard_note_draft();
+        self.set_field(self.ui.note.clone(), "", w, cx);
+    }
+
     // Keep the input entity (including its undo history) alive. Only remap the
     // draft that's still open when the comparison finishes, since Cancel can
     // dismiss it while the worker is running.

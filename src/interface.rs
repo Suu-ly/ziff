@@ -31,6 +31,10 @@ use scrollbar::TrackStyle;
 pub(crate) mod selection_scroll;
 mod shortcuts_ui;
 mod startup;
+mod tooltip_ui;
+pub use tooltip_ui::TooltipExt;
+#[cfg(test)]
+pub(crate) use tooltip_ui::blame_footer_edge;
 mod workspace_selector;
 mod workspace_ui;
 use crate::{
@@ -142,12 +146,9 @@ pub fn column() -> Div {
 const POPUP_RADIUS: f32 = 20.;
 
 fn popup_surface(id: impl Into<ElementId>, p: Palette, zoom: crate::zoom::Zoom) -> Stateful<Div> {
-    popup_frame(id, p).shadow(Elevation::Dialog.shadows(zoom))
-}
-
-fn popup_frame(id: impl Into<ElementId>, p: Palette) -> Stateful<Div> {
     column()
         .id(id)
+        .shadow(Elevation::Dialog.shadows(zoom))
         .overflow_hidden()
         .bg(rgb(p.surface(Surface::Dialog)))
         .rounded(dp(POPUP_RADIUS))
@@ -329,12 +330,6 @@ fn filter_input(field: &Entity<InputState>, p: Palette, w: &Window, cx: &App) ->
         .border(p.border_width)
         .border_color(rgb(p.input_border(focused)))
         .bg(rgb(p.panel))
-}
-
-fn tooltip(text: impl Into<gpui_component::text::Text>, w: &mut Window, cx: &mut App) -> AnyView {
-    gpui_component::tooltip::Tooltip::new(text)
-        .border(border_width(w))
-        .build(w, cx)
 }
 
 pub fn button_frame(id: impl Into<ElementId>, p: Palette) -> Stateful<Div> {
@@ -550,11 +545,20 @@ fn scroll_separator(
     color: u32,
     width: Pixels,
 ) -> impl IntoElement + Styled {
+    fading_separator(edge, move || scroll.offset().y < px(0.), color, width)
+}
+
+fn fading_separator(
+    edge: &crate::motion::ScrollEdge,
+    clipped: impl Fn() -> bool + 'static,
+    color: u32,
+    width: Pixels,
+) -> impl IntoElement + Styled {
     let edge = edge.clone();
     canvas(
         |_, _, _| (),
         move |bounds, _, w, _| {
-            let scrolled = f32::from(scroll.offset().y) < 0.;
+            let scrolled = clipped();
             let opacity = edge.opacity(scrolled, std::time::Instant::now());
             if (scrolled && opacity < 1.) || (!scrolled && opacity > 0.) {
                 w.request_animation_frame();
@@ -630,16 +634,12 @@ struct FileBadge {
 }
 
 impl FileBadge {
-    fn with_tooltip(self, id: impl Into<ElementId>) -> Stateful<Svg> {
-        self.icon
+    fn with_tooltip(self, id: impl Into<ElementId>) -> Stateful<Div> {
+        div()
             .id(id)
-            .tooltip(file_tooltip(self.label))
-            .on_mouse_move(|event, _, cx| {
-                // Don't start the row's path tooltip when entering the icon directly.
-                if event.pressed_button.is_none() {
-                    cx.stop_propagation();
-                }
-            })
+            .flex_shrink_0()
+            .hover_tooltip(self.label)
+            .child(self.icon)
     }
 }
 
@@ -696,22 +696,8 @@ fn icon_control(
         .size(dp(ICON_BUTTON_SIZE))
         .relative()
         .debug_selector(|| name.to_string())
-        .tooltip(move |w, cx| tooltip(tip.clone(), w, cx))
+        .hover_tooltip(tip)
         .child(glyph.into().element(p, selected))
-}
-
-fn file_tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    let text = text.into();
-    move |w, cx| {
-        let text = text.clone();
-        gpui_component::tooltip::Tooltip::element(move |_, _| {
-            div()
-                .debug_selector(|| format!("Tip {text}"))
-                .child(text.clone())
-        })
-        .border(border_width(w))
-        .build(w, cx)
-    }
 }
 
 impl Viewer {
@@ -815,7 +801,7 @@ impl Viewer {
                                 .child(Symbol::Next.icon(p.dim)),
                         )
                     })
-                    .tooltip(move |w, cx| tooltip(tip.clone(), w, cx))
+                    .hover_tooltip(tip)
                     .on_click(cx.listener(move |v, _, w, cx| v.pick_revision(kind, w, cx)))
             }))
     }
@@ -887,7 +873,7 @@ impl Viewer {
             .h(dp(40.))
             .flex_shrink_0()
             .cursor_pointer()
-            .tooltip(move |w, cx| tooltip(tip.clone(), w, cx))
+            .hover_tooltip(tip)
             .child(icon)
             // GPUI paints a parent's border after its children. Paint the badge as
             // a later sibling of the ring, inside the same pointer and keyboard target.
@@ -1261,7 +1247,7 @@ impl Viewer {
                 }))
                 .child(switch)
                 .child(label(name, p.text))
-                .tooltip(move |w, cx| tooltip(patterns, w, cx));
+                .hover_tooltip(patterns);
             visibility = visibility.child(toggle);
         }
         column()
@@ -1281,7 +1267,7 @@ impl Viewer {
             })
             .child(visibility)
     }
-    fn review_metadata(&self, mode: WorkspaceMode, w: &Window) -> Div {
+    fn review_metadata(&self, mode: WorkspaceMode, w: &Window, cx: &Context<Self>) -> Div {
         if self.incoming.is_some() && mode == WorkspaceMode::Diff {
             return row();
         }
@@ -1292,28 +1278,8 @@ impl Viewer {
             .overflow_hidden()
             .gap_2()
             .when_some(self.attribution(mode).map(|b| &b.details), |bar, blame| {
-                let local = self.review.local_revision(&blame.sha);
-                let tip = if local {
-                    crate::git::WORKTREE_LABEL.to_string()
-                } else {
-                    format!("{}\n{}\n{}", blame.date, blame.subject, blame.sha)
-                };
-                bar.child(
-                    label(
-                        if local {
-                            crate::git::WORKTREE_LABEL.to_string()
-                        } else {
-                            format!("{} ({})", blame.author, blame.relative_date())
-                        },
-                        p.dim,
-                    )
-                    .id("line-blame")
-                    .debug_selector(|| "Line blame".into())
-                    .text_right()
-                    .min_w_0()
-                    .truncate()
-                    .tooltip(move |w, cx| tooltip(tip.clone(), w, cx)),
-                )
+                let commit = (!self.review.local_revision(&blame.sha)).then(|| blame.clone());
+                tooltip_ui::with_blame(bar, commit, p, cx)
             })
             .when_some(self.review.source_worktree.as_deref(), |bar, path| {
                 let name = path
@@ -1331,7 +1297,7 @@ impl Viewer {
                         .gap_2()
                         .child(Symbol::Worktree.icon(p.dim))
                         .child(self.fitted_label(&name, px(12.), w))
-                        .tooltip(move |w, cx| tooltip(tip.clone(), w, cx)),
+                        .hover_tooltip(tip),
                 )
             })
     }
@@ -1900,7 +1866,7 @@ impl Viewer {
             .flex_1()
             .min_w_0()
             .cursor_pointer()
-            .tooltip(file_tooltip(f.path.display().to_string()))
+            .hover_tooltip(f.path.display().to_string())
             .child(identity)
             .child(self.header_paths(fi, w));
         self.header_control(Location::Diff(fi), toggle, cx, move |v, _, _| {
@@ -2001,7 +1967,7 @@ impl Viewer {
         let button = control(id, false, p)
             .size(dp(32.))
             .debug_selector(move || format!("review-file-{file}"))
-            .tooltip(move |w, cx| tooltip(tip, w, cx))
+            .hover_tooltip(tip)
             .child(
                 row()
                     .debug_selector(move || format!("review-box-{file}"))
@@ -2894,7 +2860,7 @@ impl Viewer {
             (
                 label(path.clone(), p.text)
                     .id("repository-path")
-                    .tooltip(move |w, cx| tooltip(path.clone(), w, cx)),
+                    .hover_tooltip(path),
                 "Change",
             )
         };
@@ -3238,7 +3204,9 @@ impl Viewer {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let request = self.editor_request;
-        let entrance = self.entrance(("editor-dialog-entry", request), w, cx);
+        let entrance = self
+            .entrance(("editor-dialog-entry", request), w, cx)
+            .with_scrim(theme::dialog_backdrop());
         let zoom = self.state.zoom;
         let width = zoom.px(420.).min(w.viewport_size().width - zoom.px(16.));
         let p = self.colors.for_dialog();
@@ -3292,7 +3260,6 @@ impl Viewer {
         popup_backdrop("editor-backdrop")
             .font_family(self.state.interface_font.family())
             .line_height(relative(1.35))
-            .bg(theme::dialog_backdrop().opacity(entrance.opacity))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, _, w, cx| {
@@ -3635,6 +3602,10 @@ impl Render for Viewer {
                     w.prevent_default();
                 }
             }))
+            .child(tooltip_ui::layer(
+                self.state.animations.floating,
+                tooltip_ui::Scope::current(self),
+            ))
             .child(self.code_pointer_listener(cx))
             .child(review)
             .when_some(self.shortcut_panel.as_ref(), |root, panel| {

@@ -17,7 +17,7 @@ impl Viewer {
                 .size(dp(ICON_BUTTON_SIZE))
                 .map(disabled_style::block_parent)
                 .child(disabled_style::icon(glyph, p))
-                .tooltip(|w, cx| tooltip("Finish editing the note to preview this SVG", w, cx))
+                .hover_tooltip("Finish editing the note to preview this SVG")
                 .into_any_element();
         }
         let button = icon_control(id, action, glyph, false, p);

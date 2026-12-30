@@ -107,8 +107,19 @@ impl File {
     pub fn is_deleted(&self) -> bool {
         self.status == 'D'
     }
+    // The raw Git record contains both modes followed by both object IDs.
+    fn unchanged_object(&self) -> Option<(&str, &str)> {
+        let mut fields = self.versions.split_ascii_whitespace();
+        let mode = fields.nth(1)?;
+        let old = fields.next()?;
+        let new = fields.next()?;
+        (old == new).then_some((mode, new))
+    }
+    pub(crate) fn is_unchanged_rename(&self) -> bool {
+        self.status == 'R' && self.unchanged_object().is_some()
+    }
     pub fn whole(&self) -> bool {
-        matches!(self.status, 'A' | 'D')
+        matches!(self.status, 'A' | 'D') || self.is_unchanged_rename()
     }
     pub fn counts(&self, show_whitespace: bool) -> (usize, usize) {
         if !show_whitespace && let Some(diff) = &self.compact {
@@ -876,6 +887,10 @@ fn comparison_files(
             if file.lines.is_empty() && !file.binary && matches!(file.status, 'R' | 'C' | 'M') {
                 load_unchanged_blob(op, file, root, &objects)?;
             }
+            if file.is_unchanged_rename() {
+                // All lines are shared. Folding context would hide the entire file.
+                continue;
+            }
             file.compact = crate::whitespace::WhitespaceDiff::build(file)?;
             file.gaps = context_gaps(&file.lines, |l| l.kind);
             file.paired = paired_rows(&file.lines, |l| l.kind);
@@ -893,13 +908,10 @@ fn load_unchanged_blob(
     root: &Path,
     objects: &std::cell::OnceCell<Option<git2::Repository>>,
 ) -> Result<()> {
-    let mut fields = file.versions.split_whitespace();
-    let (Some(_), Some(mode), Some(old), Some(new)) =
-        (fields.next(), fields.next(), fields.next(), fields.next())
-    else {
+    let Some((mode, new)) = file.unchanged_object() else {
         return Ok(());
     };
-    if old != new || mode == "160000" {
+    if mode == "160000" {
         return Ok(());
     }
     let repository = objects.get_or_init(|| git2::Repository::open(root).ok());

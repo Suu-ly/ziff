@@ -525,7 +525,7 @@ impl Viewer {
             let old = std::mem::replace(&mut self.search_index, index);
             cx.background_spawn(async move { drop(old) }).detach();
             self.session = Some(session);
-            self.install_comparison(review, mapped, cx);
+            self.install_comparison(review, mapped, w, cx);
         }
         if comments_missing {
             self.warn_from(

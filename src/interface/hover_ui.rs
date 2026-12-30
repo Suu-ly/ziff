@@ -57,7 +57,7 @@ impl ToastTarget {
                 Self::Review(id) => format!("Dismiss toast {id}"),
                 Self::Server(_) => "Dismiss server toast".into(),
             })
-            .tooltip(|w, cx| tooltip("Dismiss notification", w, cx))
+            .hover_tooltip("Dismiss notification")
             .absolute()
             .right_0()
             .top(dp((18. - DISMISS_SIZE) / 2.))
@@ -351,7 +351,7 @@ impl Viewer {
                                         choice.text,
                                         w,
                                     ))
-                                    .tooltip(move |w, cx| tooltip(title.clone(), w, cx))
+                                    .hover_tooltip(title)
                                     .on_click(cx.listener(move |v, _, w, cx| {
                                         if v.hover.generation == generation
                                             && v.definition_choices().and_then(|items| items.get(i))
@@ -702,7 +702,7 @@ impl Viewer {
                 .debug_selector(|| selector("Language server version")),
             )
             .id(("server-details", adapter as usize))
-            .tooltip(move |w, cx| tooltip(format!("{} · {detail}", adapter.id()), w, cx));
+            .hover_tooltip(format!("{} · {detail}", adapter.id()));
         let removing = matches!(
             install.status,
             Status::Ready(_) | Status::Checking | Status::Installing(_)

@@ -408,7 +408,7 @@ impl Viewer {
                 self.session = None;
                 let old = std::mem::replace(&mut self.search_index, index);
                 cx.background_spawn(async move { drop(old) }).detach();
-                self.install_comparison(*review, None, cx);
+                self.install_comparison(*review, None, w, cx);
                 self.branch_cache.record_fetch(fetched);
             }
             Prepared::External(step, session) => {
