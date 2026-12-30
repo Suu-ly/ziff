@@ -623,13 +623,37 @@ fn animated_switch(progress: f32, p: Palette) -> Div {
                 .bg(rgb(thumb)),
         )
 }
-fn file_badge(status: char, p: Palette, size: u8) -> Option<Svg> {
-    match status {
-        'A' => Some(Symbol::Added.icon_at(p.addition().ink, size)),
-        'D' => Some(Symbol::Deleted.icon_at(p.deletion().ink, size)),
-        'R' => Some(Symbol::Renamed.icon_at(p.accent, size)),
-        _ => None,
+
+struct FileBadge {
+    icon: Svg,
+    label: &'static str,
+}
+
+impl FileBadge {
+    fn with_tooltip(self, id: impl Into<ElementId>) -> Stateful<Svg> {
+        self.icon
+            .id(id)
+            .tooltip(file_tooltip(self.label))
+            .on_mouse_move(|event, _, cx| {
+                // Don't start the row's path tooltip when entering the icon directly.
+                if event.pressed_button.is_none() {
+                    cx.stop_propagation();
+                }
+            })
     }
+}
+
+fn file_badge(status: char, p: Palette, size: u8) -> Option<FileBadge> {
+    let (symbol, color, label) = match status {
+        'A' => (Symbol::Added, p.addition().ink, "File added"),
+        'D' => (Symbol::Deleted, p.deletion().ink, "File deleted"),
+        'R' => (Symbol::Renamed, p.accent, "Renamed or moved"),
+        _ => return None,
+    };
+    Some(FileBadge {
+        icon: symbol.icon_at(color, size),
+        label,
+    })
 }
 
 pub fn spinner(color: u32, size: u8) -> impl IntoElement {
@@ -676,17 +700,20 @@ fn icon_control(
         .child(glyph.into().element(p, selected))
 }
 
-fn paths_tooltip(f: &crate::git::File) -> String {
-    if f.status == 'R' {
-        format!(
-            "Renamed or moved\nFrom {}\nTo {}",
-            f.before.display(),
-            f.path.display()
-        )
-    } else {
-        f.path.display().to_string()
+fn file_tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let text = text.into();
+    move |w, cx| {
+        let text = text.clone();
+        gpui_component::tooltip::Tooltip::element(move |_, _| {
+            div()
+                .debug_selector(|| format!("Tip {text}"))
+                .child(text.clone())
+        })
+        .border(border_width(w))
+        .build(w, cx)
     }
 }
+
 impl Viewer {
     fn branch_control(&self, side: RefSide, w: &Window, cx: &Context<Self>) -> Div {
         let p = self.colors;
@@ -1481,7 +1508,7 @@ impl Viewer {
                             |pane| pane.child(self.note_positioner(cx)),
                         )
                         .when(!self.files.enabled, |pane| {
-                            pane.child(
+                            pane.children(self.source_positioner(cx)).child(
                                 list(
                                     self.scroll.clone(),
                                     cx.processor(move |v, ix, w, cx| {
@@ -1836,7 +1863,6 @@ impl Viewer {
     fn diff_header_identity(&self, fi: usize, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let f = &self.review.files[fi];
         let p = self.colors;
-        let hint = paths_tooltip(f);
         let style = TextStyle {
             color: rgb(p.text).into(),
             font_weight: FontWeight::SEMIBOLD,
@@ -1861,9 +1887,10 @@ impl Viewer {
             .child(chevron.icon(p.dim))
             .child(crate::file_icons::icon(f, p.dark, 16.))
             .child(title)
-            .when_some(file_badge(f.status, p, 16), |r, b| {
+            .when_some(file_badge(f.status, p, 16), |r, badge| {
                 r.child(
-                    b.id(("file-status", fi))
+                    badge
+                        .with_tooltip(("file-status", fi))
                         .debug_selector(|| format!("file-status-{fi}")),
                 )
             });
@@ -1873,7 +1900,7 @@ impl Viewer {
             .flex_1()
             .min_w_0()
             .cursor_pointer()
-            .tooltip(move |w, cx| tooltip(hint.clone(), w, cx))
+            .tooltip(file_tooltip(f.path.display().to_string()))
             .child(identity)
             .child(self.header_paths(fi, w));
         self.header_control(Location::Diff(fi), toggle, cx, move |v, _, _| {
@@ -2389,7 +2416,11 @@ impl Viewer {
                     let selected = self.selection.map(|(_, b)| b).filter(|b| {
                         b.file == fi && b.line == li && represented_side.is_none_or(|s| s == b.side)
                     });
-                    let geometry = self.center_match.clone();
+                    let geometry = self
+                        .center_match
+                        .as_ref()
+                        .filter(|g| g.source_range.is_none() || self.is_source_cell(g.row, pos))
+                        .cloned();
                     let active = self
                         .hits
                         .get(self.hit)
@@ -2414,7 +2445,6 @@ impl Viewer {
                             endpoint.set(layout.position_for_index(b.byte.min(line_len)));
                         }
                         if let Some(g) = &geometry
-                            && g.row == li
                             && let Some(range) = &g.source_range
                         {
                             g.start.set(layout.position_for_index(range.start));
@@ -2738,44 +2768,41 @@ impl Viewer {
             .map(|row| bind_face(row, i, self.state.interface_font == face))
             .on_click(cx.listener(move |v, _, _, cx| v.select_interface_font(face, cx)))
         });
-        let display_switch = |id: &'static str,
-                              title: &'static str,
-                              slide: &crate::motion::SwitchMotion,
-                              position| {
-            let (top, bottom) = option_corners(position, 0.);
-            row()
-                .id(id)
-                .w_full()
-                .h(dp(44.))
-                .px_3()
-                .gap_2()
-                .rounded_t(top)
-                .rounded_b(bottom)
-                .bg(rgb(p.panel))
-                .focusable()
-                .tab_stop(true)
-                .cursor_pointer()
-                .border(p.border_width)
-                .border_color(transparent_black())
-                .map(focus_border(p))
-                .child(label(title, p.text))
-                .child(div().flex_1())
-                .child(animated_switch(slide.value_at(now), p))
-        };
+        let display_switch =
+            |id: &'static str, content: Div, slide: &crate::motion::SwitchMotion, position| {
+                let (top, bottom) = option_corners(position, 0.);
+                row()
+                    .id(id)
+                    .w_full()
+                    .min_h(dp(44.))
+                    .px_3()
+                    .gap_2()
+                    .rounded_t(top)
+                    .rounded_b(bottom)
+                    .bg(rgb(p.panel))
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .border(p.border_width)
+                    .border_color(transparent_black())
+                    .map(focus_border(p))
+                    .child(content.min_w_0().flex_1())
+                    .child(animated_switch(slide.value_at(now), p))
+            };
         let layouts = self.diff_layout_selector(w, cx);
         let whitespace = display_switch(
             "show-whitespace",
-            "Show whitespace changes",
+            label("Show whitespace changes", p.text),
             &self.whitespace_slide,
-            (1, 4),
+            (1, 5),
         )
         .debug_selector(|| "Show whitespace changes".into())
         .on_click(cx.listener(|v, _, _, cx| v.toggle_whitespace(cx)));
         let diff_signs = display_switch(
             "show-line-signs",
-            "Show +/− beside line numbers",
+            label("Show +/− beside line numbers", p.text),
             &self.signs_slide,
-            (2, 4),
+            (2, 5),
         )
         .debug_selector(|| "Show line signs".into())
         .on_click(cx.listener(|v, _, _, cx| {
@@ -2788,9 +2815,9 @@ impl Viewer {
         }));
         let folder_counts = display_switch(
             "show-folder-line-counts",
-            "Show folder line counts",
+            label("Show folder line counts", p.text),
             &self.folder_counts_slide,
-            (3, 4),
+            (3, 5),
         )
         .debug_selector(|| "Show folder line counts".into())
         .on_click(cx.listener(|v, _, _, cx| {
@@ -2802,9 +2829,34 @@ impl Viewer {
             v.save();
             cx.notify();
         }));
+        let definitions = display_switch(
+            "always-open-definitions-in-file-view",
+            column()
+                .py_2()
+                .child(label("Always open definitions in file view", p.text).line_height(dp(18.)))
+                .child(
+                    label(
+                        "When off, definitions in the same file open in the diff.",
+                        p.dim,
+                    )
+                    .line_height(dp(16.))
+                    .whitespace_normal(),
+                ),
+            &self.definitions_slide,
+            (4, 5),
+        )
+        .debug_selector(|| "Always open definitions in file view".into())
+        .on_click(cx.listener(|v, _, _, cx| {
+            let enabled = !v.state.always_open_definitions_in_file_view;
+            v.state.always_open_definitions_in_file_view = enabled;
+            v.definitions_slide
+                .set_at(enabled, cx.background_executor().now());
+            v.save();
+            cx.notify();
+        }));
         let recent_tabs = display_switch(
             "cycle-recent-tabs",
-            "Cycle tabs in recently viewed order",
+            label("Cycle tabs in recently viewed order", p.text),
             &self.recent_tabs_slide,
             (0, 1),
         )
@@ -2820,9 +2872,14 @@ impl Viewer {
         let kinds = store::Animation::ALL;
         let animations = kinds.into_iter().enumerate().map(|(i, kind)| {
             let title = kind.label();
-            display_switch(title, title, &self.animation_switches[i], (i, kinds.len()))
-                .debug_selector(move || title.into())
-                .on_click(cx.listener(move |v, _, _, cx| v.toggle_animation(kind, cx)))
+            display_switch(
+                title,
+                label(title, p.text),
+                &self.animation_switches[i],
+                (i, kinds.len()),
+            )
+            .debug_selector(move || title.into())
+            .on_click(cx.listener(move |v, _, _, cx| v.toggle_animation(kind, cx)))
         });
         let (repo_label, action) = if self.state.repo.as_os_str().is_empty() {
             let placeholder = "No repository selected";
@@ -2883,7 +2940,8 @@ impl Viewer {
                     .child(layouts)
                     .child(scroll_button(whitespace, &self.settings_scroll))
                     .child(scroll_button(diff_signs, &self.settings_scroll))
-                    .child(scroll_button(folder_counts, &self.settings_scroll)),
+                    .child(scroll_button(folder_counts, &self.settings_scroll))
+                    .child(scroll_button(definitions, &self.settings_scroll)),
             ))
             .child(group(
                 "Tabs",
@@ -3321,6 +3379,7 @@ impl Render for Viewer {
                     || self.whitespace_slide.moving_at(now)
                     || self.signs_slide.moving_at(now)
                     || self.folder_counts_slide.moving_at(now)
+                    || self.definitions_slide.moving_at(now)
                     || self.recent_tabs_slide.moving_at(now)
                     || self.animation_switches.iter().any(|s| s.moving_at(now))))
             || (self.page == Page::Settings

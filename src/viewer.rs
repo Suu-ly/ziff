@@ -95,6 +95,10 @@ pub enum Row {
     End(usize),
 }
 impl Row {
+    pub(crate) fn contains_line(self, file: usize, line: usize) -> bool {
+        matches!(self, Self::Code(f, a, b) if f == file && (a == Some(line) || b == Some(line)))
+    }
+
     pub fn file(self) -> usize {
         match self {
             Self::Header(i)
@@ -233,6 +237,7 @@ pub struct Viewer {
     pub find_open: bool,
     pub diff_menu: Option<crate::interface::context_ui::DiffMenu>,
     pub(crate) folder_counts_slide: SwitchMotion,
+    pub(crate) definitions_slide: SwitchMotion,
     pub(crate) recent_tabs_slide: SwitchMotion,
     pub sidebar_focus: FocusHandle,
     pub(crate) tree_focus: FocusHandle,
@@ -616,6 +621,7 @@ impl Viewer {
         let whitespace_slide = SwitchMotion::new(state.show_whitespace);
         let signs_slide = SwitchMotion::new(state.show_line_signs);
         let folder_counts_slide = SwitchMotion::new(state.show_folder_line_counts);
+        let definitions_slide = SwitchMotion::new(state.always_open_definitions_in_file_view);
         let recent_tabs_slide = SwitchMotion::new(state.cycle_recent_tabs);
         let reviewed_slide = SwitchMotion::new(state.show_reviewed);
         let preset_slides = state.presets.map(|hidden| SwitchMotion::new(!hidden));
@@ -675,6 +681,7 @@ impl Viewer {
             find_open: false,
             diff_menu: None,
             folder_counts_slide,
+            definitions_slide,
             recent_tabs_slide,
             open_swatches: None,
             counts_open: false,
@@ -1686,7 +1693,34 @@ impl Viewer {
             None => self.review.files[file].compact.as_ref(),
         }
     }
-    fn gaps_mut(&mut self, file: usize) -> &mut [git::ContextGap] {
+    fn matches_diff_source(&self, file: usize, line: usize) -> impl Fn(&Row) -> bool {
+        // Only raw unified rows store the source in the first slot. Whitespace
+        // alignment can reuse that ID on the base side of a different row.
+        let raw_unified = self.projection(file).is_none()
+            && (!self.state.split || self.review.files[file].whole());
+        move |&row| match row {
+            Row::Code(f, left, right) if f == file => {
+                let source = if raw_unified { left } else { right };
+                source == Some(line)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_source_cell(&self, row: usize, pos: Pos) -> bool {
+        if pos.side != Side::Source {
+            return false;
+        }
+        if self.files.enabled {
+            row == pos.line
+        } else {
+            self.rows
+                .get(row)
+                .is_some_and(self.matches_diff_source(pos.file, pos.line))
+        }
+    }
+
+    fn gaps_mut(&mut self, file: usize) -> &mut Vec<git::ContextGap> {
         let f = &mut self.review.files[file];
         let projection = self
             .search_projection
@@ -2002,10 +2036,9 @@ impl Viewer {
         if self.collapsed.remove(&fi) || revealed {
             self.rebuild_file(fi)
         }
-        let index = self.rows.iter().position(|&row| match (row, li) {
-            (Row::Header(f), None) => f == fi,
-            (Row::Code(f, a, b), Some(l)) => f == fi && (a == Some(l) || b == Some(l)),
-            _ => false,
+        let index = self.rows.iter().position(|&row| match li {
+            Some(line) => row.contains_line(fi, line),
+            None => row == Row::Header(fi),
         });
         self.pending_reveal = index.filter(|_| li.is_some()).map(DiffReveal::Visible);
         if let Some(ix) = index {

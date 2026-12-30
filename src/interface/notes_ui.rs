@@ -827,9 +827,11 @@ impl Viewer {
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .when_some(badge, |r, icon| {
+                    .when_some(badge, |r, badge| {
                         r.child(
-                            icon.id(("note-status", i))
+                            badge
+                                .icon
+                                .id(("note-status", i))
                                 .debug_selector(|| format!("note-status-{i}")),
                         )
                     }),

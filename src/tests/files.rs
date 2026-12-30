@@ -1742,6 +1742,280 @@ fn slow_command_click_shows_only_the_current_lookup_in_both_views(cx: &mut gpui:
 }
 
 #[gpui::test]
+fn same_file_definition_paints_the_revealed_symbol_on_the_first_frame(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::lsp::{Definition, Position};
+    let repo = repository();
+    let root = repo.path();
+    let mut lines: Vec<_> = (0..220).map(|i| format!("value_{i}();")).collect();
+    let prefix = format!("/* 🦀 {}*/ const ", "wrapped ".repeat(54));
+    for i in [50, 65, 160] {
+        lines[i] = format!("{prefix}answer = {i};");
+    }
+    fs::write(root.join("a.txt"), "before").unwrap();
+    fs::write(
+        root.join("local.ts"),
+        format!("removed();\n{}", lines.join("\n")),
+    )
+    .unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "topic"]);
+    lines[0] = "answer();".into();
+    for line in &mut lines[160..190] {
+        line.push_str("  ");
+    }
+    fs::write(root.join("local.ts"), lines.join("\n")).unwrap();
+    fs::write(root.join("a.txt"), "after").unwrap();
+    commit(root, "source");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(1030.), px(540.)));
+    let source_id = |v: &Viewer, number: usize| {
+        v.review.files[1]
+            .lines
+            .iter()
+            .position(|l| l.new == Some(number + 1))
+            .unwrap()
+    };
+    let visible = |v: &Viewer, number| {
+        let id = source_id(v, number);
+        v.rows.iter().any(|row| row.contains_line(1, id))
+    };
+    let jump = |cx: &mut VisualTestContext, line, split| {
+        // Jump back from the first revealed section as well as down from the header.
+        let upward = line == 50;
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.switch_layout(split, cx);
+                let start = upward.then(|| source_id(v, 153));
+                v.jump(1, start, cx);
+            })
+        });
+        cx.run_until_parked();
+        let origin = if upward {
+            "code-1-161-source"
+        } else {
+            "code-1-3-source"
+        };
+        let bounds = cx.debug_bounds(origin).unwrap();
+        let at = gpui::point(bounds.left() + px(3.), bounds.center().y);
+        assert!(cx.debug_bounds("Diff pane").unwrap().contains(&at));
+        if let Some(sticky) = cx.debug_bounds("sticky-1") {
+            assert!(
+                !sticky.contains(&at),
+                "{origin} is covered by the file header"
+            );
+        }
+        cx.simulate_mouse_move(at, None, Default::default());
+        let utf16 = prefix.encode_utf16().count();
+        let target = Definition {
+            path: "local.ts".into(),
+            range: Position { line, utf16 }..Position {
+                line,
+                utf16: utf16 + 6,
+            },
+        };
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.scroll_frames = Some(vec![]);
+                v.open_definition(target, w, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| w.draw(cx).clear());
+        let pane = cx.debug_bounds("Diff pane").unwrap();
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                assert!(
+                    !v.files.enabled && v.files.tabs.is_empty(),
+                    "origin {origin}, destination {line}, split {split}"
+                );
+                assert_eq!(v.selected_code().as_deref(), Some("answer"));
+                let (pos, _) = v.selection.unwrap();
+                assert_eq!(
+                    (pos.file, pos.line, pos.side),
+                    (1, source_id(v, line), Side::Source)
+                );
+                let top = v.scroll.logical_scroll_top();
+                let frames = v.scroll_frames.take().unwrap();
+                assert!(!frames.is_empty());
+                for frame in frames {
+                    assert_eq!(
+                        frame.item_ix, top.item_ix,
+                        "intermediate frame {frame:?}, final {top:?}"
+                    );
+                    assert!((frame.offset_in_item - top.offset_in_item).abs() <= px(1.));
+                }
+                let row = v
+                    .rows
+                    .iter()
+                    .position(|r| r.contains_line(1, pos.line))
+                    .unwrap();
+                let bounds = v.scroll.bounds_for_item(row).unwrap();
+                assert!(bounds.top() < pane.center().y && bounds.bottom() > pane.center().y);
+            })
+        });
+    };
+    jump(cx, 160, true);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.projection(1).is_some());
+        for n in 4..220 {
+            assert_eq!(visible(v, n), (150..=170).contains(&n), "line {n}");
+        }
+    });
+    jump(cx, 50, false);
+    jump(cx, 65, true);
+    jump(cx, 50, true);
+    let check = |v: &Viewer| {
+        for n in 4..220 {
+            assert_eq!(
+                visible(v, n),
+                (40..=75).contains(&n) || (150..=170).contains(&n),
+                "line {n}"
+            );
+        }
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            check(v);
+            v.refresh(cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            check(v);
+            v.expand_gap(1, 1, git::RevealFrom::Above, cx);
+            assert!(visible(v, 95) && !visible(v, 96));
+            v.expand_gap(1, 1, git::RevealFrom::Below, cx);
+            assert!(visible(v, 130) && !visible(v, 129));
+            v.reveal_all_lines(1, cx);
+            assert!(!v.has_hidden_lines(1));
+            v.toggle_whitespace(cx);
+        })
+    });
+    jump(cx, 50, false);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.projection(1).is_none());
+        assert!(visible(v, 40) && visible(v, 60));
+        assert!(!visible(v, 39) && !visible(v, 61));
+    });
+}
+
+#[gpui::test]
+fn definition_follows_the_source_when_whitespace_alignment_reuses_a_patch_line(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::lsp::{Definition, Position};
+    use crate::viewer::Row;
+
+    let repo = repository();
+    let root = repo.path();
+    let path = root.join("local.ts");
+    let body = "  const answer = 1;\n  answer;\n}\n";
+    fs::write(&path, format!("function a() {{\n{body}")).unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "topic"]);
+    // Git matches the original body to b, while the whitespace filter aligns it with a.
+    let first = "function a() {\n    const answer = 1;\n    answer;\n  }\n";
+    fs::write(&path, format!("{first}function b() {{\n{body}")).unwrap();
+    commit(root, "reindent a and add b");
+    let (_data, view, cx) = open_view(&repo, cx);
+    for split in [true, false] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.switch_layout(split, cx)));
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("code-0-7-source").unwrap();
+        let at = gpui::point(bounds.left() + px(20.), bounds.center().y);
+        cx.simulate_mouse_move(at, None, Default::default());
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                let target = Definition {
+                    path: "local.ts".into(),
+                    range: Position { line: 5, utf16: 8 }..Position { line: 5, utf16: 14 },
+                };
+                v.open_definition(target, w, cx);
+                let line = v.selection.unwrap().0.line;
+                assert_eq!(v.review.files[0].lines[line].new, Some(6));
+                let row = v.center_match.as_ref().unwrap().row;
+                assert!(
+                    v.rows[..row]
+                        .iter()
+                        .any(|r| matches!(r, Row::Code(0, Some(id), _) if *id == line))
+                );
+                assert!(matches!(v.rows[row], Row::Code(0, _, Some(id)) if id == line));
+            })
+        });
+    }
+}
+
+#[gpui::test]
+fn definition_choice_respects_the_file_view_setting(cx: &mut gpui::TestAppContext) {
+    use crate::lsp::{LanguageAdapter::TypeScript, install::Status, tests::mock_server};
+    use std::time::{Duration, Instant};
+    let repo = repository();
+    let root = repo.path();
+    fs::write(root.join("target.ts"), "const answer = 1;").unwrap();
+    fs::write(root.join("other.ts"), "const answer = 2;\n").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "topic"]);
+    fs::write(root.join("other.ts"), "const answer = 2;\nanswer;\n").unwrap();
+    commit(root, "call site");
+    let (data, view, cx) = open_view(&repo, cx);
+    let tools = mock_server(data.path());
+    cx.update(|_, cx| {
+        view.read(cx).language_servers[&TypeScript]
+            .clone()
+            .update(cx, |s, cx| {
+                s.status = Status::Ready(tools);
+                cx.notify();
+            });
+    });
+    cx.run_until_parked();
+    for (always, context_menu) in [(false, false), (false, true), (true, false)] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.state.always_open_definitions_in_file_view = always
+            })
+        });
+        let bounds = cx.debug_bounds("code-0-2-source").unwrap();
+        let at = gpui::point(bounds.left() + px(3.), bounds.center().y);
+        if !context_menu {
+            cx.simulate_click(
+                at,
+                Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+            );
+        } else {
+            cx.simulate_mouse_down(at, gpui::MouseButton::Right, Default::default());
+            cx.simulate_mouse_up(at, gpui::MouseButton::Right, Default::default());
+            cx.run_until_parked();
+            click(cx, "Context Go to Definition", false);
+        }
+        // The mock server returns target.ts and then the same file, other.ts.
+        let until = Instant::now() + Duration::from_secs(5);
+        while cx.debug_bounds("Definition choices").is_none() {
+            assert!(Instant::now() < until, "missing definition picker");
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+        advance_animation(cx, 150);
+        click(cx, "definition-choice-1", false);
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.files.enabled, always);
+            assert_eq!(v.files.tabs.len(), usize::from(always));
+            assert_eq!(v.selected_code().as_deref(), Some("answer"));
+            assert_eq!(v.selection.unwrap().0.line, usize::from(!always));
+            assert!(v.definition_choices().is_none());
+        });
+    }
+}
+
+#[gpui::test]
 fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
     use crate::lsp::{LanguageAdapter, install::Status};
     use std::time::{Duration, Instant};

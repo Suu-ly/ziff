@@ -330,6 +330,11 @@ fn settings_scroll_and_confirm_only_on_activation(cx: &mut gpui::TestAppContext)
     assert_eq!(cx.update(|_, cx| view.read(cx).state.split), split);
     press(cx, "enter");
     assert!(cx.update(|_, cx| view.read(cx).state.split));
+    for _ in 0..4 {
+        press(cx, "tab");
+    }
+    press(cx, "space");
+    assert!(cx.update(|_, cx| view.read(cx).state.always_open_definitions_in_file_view));
 }
 
 fn click(cx: &mut VisualTestContext, name: &'static str) {

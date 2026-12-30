@@ -638,10 +638,12 @@ fn layout_default_and_saved_choices() {
     let path = directory.path();
     let fresh = State::load(path).unwrap();
     assert!(fresh.split && fresh.show_folder_line_counts);
+    assert!(!fresh.always_open_definitions_in_file_view);
     assert!(!fresh.cycle_recent_tabs);
     fs::write(path.join("review.json"), r#"{"theme":"Monokai"}"#).unwrap();
     let mut state = State::load(path).unwrap();
     assert!(state.split && state.show_folder_line_counts);
+    assert!(!state.always_open_definitions_in_file_view);
     assert!(!state.cycle_recent_tabs);
     for split in [false, true] {
         state.split = split;
@@ -2153,6 +2155,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         "Background color Follow code theme",
         "Show line signs",
         "Show folder line counts",
+        "Always open definitions in file view",
         "Cycle tabs in recently viewed order",
         "Accent color Choose a swatch",
     ] {
@@ -2292,6 +2295,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     let saved = State::load(data.path()).unwrap();
     assert!(saved.show_line_signs);
     assert!(!saved.show_folder_line_counts);
+    assert!(saved.always_open_definitions_in_file_view);
     assert!(saved.cycle_recent_tabs);
     assert_eq!(
         saved.interface_colors.accent,
@@ -2359,6 +2363,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     cx.update(|w, cx| {
         let reopened = cx.new(|cx| Viewer::new(data.path().into(), w, cx));
         assert!(!reopened.read(cx).state.show_folder_line_counts);
+        assert!(reopened.read(cx).state.always_open_definitions_in_file_view);
         assert!(reopened.read(cx).state.cycle_recent_tabs);
         assert_eq!(
             reopened.read(cx).state.interface_colors,

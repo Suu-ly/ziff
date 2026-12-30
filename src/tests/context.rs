@@ -64,6 +64,59 @@ fn sticky_header_folds_a_root_file_without_copying(cx: &mut gpui::TestAppContext
     assert_eq!(copy_path(cx), "file00.txt");
 }
 
+fn file_status_comparison() -> tempfile::TempDir {
+    let repo = repository();
+    let root = repo.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/deleted.txt"), "removed").unwrap();
+    fs::write(root.join("src/modified.txt"), "before").unwrap();
+    fs::write(root.join("src/old.txt"), "unchanged").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "feature"]);
+    fs::write(root.join("src/added.txt"), "new").unwrap();
+    fs::remove_file(root.join("src/deleted.txt")).unwrap();
+    fs::write(root.join("src/modified.txt"), "after").unwrap();
+    run(root, &["mv", "src/old.txt", "src/renamed.txt"]);
+    commit(root, "change files");
+    repo
+}
+
+#[gpui::test]
+fn tree_and_header_tooltips_follow_the_file_or_status_icon(cx: &mut gpui::TestAppContext) {
+    let repo = file_status_comparison();
+
+    // GPUI retains debug bounds. Use a fresh window for each view and check
+    // each tooltip the first time it appears, including moves within a row.
+    for in_tree in [true, false] {
+        let (_data, view, cx) = open_view(&repo, cx);
+        let mut hover = |tree, header, expected| {
+            let target = if in_tree { tree } else { header };
+            let at = cx.debug_bounds(target).expect(target).center();
+            assert!(cx.debug_bounds(expected).is_none(), "early {expected}");
+            cx.simulate_mouse_move(at, None, Modifiers::default());
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(550));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds(expected).is_some(), "{target}: {expected}");
+        };
+        hover("sidebar-status-0", "file-status-0", "Tip File added");
+        hover("sidebar-name-0", "file-name-0", "Tip src/added.txt");
+        hover("sidebar-name-1", "file-name-1", "Tip src/deleted.txt");
+        hover("sidebar-status-1", "file-status-1", "Tip File deleted");
+        hover("sidebar-name-2", "file-name-2", "Tip src/modified.txt");
+        hover("sidebar-status-3", "file-status-3", "Tip Renamed or moved");
+        hover("sidebar-name-3", "old-path-3", "Tip src/renamed.txt");
+
+        if in_tree {
+            let badge = cx.debug_bounds("sidebar-status-3").unwrap();
+            cx.simulate_click(badge.center(), Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(cx.update(|_, cx| view.read(cx).active_file), Some(3));
+        }
+    }
+}
+
 #[gpui::test]
 fn diff_header_folds_on_either_rename_path_without_copying(cx: &mut gpui::TestAppContext) {
     let repo = repository();

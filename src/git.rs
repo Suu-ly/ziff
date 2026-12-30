@@ -1019,7 +1019,7 @@ fn parse_patch(file: &mut File, patch: &str) -> Result<()> {
     );
     Ok(())
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ContextGap {
     initial: Range<usize>,
     pub hidden: Range<usize>,
@@ -1079,28 +1079,83 @@ impl ContextGap {
         }
         true
     }
+
+    // Unlike expanding from an edge, a jump can leave a fold on both sides.
+    // Keep the initial range on each piece to identify it during refresh.
+    fn reveal_window(&mut self, window: &Range<usize>) -> Option<Self> {
+        let start = self.hidden.start.max(window.start);
+        let end = self.hidden.end.min(window.end);
+        if start >= end {
+            return None;
+        }
+        if start - self.hidden.start <= Self::AUTO_REVEAL {
+            self.reveal(RevealFrom::Above, end - self.hidden.start);
+            self.has_previous = true;
+            return None;
+        }
+        let rest = (self.hidden.end - end > Self::AUTO_REVEAL).then(|| Self {
+            hidden: end..self.hidden.end,
+            has_previous: true,
+            direction: RevealFrom::Above,
+            ..self.clone()
+        });
+        self.hidden.end = start;
+        self.has_next = true;
+        self.direction = RevealFrom::Below;
+        rest
+    }
+}
+
+pub(crate) fn reveal_window(gaps: &mut Vec<ContextGap>, window: Range<usize>) {
+    let first = gaps.partition_point(|g| g.hidden.end <= window.start);
+    let end = gaps.partition_point(|g| g.hidden.start < window.end);
+    for i in (first..end).rev() {
+        if let Some(rest) = gaps[i].reveal_window(&window) {
+            gaps.insert(i + 1, rest);
+        }
+    }
 }
 
 // Preserve expansion from each hunk edge when the surrounding hunk structure
 // survives. The visible reading position is restored separately if hunks split.
-pub(crate) fn restore_expansions(old: &[ContextGap], new: &mut [ContextGap]) {
-    if old.len() != new.len() {
+fn restore_expansions(old: &[ContextGap], new: &mut [ContextGap]) {
+    let groups = old.chunk_by(|a, b| a.initial == b.initial);
+    if groups.clone().count() != new.len() {
         return;
     }
-    for (a, b) in old.iter().zip(new) {
+    for (parts, b) in groups.zip(new) {
+        let a = &parts[0];
+        let last = &parts[parts.len() - 1];
         if a.has_previous != b.has_previous
-            || a.has_next != b.has_next
+            || last.has_next != b.has_next
             || a.initial == a.hidden
             || a.initial.len() <= ContextGap::AUTO_REVEAL
         {
             continue;
         }
-        if a.hidden.is_empty() {
+        if parts.iter().all(|part| part.hidden.is_empty()) {
             b.reveal(a.direction, b.hidden.len());
         } else {
             b.reveal(RevealFrom::Above, a.hidden.start - a.initial.start);
-            b.reveal(RevealFrom::Below, a.initial.end - a.hidden.end);
+            b.reveal(RevealFrom::Below, last.initial.end - last.hidden.end);
             b.direction = a.direction;
+        }
+    }
+}
+
+impl File {
+    pub(crate) fn restore_expansions(&mut self, previous: &File) {
+        let unchanged = self.versions == previous.versions;
+        let restore = |old: &Vec<ContextGap>, new: &mut Vec<ContextGap>| {
+            if unchanged {
+                new.clone_from(old);
+            } else {
+                restore_expansions(old, new);
+            }
+        };
+        restore(&previous.gaps, &mut self.gaps);
+        if let (Some(old), Some(new)) = (&previous.compact, &mut self.compact) {
+            restore(&old.gaps, &mut new.gaps);
         }
     }
 }
@@ -1205,6 +1260,51 @@ fn incomplete_or_overlong_hunks_are_rejected() {
 #[cfg(test)]
 mod context_gap_tests {
     use super::*;
+
+    #[test]
+    fn definition_windows_keep_manual_expansions_and_clip_at_file_edges() {
+        let mut lines = vec![Kind::Context; 100];
+        lines[50] = Kind::Add;
+        let mut gaps = context_gaps(&lines, |kind| *kind);
+        gaps[0].expand(RevealFrom::Below);
+        reveal_window(&mut gaps, 0..11);
+        reveal_window(&mut gaps, 89..100);
+        assert_eq!(gaps[0].hidden, 11..27);
+        assert_eq!(gaps[1].hidden, 54..89);
+        assert!(gaps.iter().all(|g| g.has_next && g.has_previous));
+    }
+
+    #[test]
+    fn definition_windows_reveal_small_remainders_on_both_sides() {
+        for before in 0..=6 {
+            for after in 0..=6 {
+                let window = before..before + 21;
+                let lines = vec![Kind::Context; window.end + after];
+                let mut gaps = context_gaps(&lines, |kind| *kind);
+                reveal_window(&mut gaps, window.clone());
+
+                let hidden: Vec<_> = gaps.iter().flat_map(|g| g.hidden.clone()).collect();
+                let expected: Vec<_> = (0..lines.len())
+                    .filter(|&i| (i < window.start && before > 5) || (i >= window.end && after > 5))
+                    .collect();
+                assert_eq!(hidden, expected, "before {before}, after {after}");
+            }
+        }
+    }
+
+    #[test]
+    fn splitting_a_fold_keeps_other_expansions_on_a_changed_revision() {
+        let mut lines = vec![Kind::Context; 200];
+        lines[100] = Kind::Add;
+        let mut gaps = context_gaps(&lines, |kind| *kind);
+        gaps[1].expand(RevealFrom::Above);
+        reveal_window(&mut gaps, 20..41);
+        assert_eq!(gaps.len(), 3);
+        lines.push(Kind::Context);
+        let mut refreshed = context_gaps(&lines, |kind| *kind);
+        restore_expansions(&gaps, &mut refreshed);
+        assert_eq!(refreshed[1].hidden, 124..201);
+    }
 
     #[test]
     fn threshold_counts_only_lines_outside_the_visible_context() {

@@ -225,10 +225,6 @@ impl Viewer {
                     ));
                 }
                 let view = cx.entity();
-                let preparing_source = self
-                    .center_match
-                    .as_ref()
-                    .is_some_and(|g| g.source_range.is_some());
                 pane.child(
                     column()
                         .id(("source-rows", self.document_layout))
@@ -245,23 +241,7 @@ impl Viewer {
                             }
                             .secondary_click(cx),
                         )
-                        // The list reads its initial offset in prepaint. Measure the destination
-                        // against the final pane width before the list lays out its first rows.
-                        .when(preparing_source, |pane| {
-                            let view = view.clone();
-                            pane.child(
-                                canvas(
-                                    move |bounds, w, cx| {
-                                        view.update(cx, |v, cx| {
-                                            v.center_search_result(bounds, None, w, cx)
-                                        })
-                                    },
-                                    |_, _, _, _| (),
-                                )
-                                .absolute()
-                                .inset_0(),
-                            )
-                        })
+                        .children(self.source_positioner(cx))
                         .child(
                             list(
                                 tab.scroll.clone(),

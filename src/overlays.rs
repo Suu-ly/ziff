@@ -200,6 +200,23 @@ impl Viewer {
         });
     }
 
+    // Measure a source jump at its final width before the list reads its offset.
+    // Both File and Diff must paint the destination on the first frame.
+    pub(crate) fn source_positioner(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        self.center_match.as_ref()?.source_range.as_ref()?;
+        let view = cx.entity();
+        Some(
+            canvas(
+                move |bounds, w, cx| {
+                    view.update(cx, |v, cx| v.center_search_result(bounds, None, w, cx))
+                },
+                |_, _, _, _| (),
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+
     pub(crate) fn center_search_result(
         &mut self,
         viewport: Bounds<Pixels>,

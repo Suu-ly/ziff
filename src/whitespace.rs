@@ -294,9 +294,22 @@ impl WhitespaceDiff {
         false
     }
     pub fn positions(&self, original: Range<usize>) -> Range<usize> {
-        let mut found = self.unified.iter().enumerate().filter(|(_, (a, b))| {
+        self.matching_positions(|(a, b)| {
             a.is_some_and(|i| original.contains(&i)) || b.is_some_and(|i| original.contains(&i))
-        });
+        })
+    }
+    // A whitespace-only replacement can pair a whole run of earlier base IDs
+    // with source IDs. Only the source cells count toward definition context.
+    pub fn source_positions(&self, original: Range<usize>) -> Range<usize> {
+        self.matching_positions(|(_, b)| b.is_some_and(|i| original.contains(&i)))
+    }
+    fn matching_positions(&self, include: impl Fn(Cells) -> bool) -> Range<usize> {
+        let mut found = self
+            .unified
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, cells)| include(*cells));
         let Some((first, _)) = found.next() else {
             return 0..0;
         };

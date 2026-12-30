@@ -169,12 +169,7 @@ impl MappedRefresh {
             if view.collapsed.contains(&old) {
                 collapsed.insert(id);
             }
-            let before = &view.review.files[old];
-            let after = &mut review.files[id];
-            git::restore_expansions(&before.gaps, &mut after.gaps);
-            if let (Some(a), Some(b)) = (&before.compact, &mut after.compact) {
-                git::restore_expansions(&a.gaps, &mut b.gaps);
-            }
+            review.files[id].restore_expansions(&view.review.files[old]);
         }
         view.collapsed = collapsed;
         // Navigation during a slow load supersedes the anchor sent to the worker.

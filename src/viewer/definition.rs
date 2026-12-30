@@ -53,7 +53,9 @@ impl Jump {
 }
 
 struct Destination {
+    file: usize,
     line: usize,
+    row: usize,
     bytes: Range<usize>,
 }
 
@@ -62,11 +64,19 @@ impl Destination {
         let Document::Text(file, _) = document else {
             return None;
         };
+        let line = target.range.start.line;
+        Some(Self {
+            file: 0,
+            line,
+            row: line,
+            bytes: Self::symbol_bytes(target, &file.lines.get(line)?.text)?,
+        })
+    }
+
+    fn symbol_bytes(target: &Definition, text: &str) -> Option<Range<usize>> {
         let range = &target.range;
-        let line = range.start.line;
-        let text = &file.lines.get(line)?.text;
         let start = byte_at_utf16(text, range.start.utf16)?;
-        let end = if range.end.line == line {
+        let end = if range.end.line == range.start.line {
             byte_at_utf16(text, range.end.utf16).unwrap_or(start)
         } else {
             text.len()
@@ -81,10 +91,7 @@ impl Destination {
         } else {
             end
         };
-        Some(Self {
-            line,
-            bytes: start..end,
-        })
+        Some(start..end)
     }
 }
 
@@ -383,6 +390,9 @@ impl Viewer {
     }
 
     fn prefetch_definition(&mut self, target: Definition, cx: &Context<Self>) {
+        if self.definition_diff_file(&target).is_some() {
+            return;
+        }
         let revision = (
             self.review.source_root().to_owned(),
             self.review.head.clone(),
@@ -397,12 +407,68 @@ impl Viewer {
         self.hover.link.prefetch = self.prepare_definition(target, revision, cx);
     }
 
+    fn definition_diff_file(&self, target: &Definition) -> Option<usize> {
+        let origin = self.hover.key?;
+        (!self.files.enabled
+            && !self.state.always_open_definitions_in_file_view
+            && origin.side == Side::Source
+            && self.displays_diff_file(origin.file)
+            && self.review.files.get(origin.file)?.path == target.path)
+            .then_some(origin.file)
+    }
+
+    fn definition_line(&self, file: usize, number: usize) -> Option<(usize, Range<usize>)> {
+        const CONTEXT: usize = 10;
+        // Source numbers, patch line IDs, and rendered rows can all differ.
+        // The index maps source lines without counting deletions or headers.
+        let source = self.search_index.0.get(file)?[Side::Source as usize].first()?;
+        let line = source.rows.get(number)?.1;
+        if self.review.files[file].lines.get(line)?.new != Some(number + 1) {
+            return None;
+        }
+        let first = source.rows[number.saturating_sub(CONTEXT)].1;
+        let last = source.rows[(number + CONTEXT).min(source.rows.len() - 1)].1;
+        Some((line, first..last + 1))
+    }
+
+    fn diff_destination(&mut self, target: &Definition) -> Option<Destination> {
+        let file = self.definition_diff_file(target)?;
+        let (line, context) = self.definition_line(file, target.range.start.line)?;
+        let bytes = Destination::symbol_bytes(target, &self.review.files[file].lines[line].text)?;
+        let find_row = |v: &Self| v.rows.iter().position(v.matches_diff_source(file, line));
+        let row = find_row(self).or_else(|| {
+            let window = match self.projection(file) {
+                Some(diff) => diff.source_positions(context),
+                None => context,
+            };
+            git::reveal_window(self.gaps_mut(file), window);
+            self.rebuild_file(file);
+            find_row(self)
+        })?;
+        Some(Destination {
+            file,
+            line,
+            row,
+            bytes,
+        })
+    }
+
     pub(crate) fn open_definition(
         &mut self,
         target: Definition,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.definition_jump = None;
+        if let Some(dest) = self.diff_destination(&target) {
+            self.hover.reset();
+            self.pending_reveal = None;
+            if self.sync_active_file(dest.file, cx) {
+                self.reveal_in_tree(dest.file);
+            }
+            self.select_definition(dest, w, cx);
+            return;
+        }
         let revision = (
             self.review.source_root().to_owned(),
             self.review.head.clone(),
@@ -414,7 +480,6 @@ impl Viewer {
         });
         let feedback = self.hover.link.feedback.take();
         self.hover.reset();
-        self.definition_jump = None;
         if self.indexed(&revision)
             && let Some(doc) = self.loaded_document(&target)
         {
@@ -517,9 +582,14 @@ impl Viewer {
 
     fn select_definition(&mut self, dest: Destination, w: &mut Window, cx: &mut Context<Self>) {
         self.toasts.clear_definition();
-        let Destination { line, bytes } = dest;
+        let Destination {
+            file,
+            line,
+            row,
+            bytes,
+        } = dest;
         let pos = Pos {
-            file: 0,
+            file,
             line,
             side: Side::Source,
             byte: bytes.start,
@@ -532,7 +602,7 @@ impl Viewer {
                 ..pos
             },
         ));
-        self.center_source_range(line, bytes);
+        self.center_source_range(row, bytes);
         w.focus(&self.focus);
         cx.notify();
     }

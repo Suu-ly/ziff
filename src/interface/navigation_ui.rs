@@ -599,7 +599,6 @@ impl Viewer {
                     index: fi,
                     path: Rc::from(f.path.as_path()),
                 };
-                let hint = paths_tooltip(f);
                 base.id(("file", fi))
                     .debug_selector(|| format!("sidebar-{fi}"))
                     .capture_any_mouse_down(self.tree_secondary_click(target.clone(), cx))
@@ -612,9 +611,10 @@ impl Viewer {
                                         .id(("sidebar-name", fi))
                                         .debug_selector(|| format!("sidebar-name-{fi}")),
                                 )
-                                .when_some(file_badge(f.status, p, 12), |s, icon| {
+                                .when_some(file_badge(f.status, p, 12), |s, badge| {
                                     s.child(
-                                        icon.id(("sidebar-status", fi))
+                                        badge
+                                            .with_tooltip(("sidebar-status", fi))
                                             .debug_selector(|| format!("sidebar-status-{fi}")),
                                     )
                                 }),
@@ -637,7 +637,7 @@ impl Viewer {
                                 )),
                         )
                     })
-                    .tooltip(move |w, cx| tooltip(hint.clone(), w, cx))
+                    .tooltip(file_tooltip(f.path.display().to_string()))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if target.current(v) {
                             v.select_tree_file(fi, SelectionOrigin::TreeClick, cx)
@@ -784,7 +784,7 @@ impl Viewer {
                                 .gap_2()
                                 .child(crate::file_icons::icon(file, p.dark, 12.))
                                 .child(title(file.name().to_owned(), width - reserved))
-                                .when_some(badge, |r, b| r.child(b)),
+                                .when_some(badge, |r, badge| r.child(badge.icon)),
                         )
                         .child(regular(path, p.dim, width)),
                 )
