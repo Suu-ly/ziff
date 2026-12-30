@@ -1,5 +1,15 @@
 # Ziff changelog
 
+## 3.1.0 — 2026-12-30
+
+- Command-click a symbol on the source side of a diff to jump to its definition in place when it’s in the same file. Ziff reveals hidden context and keeps earlier reveals open.
+- Click a line to see its author and date. Hover over the author for the commit message and click the short SHA to copy the full hash.
+- Files that were only moved or renamed start collapsed. Expand one to read the whole file in a single column. Hidden lines at the end of a diff now have consistent padding.
+- Open a file in your editor from either side of a diff. Ziff follows renames, finds the nearest surviving line for deletions and asks before opening a local copy that differs from a pinned revision.
+- Enable **Cycle tabs in recently viewed order** to return to the last file or group with Control-Tab. Selecting a resolved note reveals its original location without reopening it.
+- Branch pickers share remote listings for five minutes. When you change one side, Ziff can reuse the other side’s verified remote tip for up to an hour. **Refresh** fetches all remote branches set to **Latest**.
+- Hover tooltips wrap long labels to fit the window and appear immediately when you move between nearby controls.
+
 ## 3.0.2 — 2026-12-28
 
 - Selecting a branch, choosing **Latest** or refreshing now fetches both remote sides set to **Latest**. Ziff respects Git fetch mappings, preserves pinned revisions and keeps the previous comparison open if verification fails.

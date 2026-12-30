@@ -1161,6 +1161,44 @@ fn note_action_uses_the_panel_entrance(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+fn trailing_hidden_lines_match_the_side_inset_until_fully_revealed(cx: &mut gpui::TestAppContext) {
+    let repo = repository();
+    let root = repo.path();
+    let path = root.join("context.txt");
+    let tail = "unchanged\n".repeat(41);
+    fs::write(&path, format!("before\n{tail}")).unwrap();
+    commit(root, "before");
+    run(root, &["switch", "-qc", "feature"]);
+    fs::write(&path, format!("after\n{tail}")).unwrap();
+    commit(root, "after");
+
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(1220.), px(1400.)));
+    cx.run_until_parked();
+    let card = |cx: &mut VisualTestContext| {
+        let pane = cx.debug_bounds("Diff pane").unwrap();
+        cx.update(|_, cx| view.read(cx).visible_cards(pane)[0].bounds)
+    };
+    for (split, action) in [
+        (true, "Reveal 20 lines below"),
+        (false, "Reveal 18 lines below"),
+    ] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.switch_layout(split, cx)));
+        advance_animation(cx, WORKSPACE_MS);
+        let reveal = cx.debug_bounds(action).unwrap();
+        let bounds = card(cx);
+        assert_eq!(reveal.left() - bounds.left(), px(12.));
+        assert_eq!(bounds.bottom() - reveal.bottom(), px(12.));
+        click_count(cx, reveal.center(), 1);
+    }
+    let end = cx.update(|_, cx| {
+        let v = view.read(cx);
+        v.scroll.bounds_for_item(v.rows.len() - 1).unwrap()
+    });
+    assert_eq!(end.size.height, px(crate::cards::CARD_BOTTOM));
+}
+
+#[gpui::test]
 fn small_folds_disappear_on_click_find_and_note_navigation(cx: &mut gpui::TestAppContext) {
     use crate::viewer::Row;
     let repo = repository();

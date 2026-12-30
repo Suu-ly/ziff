@@ -131,6 +131,7 @@ const VIEW_SELECTOR_INSET: f32 = 3.;
 const SEARCH_ROW_HEIGHT: f32 = 48.;
 const ICON_BUTTON_SIZE: f32 = 32.;
 const DIFF_BAND_PADDING: f32 = 4.;
+const DIFF_BAND_SIDE_PADDING: f32 = 12.;
 const DIFF_BAND_HEIGHT: f32 = ICON_BUTTON_SIZE + 2. * DIFF_BAND_PADDING;
 
 fn search_row() -> Div {
@@ -2043,7 +2044,7 @@ impl Viewer {
                 row()
                     .w_full()
                     .gap_1()
-                    .px_3()
+                    .px(dp(DIFF_BAND_SIDE_PADDING))
                     .py(dp(DIFF_BAND_PADDING))
                     .bg(rgb(p.gap_surface()))
                     .when(reveal_all, |r| r.child(action(gap.direction)))
@@ -2081,10 +2082,18 @@ impl Viewer {
                         .state
                         .zoom
                         .px(FLOATING_INSET + self.note_bottom_inset(ix))),
-            Row::End(_) => div()
-                .w_full()
-                .pb(dp(gap_after(ix + 1, self.rows.len())))
-                .child(div().w_full().h(dp(CARD_BOTTOM)).bg(rgb(p.bg))),
+            Row::End(_) => {
+                let (height, background) = match self.rows[..ix].last() {
+                    Some(Row::Gap(file, _)) if *file == fi => {
+                        (DIFF_BAND_SIDE_PADDING - DIFF_BAND_PADDING, p.gap_surface())
+                    }
+                    _ => (CARD_BOTTOM, p.bg),
+                };
+                div()
+                    .w_full()
+                    .pb(dp(gap_after(ix + 1, self.rows.len())))
+                    .child(div().w_full().h(dp(height)).bg(rgb(background)))
+            }
             Row::Code(_, a, b) => {
                 if let Some(i) = a.or(b)
                     && f.lines[i].kind == Kind::Hunk
