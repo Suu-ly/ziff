@@ -222,26 +222,24 @@ fn merge_base_stats_layout_notes_and_refresh() {
         total.record(file.counts(true));
     }
     assert_eq!((total.files, total.added, total.removed), (5, 3, 3));
-    let data = tempfile::tempdir().unwrap();
     let deleted = r.files.iter().find(|f| f.status == 'D').unwrap();
     assert_eq!(crate::file_icons::artwork(deleted, true), "typescript.svg");
     let renamed = r.files.iter().find(|f| f.status == 'R').unwrap();
     assert_eq!(crate::file_icons::artwork(renamed, true), "reactts.svg");
-    let location = crate::editor::EditorTarget::from_review(&r, deleted, true, 1);
+    assert!(crate::editor::EditorTarget::from_review(&r, deleted, 1).is_none());
+    let location = crate::editor::EditorTarget::from_review(&r, renamed, 1).unwrap();
     assert_eq!(
-        location.resolve(data.path()).unwrap(),
-        r.root.join("delete.ts")
+        location.destination().unwrap_err().to_string(),
+        "Couldn’t open new name.tsx. No local copy was found."
     );
     run(root, &["switch", "-q", "feature"]);
-    let snapshot = location.resolve(data.path()).unwrap();
-    assert_eq!(fs::read_to_string(&snapshot).unwrap(), "previous\n");
-    assert!(snapshot.metadata().unwrap().permissions().readonly());
+    assert_eq!(location.resolve().unwrap(), r.root.join("new name.tsx"));
     assert!(
         location
-            .location(data.path())
+            .location()
             .unwrap()
             .to_string_lossy()
-            .ends_with("delete.ts:1")
+            .ends_with("new name.tsx:1")
     );
     assert!(
         r.files
@@ -297,11 +295,11 @@ fn merge_base_stats_layout_notes_and_refresh() {
     commit(root, "replace");
     let updated = git::compare(root, "feature", "main").unwrap();
     assert!(note.locate(&updated).is_none());
-    let historical = crate::editor::EditorTarget::from_note(&updated, &note, None);
-    assert_eq!(historical.line, 1);
+    let current = crate::editor::EditorTarget::from_note(&updated, &note, None).unwrap();
+    assert_eq!(current.line, 1);
     assert_eq!(
-        fs::read_to_string(historical.resolve(data.path()).unwrap()).unwrap(),
-        "const a = 'é';\nconst b = 2;\n"
+        fs::read_to_string(current.resolve().unwrap()).unwrap(),
+        "const a = 'x';\n"
     );
     assert_eq!(
         note.format(&updated, None),
@@ -341,8 +339,10 @@ fn merge_base_stats_layout_notes_and_refresh() {
     assert_ne!(r.base, refreshed.base);
     let relocated = base_note.locate(&refreshed).expect("base note reanchored");
     assert_eq!(
-        crate::editor::EditorTarget::from_note(&refreshed, &base_note, Some(relocated)).line,
-        2
+        crate::editor::EditorTarget::from_note(&refreshed, &base_note, Some(relocated))
+            .unwrap()
+            .line,
+        1
     );
     assert_eq!(
         base_note.format(&refreshed, Some(relocated)),
@@ -359,7 +359,7 @@ fn worktrees_resolve_live_historical_and_unmatched_files() {
     fs::create_dir(&root).unwrap();
     let linked = dir.join("feature worktree\nwith newline");
     let detached = dir.join("historical");
-    let data = dir.join("data");
+    use crate::editor::Destination::ConfirmLocal;
     run(&root, &["init", "-q", "-b", "main"]);
     run(&root, &["config", "user.name", "Reviewer"]);
     run(&root, &["config", "user.email", "review@example.invalid"]);
@@ -378,47 +378,34 @@ fn worktrees_resolve_live_historical_and_unmatched_files() {
     fs::write(root.join("edit.ts"), "unrelated target edit\n").unwrap();
     commit(&root, "target diverges");
     let r = git::compare(&root, "feature", "main").unwrap();
-    let target = |review: &git::Review, name: &str, base| {
+    let target = |review: &git::Review, name: &str| {
         EditorTarget::from_review(
             review,
             review.files.iter().find(|f| f.name() == name).unwrap(),
-            base,
             7,
         )
     };
     assert!(r.source_worktree.is_none());
-    let tip = target(&r, "edit.ts", false);
-    let crate::editor::Destination::Choose(choice) = tip.destination(&data).unwrap() else {
-        panic!("the configured checkout contains an unrelated target edit");
-    };
-    assert_eq!(choice.local, root.join("edit.ts"));
-    assert_eq!(fs::read_to_string(choice.snapshot).unwrap(), "feature\n");
+    let tip = target(&r, "edit.ts").unwrap();
+    assert_eq!(
+        tip.destination().unwrap(),
+        ConfirmLocal(root.join("edit.ts"))
+    );
+    assert!(target(&r, "new.ts").unwrap().destination().is_err());
     run(
         &root,
         &["worktree", "add", "-q", linked.to_str().unwrap(), "feature"],
     );
     fs::write(linked.join("edit.ts"), "local unsaved work\n").unwrap();
     assert_eq!(
-        tip.location(&data).unwrap(),
+        tip.location().unwrap(),
         format!("{}:7", linked.join("edit.ts").display()).as_str()
     );
     assert_eq!(
-        target(&r, "new.ts", false).resolve(&data).unwrap(),
+        target(&r, "new.ts").unwrap().resolve().unwrap(),
         linked.join("new.ts")
     );
-    assert_eq!(
-        target(&r, "new.ts", true).resolve(&data).unwrap(),
-        root.join("old.ts")
-    );
-    assert_eq!(
-        target(&r, "remove.ts", false).resolve(&data).unwrap(),
-        root.join("remove.ts")
-    );
-    let base = target(&r, "edit.ts", true);
-    let snapshot = base.resolve(&data).unwrap();
-    assert_eq!(fs::read_to_string(&snapshot).unwrap(), "base\n");
-    assert!(snapshot.metadata().unwrap().permissions().readonly());
-
+    assert!(target(&r, "remove.ts").is_none());
     run(&root, &["remote", "add", "origin", root.to_str().unwrap()]);
     run(&root, &["update-ref", "refs/remotes/origin/topic", &r.head]);
     run(
@@ -434,7 +421,7 @@ fn worktrees_resolve_live_historical_and_unmatched_files() {
             .is_none()
     );
     assert_eq!(
-        target(&remote, "edit.ts", false).resolve(&data).unwrap(),
+        target(&remote, "edit.ts").unwrap().resolve().unwrap(),
         linked.join("edit.ts")
     );
 
@@ -449,10 +436,11 @@ fn worktrees_resolve_live_historical_and_unmatched_files() {
     )
     .unwrap();
     assert_eq!(pinned.source_worktree.as_ref(), Some(&linked));
-    let past = target(&pinned, "edit.ts", false);
-    let historical = past.resolve(&data).unwrap();
-    assert_eq!(fs::read_to_string(&historical).unwrap(), "feature\n");
-    assert!(historical.metadata().unwrap().permissions().readonly());
+    let past = target(&pinned, "edit.ts").unwrap();
+    assert_eq!(
+        past.destination().unwrap(),
+        ConfirmLocal(linked.join("edit.ts"))
+    );
     run(
         &root,
         &[
@@ -475,9 +463,14 @@ fn worktrees_resolve_live_historical_and_unmatched_files() {
     )
     .unwrap();
     assert_eq!(historical_source.source_worktree.as_ref(), Some(&detached));
-    assert_eq!(base.resolve(&data).unwrap(), detached.join("edit.ts"));
+    let pinned_file = EditorTarget::source_file(&historical_source, Path::new("edit.ts"), 1);
+    assert_eq!(pinned_file.resolve().unwrap(), detached.join("edit.ts"));
     fs::write(detached.join("edit.ts"), "local at detached revision").unwrap();
-    assert_eq!(base.resolve(&data).unwrap(), snapshot);
+    assert_eq!(
+        pinned_file.destination().unwrap(),
+        ConfirmLocal(detached.join("edit.ts"))
+    );
+    fs::write(detached.join("edit.ts"), "base\n").unwrap();
     run(
         &root,
         &["worktree", "remove", "--force", linked.to_str().unwrap()],
@@ -505,28 +498,22 @@ fn worktrees_resolve_live_historical_and_unmatched_files() {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
     let unchanged = EditorTarget::source_file(&r, Path::new("unchanged.ts"), 2);
-    let pinned_file = EditorTarget::source_file(&historical_source, Path::new("edit.ts"), 1);
     for (open, path, line) in [
         (&tip, moved.join("edit.ts"), 7),
         (&unchanged, moved.join("unchanged.ts"), 2),
-        (&pinned_file, snapshot.clone(), 1),
+        (&pinned_file, detached.join("edit.ts"), 1),
     ] {
-        crate::editor::launch(&launcher, open, &data).unwrap();
+        crate::editor::launch(&launcher, open).unwrap();
         let received = fs::read(dir.join("editor-stub.args")).unwrap();
         let expected = format!("--reuse-window\0--goto\0{}:{line}\0", path.display());
         assert_eq!(received, expected.as_bytes());
     }
     run(&root, &["worktree", "remove", moved.to_str().unwrap()]);
-    let crate::editor::Destination::Choose(choice) = past.destination(&data).unwrap() else {
-        panic!("a different local revision needs confirmation");
-    };
-    assert_eq!(choice.local, root.join("edit.ts"));
-    assert_eq!(choice.snapshot, historical);
-    assert_eq!(fs::read_to_string(choice.snapshot).unwrap(), "feature\n");
     assert_eq!(
-        fs::read_to_string(target(&pinned, "new.ts", false).resolve(&data).unwrap()).unwrap(),
-        "same on both sides\n"
+        past.destination().unwrap(),
+        ConfirmLocal(root.join("edit.ts"))
     );
+    assert!(target(&pinned, "new.ts").unwrap().destination().is_err());
 }
 
 #[test]
@@ -933,7 +920,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         assert!(v.reviewed_slide.is_open());
         for (i, slide) in v.preset_slides.iter().enumerate() {
             assert_eq!(slide.is_open(), !v.state.presets[i]);
-            assert!(!slide.moving());
+            assert!(!slide.moving_at(cx.background_executor().now()));
         }
     });
     for visible in [true, false] {
@@ -1707,7 +1694,8 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     }
     assert_eq!(field.right() - next.right(), px(3.));
     let pinned = cx.debug_bounds("sticky-1").unwrap();
-    equal_insets(pinned, cx.debug_bounds("open-file-1").unwrap());
+    assert!(cx.debug_bounds("open-file-1").is_none());
+    equal_insets(pinned, cx.debug_bounds("add-file-note-1").unwrap());
     let hit = cx.debug_bounds("code-1-62-base").unwrap();
     assert!(
         hit.top() >= pinned.bottom(),
@@ -4197,6 +4185,8 @@ fn icon_strokes_and_note_button_contrast() {
         ("file-plus", 12, "3"),
         ("file-plus", 16, "2.25"),
         ("letter-spacing", 16, "2.25"),
+        ("message", 16, "2.25"),
+        ("file-import", 16, "2.25"),
         ("alert-triangle", 12, "3"),
         ("info-circle", 12, "3"),
     ] {
@@ -5138,13 +5128,17 @@ fn diff_context_menu_and_floating_find(cx: &mut gpui::TestAppContext) {
             );
             cx.update(|_, cx| {
                 let v = view.read(cx);
-                let target = &v.diff_menu.as_ref().unwrap().target;
+                let target = v
+                    .diff_menu
+                    .as_ref()
+                    .unwrap()
+                    .target
+                    .editor
+                    .as_ref()
+                    .unwrap();
                 assert_eq!(target.line, 2);
-                let contents = fs::read_to_string(target.resolve(data.path()).unwrap()).unwrap();
-                assert_eq!(
-                    contents.lines().nth(1),
-                    Some(if control { "line2();" } else { "changed();" })
-                );
+                let contents = fs::read_to_string(target.resolve().unwrap()).unwrap();
+                assert_eq!(contents.lines().nth(1), Some("changed();"));
             });
             cx.simulate_keystrokes("down enter");
             cx.run_until_parked();
@@ -5242,7 +5236,12 @@ fn diff_context_menu_and_floating_find(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     let header = cx.debug_bounds("card-title-1").unwrap();
     menu_at(cx, header.center(), true);
-    cx.simulate_keystrokes("down enter");
+    cx.update(|_, cx| {
+        let menu = view.read(cx).diff_menu.as_ref().unwrap();
+        assert_eq!(menu.target.path, Path::new("gone.ts"));
+        assert!(menu.target.editor.is_none());
+    });
+    cx.simulate_keystrokes("enter");
     assert_eq!(clipboard(cx), "gone.ts");
     menu_at(cx, header.center(), false);
     cx.simulate_click(point(px(8.), px(120.)), Default::default());

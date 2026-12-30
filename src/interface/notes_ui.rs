@@ -9,6 +9,11 @@ struct PanelNote<'a> {
 }
 
 impl PanelNote<'_> {
+    fn anchor(self, viewer: &Viewer) -> Option<crate::annotations::Anchor> {
+        self.exit
+            .map_or_else(|| viewer.anchors[self.index], |exit| exit.anchor)
+    }
+
     fn interactive(self, resolved: bool) -> bool {
         self.exit.is_none() && self.note.resolved == resolved
     }
@@ -195,7 +200,9 @@ impl Viewer {
             .text_color(rgb(p.on_accent))
             .hover(hover_style::primary(p))
             .active(move |s| s.bg(rgb(pressed)).text_color(rgb(pressed_ink)))
-            .focus(move |s| s.border_color(rgb(p.strong_outline())))
+            .when(p.show_focus, |s| {
+                s.focus(move |s| s.border_color(rgb(p.strong_outline())))
+            })
             .child(Symbol::AddNote.icon(p.on_accent))
             .child(
                 div()
@@ -345,7 +352,10 @@ impl Viewer {
                 actions
                     .into_iter()
                     .filter_map(|(action, id, title, glyph)| {
-                        if inline && matches!(action, NoteAction::Open) {
+                        if matches!(action, NoteAction::Open)
+                            && (inline
+                                || card.note.file_is_deleted(&self.review, card.anchor(self)))
+                        {
                             return None;
                         }
                         let selected = resolved && matches!(action, NoteAction::Resolve);
@@ -495,7 +505,7 @@ impl Viewer {
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .focus(move |s| s.border_color(rgb(p.focus_ring())))
+                    .map(focus_border(p))
                     .hover(hover_style::tint_background(p))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if target.current(v) {
@@ -746,9 +756,7 @@ impl Viewer {
     fn note_card(&self, item: PanelNote<'_>, resolved: bool, cx: &Context<Self>) -> AnyElement {
         let i = item.index;
         let n = item.note;
-        let loc = item
-            .exit
-            .map_or_else(|| self.anchors[i], |exit| exit.anchor);
+        let loc = item.anchor(self);
         let location = n.location(&self.review, loc);
         let (path, a, b) = (location.path, location.first, location.last);
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("File");
@@ -790,7 +798,7 @@ impl Viewer {
                 card.focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .focus(move |s| s.border_color(rgb(p.focus_ring())))
+                    .map(focus_border(p))
                     .hover(hover_style::row(false, p))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         cx.stop_propagation();

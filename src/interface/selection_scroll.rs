@@ -99,6 +99,14 @@ impl Viewer {
         canvas(
             |_, _, _| (),
             move |_, _, w, _| {
+                // Window capture also sees presses inside occluding popups and on
+                // controls that already hold keyboard focus.
+                let pressed = view.clone();
+                w.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+                    if phase.capture() {
+                        let _ = pressed.update(cx, |v, cx| v.set_focus_visible(false, cx));
+                    }
+                });
                 let moving = view.clone();
                 w.on_mouse_event(move |event: &MouseMoveEvent, phase, w, cx| {
                     let _ = moving.update(cx, |v, cx| {
@@ -364,10 +372,9 @@ impl ScrollableInput {
                     name: "Find text input",
                     track: TrackStyle::Flush,
                     container: div().min_w(min_width).flex_1().py(dp(2.)),
-                    input: input(&self.field, self.colors, w, cx)
+                    input: borderless_input(&self.field, cx)
                         .rounded(dp(14.))
                         .bg(transparent_black())
-                        .border_0()
                         .px(padding)
                         .py_0()
                         .min_h(dp(18.))
@@ -571,7 +578,7 @@ mod tests {
     use gpui::{AppContext, Focusable, ScrollHandle, Styled, px, rgb};
 
     #[gpui::test]
-    fn inline_note_field_matches_find_in_both_focus_states(cx: &mut gpui::TestAppContext) {
+    fn inline_note_field_keeps_its_focus_border(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         cx.add_empty_window().update(|w, cx| {
             let field = cx.new(|cx| InputState::new(w, cx));

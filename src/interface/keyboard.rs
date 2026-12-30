@@ -1,5 +1,33 @@
 use super::*;
 
+/// GPUI clicks the focused button on key-up. A popup can handle the press
+/// on key-down and return focus to its trigger before the release arrives.
+#[derive(Default)]
+pub(crate) struct PopupKeys {
+    enter: bool,
+    space: bool,
+}
+
+impl PopupKeys {
+    fn activation(&mut self, key: &str) -> Option<&mut bool> {
+        match key {
+            "enter" => Some(&mut self.enter),
+            "space" => Some(&mut self.space),
+            _ => None,
+        }
+    }
+
+    pub(super) fn consume(&mut self, stroke: &Keystroke) {
+        if let Some(handled) = self.activation(&stroke.key) {
+            *handled = true;
+        }
+    }
+
+    pub(crate) fn take(&mut self, stroke: &Keystroke) -> bool {
+        self.activation(&stroke.key).is_some_and(std::mem::take)
+    }
+}
+
 /// A group has one Tab stop. While browsing, move that stop with focus so
 /// Tab and Shift+Tab both leave the group even before a choice is confirmed.
 pub(crate) struct ChoiceFocus {

@@ -1362,14 +1362,18 @@ fn save_and_editor_errors_stack_independently_of_success(cx: &mut gpui::TestAppC
             view.update(cx, |v, cx| {
                 v.state.theme = theme.into();
                 v.set_theme(w, cx);
-                v.success("Opened in VS Code", cx);
+                v.path_success("Opened in VS Code", "file00.txt".into(), cx);
             })
         });
         cx.run_until_parked();
         assert!(toast_flashes(&view, cx).is_empty());
         advance_animation(cx, 3500);
         let id = cx.update(|_, cx| *view.read(cx).toasts.ids().last().unwrap());
-        cx.update(|_, cx| view.update(cx, |v, cx| v.success("Opened in VS Code", cx)));
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.path_success("Opened in VS Code", "file00.txt".into(), cx)
+            })
+        });
         cx.run_until_parked();
         advance_animation(cx, 54);
         assert_eq!(toast_flashes(&view, cx), [(id, 1.)]);
@@ -1390,13 +1394,52 @@ fn save_and_editor_errors_stack_independently_of_success(cx: &mut gpui::TestAppC
 }
 
 #[gpui::test]
+fn opening_a_new_path_replaces_only_the_matching_editor_toast(cx: &mut gpui::TestAppContext) {
+    let repo = comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let first = repo.path().join("a/main.rs");
+    let second = repo.path().join("b/main.rs");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.path_success("Opened in VS Code", first.clone(), cx);
+            v.path_success("File path copied", "a/main.rs".into(), cx);
+            v.path_success("Opened in Cursor", first.clone(), cx);
+        })
+    });
+    cx.run_until_parked();
+    advance_animation(cx, 3500);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.path_success("Opened in VS Code", second.clone(), cx);
+            assert_eq!(v.toasts.ids(), [2, 3, 4]);
+            let frames = v.review_toasts(cx);
+            assert_eq!(frames[2].progress, 0.);
+            assert!(frames.iter().all(|frame| frame.flash.is_none()));
+        })
+    });
+    advance_animation(cx, 800);
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [4]);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.path_success("Opened in VS Code", second, cx)));
+    advance_animation(cx, 54);
+    assert_eq!(toast_flashes(&view, cx), [(4, 1.)]);
+    advance_animation(cx, 3946);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.review_toasts(cx)[0].exiting);
+            v.path_success("Opened in VS Code", first, cx);
+            assert_eq!(v.toasts.ids(), [5]);
+        })
+    });
+}
+
+#[gpui::test]
 fn timed_toasts_can_be_dismissed_independently(cx: &mut gpui::TestAppContext) {
     let repo = comparison(1);
     let (_data, view, cx) = open_view(&repo, cx);
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.warn("Retry", cx);
-            v.success("Copied", cx);
+            v.path_success("File path copied", "file00.txt".into(), cx);
             v.show_definition_notice(cx);
         })
     });
@@ -1454,7 +1497,7 @@ fn toast_padding_and_dismiss_button_scale_with_zoom(cx: &mut gpui::TestAppContex
         view.update(cx, |v, cx| {
             v.state.animations.floating = false;
             v.report_error("Could not open this repository. ".repeat(4));
-            v.success("Opened in VS Code", cx);
+            v.path_success("Opened in VS Code", "file00.txt".into(), cx);
         })
     });
     for step in [0, -1, 1, 1, 1] {
@@ -1575,44 +1618,62 @@ fn toast_stays_at_window_edge_and_clears_blame_only_when_needed(cx: &mut gpui::T
 }
 
 #[gpui::test]
-fn editor_prompt_stays_on_the_right_and_toasts_clear_its_buttons(cx: &mut gpui::TestAppContext) {
+fn editor_dialog_centers_and_confirms_only_the_local_copy(cx: &mut gpui::TestAppContext) {
     let repo = comparison(1);
-    let (_data, view, cx) = open_view(&repo, cx);
-    cx.update(|_, cx| {
-        view.update(cx, |v, cx| {
-            v.state.animations.floating = false;
-            v.editor_warning = Some((
-                crate::editor::Mismatch {
-                    local: "local.rs".into(),
-                    snapshot: "snapshot.rs".into(),
-                },
-                1,
-            ));
-            v.warn("Retry", cx);
-        })
-    });
+    let (data, view, cx) = open_view(&repo, cx);
+    // Force a fallback checkout with different contents.
+    run(repo.path(), &["switch", "-q", "main"]);
+    let show = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.state.animations.floating = false;
+                v.state.editor = "Test".into();
+                v.open_file(0, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| view.read(cx).editor_warning.is_some()));
+        assert!(cx.debug_bounds("Open anyway").is_some());
+        assert!(cx.debug_bounds("Open snapshot").is_none());
+        assert!(!data.path().join("Snapshots").exists());
+    };
+    show(cx);
     for width in [1220., 480.] {
         cx.simulate_resize(size(px(width), px(680.)));
         cx.run_until_parked();
-        let prompt = cx.debug_bounds("Editor prompt").unwrap();
-        let toast = cx.debug_bounds("Warning toast 1").unwrap();
-        assert_eq!(prompt.right(), px(width - 16.));
-        assert_eq!(toast.left(), px(16.));
-        if width == 1220. {
-            assert!(toast.right() < prompt.left());
-            assert_eq!(toast.bottom(), prompt.bottom());
-        } else {
-            assert_eq!(toast.bottom() + px(8.), prompt.top());
-        }
+        let dialog = cx.debug_bounds("Editor dialog").unwrap();
+        assert_eq!(dialog.center(), point(px(width / 2.), px(340.)));
+        assert!(dialog.contains(&cx.debug_bounds("Open anyway").unwrap().center()));
     }
     let cancel = cx.debug_bounds("Cancel").unwrap().center();
     cx.simulate_click(cancel, Default::default());
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).editor_warning.is_none()));
+    show(cx);
+    cx.simulate_click(point(px(10.), px(10.)), Default::default());
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).editor_warning.is_none()));
+    show(cx);
+    keyboard::press(cx, "tab");
+    assert!(cx.update(|w, cx| view.read(cx).editor_cancel_focus.is_focused(w)));
+    keyboard::press(cx, "enter");
+    assert!(cx.update(|_, cx| view.read(cx).editor_warning.is_none()));
+    assert!(cx.update(|_, cx| view.read(cx).error.is_empty()));
+    show(cx);
+    let confirm = cx.debug_bounds("Open anyway").unwrap().center();
+    cx.simulate_click(confirm, Default::default());
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).editor_warning.is_none()));
+    // The test editor is intentionally unsupported, so no external process runs.
+    assert!(cx.update(|_, cx| view.read(cx).error.contains("Unknown editor Test")));
+    fs::remove_file(repo.path().join("file00.txt")).unwrap();
+    cx.update(|_, cx| view.update(cx, |v, cx| v.open_file(0, cx)));
+    cx.run_until_parked();
     assert_eq!(
-        cx.debug_bounds("Warning toast 1").unwrap().bottom(),
-        px(664.)
+        cx.update(|_, cx| view.read(cx).error.clone()),
+        "Couldn’t open file00.txt. No local copy was found."
     );
+    assert!(!data.path().join("Snapshots").exists());
 }
 
 #[gpui::test]

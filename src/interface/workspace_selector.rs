@@ -1,8 +1,25 @@
 use super::*;
 use std::{cell::Cell, rc::Rc};
 
-const OPTIONS: [(&str, Symbol); 2] = [("Diff", Symbol::Diff), ("File", Symbol::File)];
-const ICON_SIZE: u8 = 12;
+struct Selector {
+    id: &'static str,
+    options: [(&'static str, Symbol); 2],
+    icon_size: u8,
+    height: f32,
+}
+
+const WORKSPACE: Selector = Selector {
+    id: "review-mode",
+    options: [("Diff", Symbol::Diff), ("File", Symbol::File)],
+    icon_size: 12,
+    height: TAB_HEIGHT - 2. * VIEW_SELECTOR_INSET,
+};
+const LAYOUT: Selector = Selector {
+    id: "diff-layout",
+    options: [("Inline", Symbol::Inline), ("Side by side", Symbol::Split)],
+    icon_size: 16,
+    height: BUTTON_HEIGHT,
+};
 
 // Only the moving frame needs a second pass. Measure the real controls so the
 // two inks share the same glyph origins at every zoom and interface font.
@@ -21,42 +38,91 @@ struct SegmentLayout {
     line_height: Pixels,
 }
 
-fn segment_content(index: usize, ink: u32, moving: Option<&Rc<SlidingIndicator>>) -> Div {
-    let (name, icon) = OPTIONS[index];
-    let label = StyledText::new(name);
-    let content = row().gap_1().child(
-        icon.icon_at(ink, ICON_SIZE)
-            .debug_selector(move || format!("{name} mode icon")),
-    );
-    let Some(indicator) = moving else {
-        return content.child(label);
-    };
-    let indicator = indicator.clone();
-    let layout = label.layout().clone();
-    content
-        .child(label)
-        .on_children_prepainted(move |children, _, _| {
-            // Window::line_height rounds to whole pixels. The text element keeps
-            // fractional leading, which must match for both inks to share a baseline.
-            indicator.contents[index].set(SegmentLayout {
-                icon: children[0],
-                label: layout.bounds(),
-                line_height: layout.line_height(),
-            });
+impl Selector {
+    fn segment_content(
+        &self,
+        index: usize,
+        ink: u32,
+        moving: Option<&Rc<SlidingIndicator>>,
+    ) -> Div {
+        let (name, icon) = self.options[index];
+        let label = StyledText::new(name);
+        let content = row().gap_1().child(
+            icon.icon_at(ink, self.icon_size)
+                .debug_selector(move || format!("{name} mode icon")),
+        );
+        let Some(indicator) = moving else {
+            return content.child(label);
+        };
+        let indicator = indicator.clone();
+        let layout = label.layout().clone();
+        content
+            .child(label)
+            .on_children_prepainted(move |children, _, _| {
+                // Window::line_height rounds to whole pixels. The text element keeps
+                // fractional leading, which must match for both inks to share a baseline.
+                indicator.contents[index].set(SegmentLayout {
+                    icon: children[0],
+                    label: layout.bounds(),
+                    line_height: layout.line_height(),
+                });
+            })
+    }
+
+    fn render(
+        &'static self,
+        mut group: Div,
+        target: usize,
+        progress: Option<f32>,
+        p: Palette,
+        bind: impl Fn(Stateful<Div>, usize) -> Stateful<Div>,
+    ) -> Div {
+        let moving = progress.map(|progress| {
+            Rc::new(SlidingIndicator {
+                progress,
+                ..Default::default()
+            })
+        });
+        // Paint the moving fill below both buttons so their focus borders stay
+        // visible, even when keyboard focus moves during the slide.
+        if let Some(indicator) = &moving {
+            let background = indicator.clone();
+            group = group.child(
+                canvas(|_, _, _| (), move |_, _, w, _| background.paint_fill(p, w))
+                    .absolute()
+                    .inset_0(),
+            );
+        }
+        for index in 0..self.options.len() {
+            let id = (self.id, index);
+            let selected = index == target && moving.is_none();
+            // The moving pill owns the target's fill, including its hover state.
+            let segment = if index == target && moving.is_some() {
+                button_shape(id, p)
+                    .text_color(rgb(p.text))
+                    .map(focus_border(p))
+            } else {
+                control(id, selected, p)
+            };
+            let ink = if selected { p.accent } else { p.dim };
+            let segment = segment
+                .h(dp(self.height))
+                .px_3()
+                .child(self.segment_content(index, ink, moving.as_ref()));
+            group = group.child(bind(segment, index));
+        }
+
+        group.when_some(moving, |group, indicator| {
+            indicator.attach(group, target, self, p)
         })
+    }
 }
 
 impl Viewer {
     pub(super) fn workspace_selector(&self, frame: WorkspaceFrame, cx: &Context<Self>) -> Div {
         let p = self.colors;
         let target = usize::from(frame.active == WorkspaceMode::File);
-        let moving = frame.progress.map(|progress| {
-            Rc::new(SlidingIndicator {
-                progress,
-                ..Default::default()
-            })
-        });
-        let mut group = button_typography(row(), cx)
+        let group = button_typography(row(), cx)
             .debug_selector(|| "Workspace view switcher".into())
             .gap_1()
             .bg(rgb(p.panel))
@@ -66,52 +132,72 @@ impl Viewer {
             .border_color(rgb(p.sidebar_border))
             .flex_shrink_0()
             .rounded_full();
+        WORKSPACE.render(group, target, frame.progress, p, |segment, index| {
+            segment
+                .debug_selector(move || format!("{} view", WORKSPACE.options[index].0))
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    cx.stop_propagation();
+                    v.switch_view(index == 1, w, cx);
+                }))
+        })
+    }
 
-        for (index, (name, _)) in OPTIONS.into_iter().enumerate() {
-            let id = ("review-mode", index);
-            let selected = index == target && moving.is_none();
-            // The moving pill owns the target's fill, including its hover state.
-            let segment = if index == target && moving.is_some() {
-                button_shape(id, p)
-                    .text_color(rgb(p.text))
-                    .focus(move |s| s.border_color(rgb(p.focus_ring())))
-            } else {
-                control(id, selected, p)
-            };
-            let ink = if selected { p.accent } else { p.dim };
-            group = group.child(
-                segment
-                    .debug_selector(move || format!("{name} view"))
-                    .h(dp(TAB_HEIGHT - 2. * VIEW_SELECTOR_INSET))
-                    .px_3()
-                    .child(segment_content(index, ink, moving.as_ref()))
-                    .on_click(cx.listener(move |v, _, w, cx| {
-                        cx.stop_propagation();
-                        v.switch_view(index == 1, w, cx);
-                    })),
-            );
-        }
-
-        group.when_some(moving, |group, indicator| {
-            indicator.attach(group, target, p)
+    pub(super) fn diff_layout_selector(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let p = self.colors;
+        let target = usize::from(self.state.split);
+        let now = cx.background_executor().now();
+        let progress = self
+            .layout_slide
+            .moving_at(now)
+            .then(|| self.layout_slide.value_at(now) as f32);
+        let bind = self.layout_focus.bind(w, &self.settings_scroll);
+        let group = button_typography(row(), cx)
+            .gap_1()
+            .bg(rgb(p.panel))
+            .w_full()
+            .p_1()
+            .rounded_t(dp(20.))
+            .rounded_b(dp(GROUP_INNER_RADIUS));
+        LAYOUT.render(group, target, progress, p, |segment, index| {
+            let segment = segment
+                .flex_1()
+                .debug_selector(move || LAYOUT.options[index].0.into())
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    cx.stop_propagation();
+                    v.switch_layout(index == 1, cx);
+                }));
+            bind(segment, index, index == target)
         })
     }
 }
 
 impl SlidingIndicator {
-    fn attach(self: Rc<Self>, group: Div, target: usize, p: Palette) -> Div {
+    fn attach(
+        self: Rc<Self>,
+        group: Div,
+        target: usize,
+        selector: &'static Selector,
+        p: Palette,
+    ) -> Div {
         let measured = self.clone();
         group
-            .on_children_prepainted(move |buttons, w, _| {
-                measured.buttons.set([buttons[0], buttons[1]]);
+            .on_children_prepainted(move |children, w, _| {
+                let [_, left, right, _] = children.as_slice() else {
+                    unreachable!("selector buttons are between the fill and ink canvases");
+                };
+                let buttons = [*left, *right];
+                measured.buttons.set(buttons);
                 measured.target.set(Some(
                     w.insert_hitbox(buttons[target], HitboxBehavior::Normal).id,
                 ));
             })
             .child(
-                canvas(|_, _, _| (), move |_, _, w, cx| self.paint(p, w, cx))
-                    .absolute()
-                    .inset_0(),
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, w, cx| self.paint_ink(selector, p, w, cx),
+                )
+                .absolute()
+                .inset_0(),
             )
     }
 }
@@ -147,19 +233,27 @@ fn pill_masks(pill: Bounds<Pixels>, scale: f32) -> Vec<Bounds<Pixels>> {
 }
 
 impl SlidingIndicator {
-    fn paint(&self, p: Palette, w: &mut Window, cx: &mut App) {
-        let bounds = indicator_bounds(self.buttons.get(), self.progress);
-        let (fill_color, ink) = if self.target.get().is_some_and(|hit| hit.is_hovered(w)) {
+    fn colors(&self, p: Palette, w: &Window) -> (u32, u32) {
+        if self.target.get().is_some_and(|hit| hit.is_hovered(w)) {
             (p.tint_hover, p.tint_hover_ink)
         } else {
             (p.tint, p.accent)
-        };
-        w.paint_quad(fill(bounds, rgb(fill_color)).corner_radii(bounds.size.height / 2.));
+        }
+    }
 
+    fn paint_fill(&self, p: Palette, w: &mut Window) {
+        let bounds = indicator_bounds(self.buttons.get(), self.progress);
+        let (fill_color, _) = self.colors(p, w);
+        w.paint_quad(fill(bounds, rgb(fill_color)).corner_radii(bounds.size.height / 2.));
+    }
+
+    fn paint_ink(&self, selector: &Selector, p: Palette, w: &mut Window, cx: &mut App) {
+        let bounds = indicator_bounds(self.buttons.get(), self.progress);
+        let (_, ink) = self.colors(p, w);
         let masks = pill_masks(bounds, w.scale_factor());
         let style = w.text_style();
         let font_size = style.font_size.to_pixels(w.rem_size());
-        for ((name, symbol), content) in OPTIONS.into_iter().zip(&self.contents) {
+        for ((name, symbol), content) in selector.options.into_iter().zip(&self.contents) {
             let SegmentLayout {
                 icon,
                 label,
@@ -168,7 +262,7 @@ impl SlidingIndicator {
             // Allow for glyph overhang beyond the text's advance width.
             let text_bounds = label.dilate(px(1.));
             if icon.intersects(&bounds) {
-                let path = symbol.path_at(ICON_SIZE);
+                let path = symbol.path_at(selector.icon_size);
                 reveal(icon, &masks, w, |w| {
                     let _ = w.paint_svg(
                         icon,
@@ -217,7 +311,7 @@ fn reveal(
 
 #[cfg(test)]
 mod tests {
-    use super::{OPTIONS, SlidingIndicator, indicator_bounds, pill_masks, segment_content};
+    use super::{LAYOUT, SlidingIndicator, WORKSPACE, indicator_bounds, pill_masks};
     use gpui::{AvailableSpace, Bounds, Styled, point, px, relative, size};
     use std::{cell::Cell, rc::Rc};
 
@@ -227,25 +321,28 @@ mod tests {
         let space = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
         let indicator = Rc::new(SlidingIndicator::default());
         for font_size in [9., 12., 13.2, 15., 24.] {
-            for index in 0..OPTIONS.len() {
-                let label = Rc::new(Cell::new(Bounds::default()));
-                let resting = label.clone();
-                let content = |moving| {
-                    segment_content(index, 0, moving)
-                        .text_size(px(font_size))
-                        .line_height(relative(1.35))
-                };
-                cx.draw(point(px(8.), px(3.)), space, |_, _| {
-                    content(None).on_children_prepainted(move |children, _, _| {
-                        resting.set(children[1]);
-                    })
-                });
-                cx.draw(point(px(8.), px(3.)), space, |_, _| {
-                    content(Some(&indicator))
-                });
-                let moving = indicator.contents[index].get();
-                assert_eq!(moving.label, label.get());
-                assert_eq!(moving.line_height, px(font_size * 1.35));
+            for selector in [WORKSPACE, LAYOUT] {
+                for index in 0..selector.options.len() {
+                    let label = Rc::new(Cell::new(Bounds::default()));
+                    let resting = label.clone();
+                    let content = |moving| {
+                        selector
+                            .segment_content(index, 0, moving)
+                            .text_size(px(font_size))
+                            .line_height(relative(1.35))
+                    };
+                    cx.draw(point(px(8.), px(3.)), space, |_, _| {
+                        content(None).on_children_prepainted(move |children, _, _| {
+                            resting.set(children[1]);
+                        })
+                    });
+                    cx.draw(point(px(8.), px(3.)), space, |_, _| {
+                        content(Some(&indicator))
+                    });
+                    let moving = indicator.contents[index].get();
+                    assert_eq!(moving.label, label.get());
+                    assert_eq!(moving.line_height, px(font_size * 1.35));
+                }
             }
         }
     }

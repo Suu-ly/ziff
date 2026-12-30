@@ -97,60 +97,26 @@ impl DiffLocation {
         file: &File,
         projection: Option<&WhitespaceDiff>,
     ) -> MenuTarget {
-        let row = match self.side {
-            Side::Base => self.cells.0,
-            Side::Source => self.cells.1,
+        let line = self
+            .cells
+            .1
+            .or(self.cells.0)
+            .and_then(|row| file.source_line_at(row, projection));
+        let Some(editor) = EditorTarget::from_review(review, file, line.unwrap_or(1)) else {
+            return MenuTarget::path_only(&file.path);
         };
-        let line = row
-            .and_then(|i| self.side.number(file.lines.get(i)?))
-            .unwrap_or(1);
         MenuTarget {
-            editor: EditorTarget::from_review(review, file, self.side == Side::Base, line),
-            file_view: (file.status != 'D').then(|| FileDestination {
+            path: match self.side {
+                Side::Base => file.before.clone(),
+                Side::Source => file.path.clone(),
+            },
+            editor: Some(editor),
+            file_view: Some(FileDestination {
                 path: file.path.clone(),
-                line: self
-                    .cells
-                    .1
-                    .and_then(|i| file.lines.get(i)?.new)
-                    .or_else(|| paired_source_line(file, projection, self.cells.0?)),
+                line,
             }),
         }
     }
-}
-
-// Unified replacements use the same alignment as split rows. A pure deletion
-// falls back to the closest surviving row, preferring the next on a tie.
-fn paired_source_line(
-    file: &File,
-    projection: Option<&WhitespaceDiff>,
-    row: usize,
-) -> Option<usize> {
-    let (at, count) = if let Some(diff) = projection {
-        (
-            diff.split
-                .iter()
-                .position(|(_, cells)| cells.0 == Some(row))?,
-            diff.split.len(),
-        )
-    } else {
-        // The first occupied cell of each raw pair follows patch order.
-        (
-            file.paired
-                .binary_search_by_key(&Some(row), |(a, b)| a.or(*b))
-                .ok()?,
-            file.paired.len(),
-        )
-    };
-    let source = |i: usize| {
-        let cells = match projection {
-            Some(diff) => diff.split.get(i)?.1,
-            None => *file.paired.get(i)?,
-        };
-        file.lines.get(cells.1?)?.new
-    };
-    (0..count).find_map(|distance| {
-        source(at + distance).or_else(|| at.checked_sub(distance).and_then(source))
-    })
 }
 
 fn secondary_click(
@@ -168,38 +134,49 @@ fn secondary_click(
     })
 }
 
-struct MenuTarget {
-    editor: EditorTarget,
+pub(crate) struct MenuTarget {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) editor: Option<EditorTarget>,
     file_view: Option<FileDestination>,
 }
 
 impl MenuTarget {
+    fn path_only(path: &std::path::Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            editor: None,
+            file_view: None,
+        }
+    }
+
     fn source(review: &Review, path: &std::path::Path, line: usize) -> Self {
         Self {
-            editor: EditorTarget::source_file(review, path, line),
-            file_view: None,
+            editor: Some(EditorTarget::source_file(review, path, line)),
+            ..Self::path_only(path)
         }
     }
 }
 
 enum MenuOrigin {
     Document(DocumentTarget, Option<CodeWord>, usize),
+    FileHeader(DocumentTarget),
     Folder(navigation_ui::TreeFolder),
     Tree(navigation_ui::TreeFile),
 }
 
 impl MenuOrigin {
-    fn subject(&self) -> Subject {
+    fn subject(&self) -> Option<Subject> {
         match self {
-            Self::Document(_, _, index) => Subject::File(*index),
-            Self::Tree(file) => Subject::File(file.index),
-            Self::Folder(dir) => Subject::Folder(dir.path.clone()),
+            Self::Document(_, _, index) => Some(Subject::File(*index)),
+            Self::FileHeader(_) => None,
+            Self::Tree(file) => Some(Subject::File(file.index)),
+            Self::Folder(dir) => Some(Subject::Folder(dir.path.clone())),
         }
     }
 
     fn current(&self, view: &Viewer) -> bool {
         match self {
-            Self::Document(document, _, _) => document.current(view),
+            Self::Document(document, _, _) | Self::FileHeader(document) => document.current(view),
             Self::Folder(folder) => folder.current(view),
             Self::Tree(file) => file.current(view),
         }
@@ -221,8 +198,7 @@ enum Item {
 }
 
 pub(crate) struct DiffMenu {
-    pub(crate) target: EditorTarget,
-    file_view: Option<FileDestination>,
+    pub(crate) target: MenuTarget,
     origin: MenuOrigin,
     items: Vec<Item>,
     position: Point<Pixels>,
@@ -316,16 +292,36 @@ impl DiffMenu {
 }
 
 impl Viewer {
+    pub(super) fn file_header_secondary_click(
+        document: DocumentTarget,
+        cx: &Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        secondary_click(cx, move |viewer, position, w, cx| {
+            if !document.current(viewer) {
+                return;
+            }
+            let Some(tab) = viewer.files.tab() else {
+                return;
+            };
+            let target = if tab.can_open_in_editor() {
+                MenuTarget::source(&viewer.review, &tab.path, 1)
+            } else {
+                MenuTarget::path_only(&tab.path)
+            };
+            viewer.open_diff_menu(target, MenuOrigin::FileHeader(document), position, w, cx);
+        })
+    }
+
     pub(super) fn folder_secondary_click(
         &self,
         folder: navigation_ui::TreeFolder,
         cx: &Context<Self>,
     ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
         secondary_click(cx, move |viewer, position, w, cx| {
-            if !folder.current(viewer) || !viewer.can_edit_groups() {
+            if !folder.current(viewer) {
                 return;
             }
-            let target = MenuTarget::source(&viewer.review, &folder.path, 1);
+            let target = MenuTarget::path_only(&folder.path);
             viewer.open_diff_menu(target, MenuOrigin::Folder(folder.clone()), position, w, cx);
         })
     }
@@ -376,7 +372,7 @@ impl Viewer {
             MenuOrigin::Document(_, word, _) => {
                 (*word, self.selected_code().filter(|s| !s.is_empty()))
             }
-            MenuOrigin::Tree(_) | MenuOrigin::Folder(_) => (None, None),
+            MenuOrigin::Tree(_) | MenuOrigin::Folder(_) | MenuOrigin::FileHeader(_) => (None, None),
         };
         let note_range = if text.is_none() || self.files.enabled {
             None
@@ -386,8 +382,10 @@ impl Viewer {
         } else {
             self.selection
         };
-        let mut items = if text.is_none() {
+        let mut items = if text.is_none() && target.editor.is_some() {
             vec![Item::Open, Item::Path]
+        } else if text.is_none() {
+            vec![Item::Path]
         } else if self.files.enabled {
             vec![Item::Find]
         } else {
@@ -401,15 +399,12 @@ impl Viewer {
         }
         if !self.files.enabled
             && self.incoming.is_none()
-            && let Subject::File(file) = origin.subject()
+            && let Some(Subject::File(file)) = origin.subject()
             && self.has_hidden_lines(file)
         {
             items.push(Item::RevealAll);
         }
         if !self.files.enabled && self.can_edit_groups() {
-            if matches!(origin, MenuOrigin::Folder(_)) {
-                items.clear();
-            }
             items.push(Item::AddGroup);
             if self.groups.active() != UNASSIGNED {
                 items.push(Item::RemoveGroup);
@@ -425,8 +420,7 @@ impl Viewer {
         self.hover.reset();
         self.diff_menu = Some(DiffMenu {
             origin,
-            target: target.editor,
-            file_view: target.file_view,
+            target,
             items,
             position,
             text,
@@ -466,6 +460,19 @@ impl Viewer {
         self.take_diff_menu(w, cx);
     }
 
+    pub(super) fn escape_diff_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .diff_menu
+            .as_mut()
+            .and_then(|menu| menu.submenu.take())
+            .is_some()
+        {
+            cx.notify();
+        } else {
+            self.dismiss_diff_menu(w, cx);
+        }
+    }
+
     fn perform_menu_item(&mut self, item: Item, w: &mut Window, cx: &mut Context<Self>) {
         if item == Item::AddGroup {
             if let Some(menu) = self.diff_menu.as_mut()
@@ -490,8 +497,10 @@ impl Viewer {
         match item {
             Item::AddGroup => unreachable!(),
             Item::RemoveGroup => {
-                if self.valid_group_menu(&menu) {
-                    self.assign_group(menu.origin.subject(), UNASSIGNED, cx)
+                if self.valid_group_menu(&menu)
+                    && let Some(subject) = menu.origin.subject()
+                {
+                    self.assign_group(subject, UNASSIGNED, cx)
                 }
             }
             Item::Definition => {
@@ -499,22 +508,22 @@ impl Viewer {
                     self.go_to_word(word, menu.position, w, cx);
                 }
             }
-            Item::Open => self.open_target(menu.target, cx),
+            Item::Open => {
+                if let Some(editor) = menu.target.editor {
+                    self.open_target(editor, cx);
+                }
+            }
             Item::RevealAll => {
-                if let Subject::File(file) = menu.origin.subject() {
+                if let Some(Subject::File(file)) = menu.origin.subject() {
                     self.reveal_all_lines(file, cx);
                 }
             }
             Item::FileView => {
-                if let Some(destination) = menu.file_view {
+                if let Some(destination) = menu.target.file_view {
                     self.open_in_file_view(destination, w, cx);
                 }
             }
-            Item::Path => {
-                cx.write_to_clipboard(ClipboardItem::new_string(
-                    menu.target.path.to_string_lossy().into_owned(),
-                ));
-            }
+            Item::Path => self.copy_file_path(menu.target.path, cx),
             Item::Find => self.show_find(menu.text, w, cx),
             Item::Note => {
                 if let Some(range) = menu.note_range {
@@ -555,7 +564,7 @@ impl Viewer {
                     return;
                 };
                 match (event.keystroke.key.as_str(), menu.submenu) {
-                    ("left" | "escape", Some(_)) => menu.submenu = None,
+                    ("left", Some(_)) => menu.submenu = None,
                     (key @ ("down" | "up"), Some(i)) => {
                         let count = v.groups.data.named.len() + 1;
                         let index = if key == "down" {
@@ -581,11 +590,10 @@ impl Viewer {
                         };
                         v.perform_menu_item(item, w, cx);
                     }
-                    ("escape", _) => {
-                        v.take_diff_menu(w, cx);
-                    }
+                    ("escape", _) => v.escape_diff_menu(w, cx),
                     _ => return,
                 }
+                v.popup_keys.consume(&event.keystroke);
                 w.prevent_default();
                 cx.stop_propagation();
                 cx.notify();
@@ -597,7 +605,7 @@ impl Viewer {
                     Item::Definition => ("Go to Definition", Symbol::SourceCode),
                     Item::Open => ("Open in Editor", Symbol::Open),
                     Item::Path => ("Copy File Path", Symbol::Copy),
-                    Item::FileView => ("Open in File View", Symbol::File),
+                    Item::FileView => ("Open in File View", Symbol::FileImport),
                     Item::RevealAll => ("Reveal all lines", Symbol::Eye),
                     Item::Find => ("Find", Symbol::Find),
                     Item::Note => ("Add Note", Symbol::AddNote),
@@ -712,7 +720,9 @@ impl Viewer {
         if !self.valid_group_menu(&menu) || menu.submenu.is_none() {
             return;
         }
-        let subject = menu.origin.subject();
+        let Some(subject) = menu.origin.subject() else {
+            return;
+        };
         if index == 0 {
             self.open_group_dialog(
                 GroupDialog::Create {

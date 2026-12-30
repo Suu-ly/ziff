@@ -4,9 +4,37 @@ use super::{Branch, Operation, RemoteBranch, review_remote::fetch_args};
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::BTreeMap, path::Path};
 
+#[derive(Clone, Copy)]
 pub(crate) enum TrackingRef<'a> {
     Existing(&'a str),
     Discovered(&'a RemoteBranch),
+    Cached(&'a VerifiedTip),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedTip {
+    pub destination: String,
+    source: String,
+    remote_id: String,
+    tip: String,
+}
+
+fn remote_id(repo: &git2::Repository, name: &str) -> Option<String> {
+    let remote = repo.find_remote(name).ok()?;
+    Some(super::remote_fingerprint(name, &remote))
+}
+
+impl VerifiedTip {
+    fn matches(&self, root: &Path, remote: &str, source: &str) -> bool {
+        let Ok(repo) = git2::Repository::open(root) else {
+            return false;
+        };
+        self.source == source
+            && remote_id(&repo, remote).as_ref() == Some(&self.remote_id)
+            && repo
+                .refname_to_id(&self.destination)
+                .is_ok_and(|id| id.to_string() == self.tip && repo.find_commit(id).is_ok())
+    }
 }
 
 impl Branch {
@@ -88,6 +116,7 @@ impl<'a> FetchMappings<'a> {
         let destination = match request {
             TrackingRef::Existing(full) => full.to_owned(),
             TrackingRef::Discovered(branch) => branch.tracking_ref(),
+            TrackingRef::Cached(tip) => tip.destination.clone(),
         };
         let name = destination
             .strip_prefix("refs/remotes/")
@@ -126,10 +155,18 @@ impl<'a> FetchMappings<'a> {
     fn groups<'b>(
         &self,
         requests: impl Iterator<Item = TrackingRef<'b>>,
+        root: &Path,
     ) -> Result<BTreeMap<&'a str, Vec<Update>>> {
         let mut groups = BTreeMap::<_, Vec<Update>>::new();
         for request in requests {
             let (remote, update) = self.resolve(request)?;
+            // Validate mappings even on a cache hit. An explicit request for
+            // the same destination still goes through the normal fetch path.
+            if let TrackingRef::Cached(tip) = request
+                && tip.matches(root, remote, &update.source)
+            {
+                continue;
+            }
             let group = groups.entry(remote).or_default();
             if !group.iter().any(|u| u.destination == update.destination) {
                 group.push(update);
@@ -186,19 +223,23 @@ impl Operation {
         &self,
         root: &Path,
         refs: impl IntoIterator<Item = TrackingRef<'a>>,
-    ) -> Result<()> {
+    ) -> Result<Vec<VerifiedTip>> {
         let mut refs = refs.into_iter().peekable();
         if refs.peek().is_none() {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        self.report("Fetching remote branches…");
         let names = self.value(root, &["remote"])?;
         let config = self.fetch_config(root)?;
         let mappings = FetchMappings::parse(&names, &config)?;
-        for (remote, updates) in mappings.groups(refs)? {
-            self.fetch_tracking(root, remote, &updates)?;
+        let groups = mappings.groups(refs, root)?;
+        if !groups.is_empty() {
+            self.report("Fetching remote branches…");
         }
-        Ok(())
+        let mut fetched = Vec::new();
+        for (remote, updates) in groups {
+            fetched.extend(self.fetch_tracking(root, remote, updates)?);
+        }
+        Ok(fetched)
     }
 
     fn fetch_config(&self, root: &Path) -> Result<String> {
@@ -214,11 +255,19 @@ impl Operation {
         Ok(String::from_utf8(config.stdout)?)
     }
 
-    fn fetch_tracking(&self, root: &Path, remote: &str, updates: &[Update]) -> Result<()> {
+    fn fetch_tracking(
+        &self,
+        root: &Path,
+        remote: &str,
+        updates: Vec<Update>,
+    ) -> Result<Vec<VerifiedTip>> {
         self.begin_fetch()?;
-        let report = self.fetch_report(root, remote, updates).map_err(|err| {
+        let identity = git2::Repository::open(root)
+            .ok()
+            .and_then(|repo| remote_id(&repo, remote));
+        let report = self.fetch_report(root, remote, &updates).map_err(|err| {
             // Remote errors can contain credentials. Only display known branch names.
-            let names = failed_names(updates, &err.to_string());
+            let names = failed_names(&updates, &err.to_string());
             if self.remaining().is_zero() {
                 anyhow::anyhow!("{names} — {}", self.timeout_message())
             } else {
@@ -229,6 +278,7 @@ impl Operation {
         })?;
         // Git can skip a shallow update with exit status zero and no record
         // for that destination. Never accept the cached ref in that case.
+        let mut tips = Vec::new();
         for update in updates {
             let args = [
                 "rev-parse",
@@ -236,14 +286,26 @@ impl Operation {
                 "--end-of-options",
                 &update.destination,
             ];
-            let actual = self.value(root, &args);
-            ensure!(
-                actual.is_ok_and(|id| report.tip(update) == Some(id.as_str())),
-                "Could not verify the update to {}. Check Git access and retry.",
-                update.name()
-            );
+            let tip = self
+                .value(root, &args)
+                .ok()
+                .filter(|id| report.tip(&update) == Some(id.as_str()))
+                .with_context(|| {
+                    format!(
+                        "Could not verify the update to {}. Check Git access and retry.",
+                        update.name()
+                    )
+                })?;
+            if let Some(remote_id) = &identity {
+                tips.push(VerifiedTip {
+                    destination: update.destination,
+                    source: update.source,
+                    remote_id: remote_id.clone(),
+                    tip,
+                });
+            }
         }
-        Ok(())
+        Ok(tips)
     }
 
     fn fetch_report(&self, root: &Path, remote: &str, updates: &[Update]) -> Result<FetchReport> {

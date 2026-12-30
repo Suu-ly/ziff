@@ -111,10 +111,6 @@ impl Subject {
 }
 
 impl Groups {
-    pub fn ids(&self) -> impl Iterator<Item = usize> + '_ {
-        std::iter::once(UNASSIGNED).chain(self.named.iter().map(|g| g.id))
-    }
-
     pub fn create(&mut self, name: &str) -> Result<usize> {
         let name = name.trim();
         ensure!(

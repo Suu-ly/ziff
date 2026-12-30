@@ -107,7 +107,6 @@ impl Viewer {
     ) -> Stateful<Div> {
         let p = self.colors.for_dialog();
         let picker = &self.color_pickers[setting as usize];
-        let keyboard_focus = self.open_swatches.is_some_and(|edit| edit.keyboard_focus);
         let color = self.picker_swatch(setting, self.preview_colors()[setting]);
         let controls = [Control::Hue, Control::Lightness, Control::Saturation];
         let content = column()
@@ -134,10 +133,10 @@ impl Viewer {
                             color,
                             palette: p,
                             focus: focus.clone(),
-                            tab_focused: keyboard_focus && focus.is_focused(w),
+                            tab_focused: p.show_focus && focus.is_focused(w),
                         }
                         .render(&picker.hue_motion, cx)
-                        .when(keyboard_focus, |row| {
+                        .when(p.show_focus, |row| {
                             row.child(reveal_focus(focus, &picker.scroll))
                         })
                     }),
@@ -148,10 +147,7 @@ impl Viewer {
             .key_context("ColorPicker")
             .on_action(cx.listener(move |v, action: &ColorPickerTab, w, _| {
                 let controls = &v.color_pickers[setting as usize].controls;
-                if let Some(index) = controls.iter().position(|handle| handle.is_focused(w))
-                    && let Some(edit) = &mut v.open_swatches
-                {
-                    edit.keyboard_focus = true;
+                if let Some(index) = controls.iter().position(|handle| handle.is_focused(w)) {
                     w.focus(&controls[action.0.step(index, controls.len())]);
                 }
             }))
@@ -368,15 +364,6 @@ impl PickerControl {
         content
             .id(control.label())
             .track_focus(focus)
-            // A drag can start on an already focused handle without changing its value.
-            .capture_any_mouse_down(cx.listener(|v, _, _, cx| {
-                if let Some(edit) = &mut v.open_swatches
-                    && edit.keyboard_focus
-                {
-                    edit.keyboard_focus = false;
-                    cx.notify();
-                }
-            }))
             .on_key_down(cx.listener(move |v, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.modifiers != Modifiers::default() {
                     return;
@@ -406,7 +393,8 @@ impl PickerControl {
                 let focus = focus.clone();
                 let name = Swatch::hue_label(hue);
                 let selected = color.hue == hue;
-                let (left, right) = hue_corners(hue, motion.progress(&name, selected));
+                let frame = motion.frame(&name, selected, cx.background_executor().now());
+                let (left, right) = hue_corners(hue, frame.progress);
                 let sample = color_rgb(hsla(hue as f32 / Swatch::HUES as f32, 0.8, 0.53, 1.));
                 row()
                     .id(("hue", hue as usize))
@@ -423,8 +411,14 @@ impl PickerControl {
                     .border_color(p.swatch_border())
                     .hover(move |s| s.border_color(rgb(p.strong_outline())))
                     .when(selected, |r| {
-                        let check = Symbol::Check
-                            .icon(contrasting_ink(sample))
+                        let check = div()
+                            .size(dp(16.))
+                            .flex_shrink_0()
+                            .child(animated_tick(
+                                contrasting_ink(sample),
+                                16,
+                                frame.tick_started,
+                            ))
                             .when(self.tab_focused, |icon| {
                                 icon.debug_selector(|| "Focused hue check".into())
                             });

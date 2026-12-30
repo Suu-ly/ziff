@@ -449,9 +449,19 @@ impl Note {
                 session.is_none_or(|s| s.target == o.id.target && s.provider == o.id.provider)
             })
     }
+    pub fn file_is_deleted(&self, review: &Review, anchor: Option<Anchor>) -> bool {
+        if let Some(anchor) = anchor {
+            return review.files[anchor.file()].is_deleted();
+        }
+        // An outdated note can still refer to a path deleted in this comparison.
+        review
+            .files
+            .iter()
+            .any(|file| file.is_deleted() && file.path == self.path)
+    }
     pub fn for_file(r: &Review, file: usize) -> Self {
         let file = &r.files[file];
-        let side = if file.status == 'D' {
+        let side = if file.is_deleted() {
             Side::Base
         } else {
             Side::Source

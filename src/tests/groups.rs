@@ -65,6 +65,10 @@ fn owners(cx: &mut VisualTestContext, view: &Entity<Viewer>) -> Vec<usize> {
     })
 }
 
+fn group_tabs(cx: &mut VisualTestContext, view: &Entity<Viewer>) -> Vec<usize> {
+    cx.update(|_, cx| view.read(cx).groups.tabs().map(|(id, _)| id).collect())
+}
+
 #[gpui::test]
 fn header_counts_follow_filters_and_group_tabs(cx: &mut gpui::TestAppContext) {
     let repo = panels::comparison(3);
@@ -238,6 +242,18 @@ fn line_count_dropdown_tracks_the_trigger_and_dismisses_first(cx: &mut gpui::Tes
     cx.run_until_parked();
     assert!(!cx.update(|_, cx| view.read(cx).counts_open));
     assert!(cx.update(|_, cx| view.read(cx).find_open));
+    assert!(cx.update(|w, cx| {
+        let v = view.read(cx);
+        v.counts_focus.is_focused(w) && v.colors.show_focus
+    }));
+    keyboard::press(cx, "enter");
+    assert!(cx.update(|_, cx| view.read(cx).counts_open));
+    keyboard::press(cx, "tab");
+    assert!(cx.update(|w, cx| {
+        let v = view.read(cx);
+        !v.counts_open && v.notes_button_focus.is_focused(w)
+    }));
+    keyboard::press(cx, "shift-tab");
     keyboard::press(cx, "enter");
     assert!(cx.update(|_, cx| view.read(cx).counts_open));
     click(cx, "Line counts");
@@ -306,6 +322,10 @@ fn file_and_diff_menus_move_the_current_file_and_confirm_closure(cx: &mut gpui::
     click(cx, "close-Payments");
     advance_animation(cx, 200);
     let dialog = cx.debug_bounds("Confirm close group").unwrap();
+    assert!(cx.update(|w, cx| {
+        let v = view.read(cx);
+        v.group_confirm_focus.is_focused(w) && v.colors.show_focus
+    }));
     let title = cx.debug_bounds("Close group title").unwrap();
     let body = cx.debug_bounds("Close group body").unwrap();
     let actions = cx.debug_bounds("Close group actions").unwrap();
@@ -537,6 +557,10 @@ fn folder_actions_include_filtered_descendants_and_only_remove_from_active_group
     assert_eq!(owners(cx, &view), [1, 1, 1, 0]);
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
+            v.state.exclude = "src2/**".into();
+            v.refilter(cx);
+            assert!(v.shown.is_empty());
+            assert_eq!(v.groups.tabs().next().unwrap().0, 0);
             v.state.exclude.clear();
             v.refilter(cx);
             assert_eq!(v.shown, [3]);
@@ -544,6 +568,120 @@ fn folder_actions_include_filtered_descendants_and_only_remove_from_active_group
     });
     cx.simulate_keystrokes("cmd-2");
     assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [0, 1, 2]);
+    click(cx, "tab-Unassigned");
+    menu(cx, "folder-src2");
+    add_to(cx, "Group choice Payments");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.groups.active(), 1);
+        assert_eq!(v.active_file, Some(3));
+        assert_eq!(v.groups.index(), 0);
+    });
+}
+
+#[gpui::test]
+fn last_assignment_follows_the_file_and_shortcuts_skip_unassigned(app: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(3);
+    let (data, view, cx) = open_view(&repo, app);
+    menu(cx, "sidebar-0");
+    create(cx, "API");
+    menu(cx, "sidebar-1");
+    create(cx, "UI");
+    menu(cx, "sidebar-2");
+    add_to(cx, "Group choice UI");
+    assert_eq!(group_tabs(cx, &view), [1, 2]);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.groups.active(), 2);
+        assert_eq!(v.shown, [1, 2]);
+        assert_eq!(v.active_file, Some(2));
+    });
+    cx.simulate_keystrokes("cmd-1");
+    assert_eq!(cx.update(|_, cx| view.read(cx).groups.active()), 1);
+    cx.simulate_keystrokes("ctrl-shift-tab");
+    assert_eq!(cx.update(|_, cx| view.read(cx).groups.active()), 2);
+    cx.update(|_, cx| view.update(cx, |v, _| v.state.cycle_recent_tabs = true));
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.simulate_modifiers_change(Default::default());
+    assert_eq!(cx.update(|_, cx| view.read(cx).groups.active()), 1);
+
+    let (view, cx) = open_profile(data.path(), None, app);
+    assert_eq!(group_tabs(cx, &view), [1, 2]);
+    assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [0]);
+    menu(cx, "sidebar-0");
+    click(cx, "Context Remove from group");
+    assert_eq!(group_tabs(cx, &view), [0, 1, 2]);
+    assert_eq!(cx.update(|_, cx| view.read(cx).groups.active()), 1);
+    click(cx, "tab-Unassigned");
+    menu(cx, "sidebar-0");
+    create(cx, "New");
+    assert_eq!(group_tabs(cx, &view), [1, 2, 3]);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.groups.active(), 3);
+        assert_eq!(v.active_file, Some(0));
+    });
+}
+
+#[gpui::test]
+fn stale_group_shortcuts_do_nothing_after_the_last_tab_closes(cx: &mut gpui::TestAppContext) {
+    use crate::{shortcuts::FileTabCommand::*, snapshot::TabDirection::*};
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    menu(cx, "sidebar-0");
+    create(cx, "Only");
+    click(cx, "close-Only");
+    advance_animation(cx, 200);
+    click(cx, "Close");
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            assert_eq!(v.groups.tabs().count(), 0);
+            w.focus(&v.tree_focus);
+            for cmd in [Adjacent(Forward), Cycle(Backward), Last] {
+                v.group_tab_command(&cmd, w, cx);
+                assert!(v.tree_focus.is_focused(w));
+            }
+            assert_eq!(v.shown, [0]);
+        })
+    });
+}
+
+#[gpui::test]
+fn last_assignment_discards_only_a_filtered_inline_draft(cx: &mut gpui::TestAppContext) {
+    for (filtered, selected) in [(true, 1), (false, 0)] {
+        let repo = panels::comparison(2);
+        let (_data, view, cx) = open_view(&repo, cx);
+        menu(cx, "sidebar-1");
+        create(cx, "Others");
+        notes::start_inline_note(&view, cx);
+        if filtered {
+            cx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    v.state.exclude = "file00.txt".into();
+                    v.refilter(cx);
+                })
+            });
+            cx.run_until_parked();
+        }
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(v.draft_row.is_some());
+            assert_eq!(v.shown.is_empty(), filtered);
+            assert_eq!(v.tree.matches(), [0]);
+        });
+        menu(cx, "sidebar-0");
+        add_to(cx, "Group choice Others");
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.groups.active(), 1);
+            assert_eq!(v.active_file, Some(selected));
+            assert_eq!(v.draft.is_none(), filtered);
+            assert_eq!(v.inline_draft.is_none(), filtered);
+            assert_eq!(v.draft_row.is_none(), filtered);
+            assert_eq!(v.tree.matches(), v.shown);
+            assert!(v.state.notes.is_empty());
+        });
+    }
 }
 
 #[gpui::test]
@@ -566,7 +704,8 @@ fn cli_batches_and_manual_edits_share_one_version_and_save_atomically(
     );
     assert_eq!(saved["assigned_count"], 3, "{saved}");
     assert_eq!(saved["group_count"], 2);
-    assert!(cx.update(|_, cx| view.read(cx).shown.is_empty()));
+    assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [0, 1]);
+    assert_eq!(group_tabs(cx, &view), [1, 2]);
     let after = send(cx, list(&initial));
     assert_eq!(saved["version"], after["version"]);
     let ui = &after["groups"][1]["id"];
@@ -942,6 +1081,32 @@ fn stale_confirmation_and_interrupted_refresh_leave_groups_intact(cx: &mut gpui:
 }
 
 #[gpui::test]
+fn close_group_keeps_tab_focus_inside_the_dialog(cx: &mut gpui::TestAppContext) {
+    use super::keyboard::press;
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    menu(cx, "sidebar-0");
+    create(cx, "Only");
+    let sidebar = cx.update(|_, cx| view.read(cx).sidebar_slide.is_open());
+    for key in ["tab", "shift-tab"] {
+        click(cx, "close-Only");
+        advance_animation(cx, 200);
+        press(cx, key);
+        assert!(cx.update(|w, cx| view.read(cx).group_cancel_focus.is_focused(w)));
+        press(cx, key);
+        assert!(cx.update(|w, cx| view.read(cx).group_confirm_focus.is_focused(w)));
+        press(cx, key);
+        press(cx, "enter");
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(v.group_dialog.is_none());
+            assert!(v.groups.visible());
+            assert_eq!(v.sidebar_slide.is_open(), sidebar);
+        });
+    }
+}
+
+#[gpui::test]
 fn keyboard_group_tabs_restore_focus_after_close(cx: &mut gpui::TestAppContext) {
     use super::keyboard::{press, tab_to};
     let repo = panels::comparison(3);
@@ -1094,4 +1259,35 @@ fn note_navigation_paints_the_destination_on_the_first_group_frame(cx: &mut gpui
         cx.update(|_, cx| view.read(cx).scroll.logical_scroll_top().item_ix),
         0
     );
+}
+
+#[gpui::test]
+fn escape_closes_only_the_innermost_menu(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    menu(cx, "sidebar-0");
+    hover_add(cx);
+    assert!(cx.debug_bounds("Group submenu").is_some());
+    keyboard::press(cx, "escape");
+    assert!(cx.update(|_, cx| view.read(cx).diff_menu.is_some()));
+    keyboard::press(cx, "escape");
+    assert!(cx.update(|_, cx| {
+        let v = view.read(cx);
+        v.diff_menu.is_none() && v.colors.show_focus
+    }));
+}
+
+#[gpui::test]
+fn context_menu_space_does_not_activate_the_return_target(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| w.focus(&view.read(cx).segment_focus[0]));
+    menu(cx, "sidebar-0");
+    keyboard::press(cx, "down");
+    keyboard::press(cx, "space");
+    cx.update(|w, cx| {
+        let v = view.read(cx);
+        assert!(v.diff_menu.is_none() && v.picker.is_none());
+        assert!(v.segment_focus[0].is_focused(w) && v.colors.show_focus);
+    });
 }

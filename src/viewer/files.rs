@@ -246,17 +246,28 @@ impl Viewer {
             self.load_active_tab(cx);
             return;
         }
+        #[cfg(test)]
+        let listing_gate = self.listing_gate.take();
         // If the comparison won the race, join the preview's existing request.
         let work = cx.background_spawn(async move { request.load() });
         cx.spawn(async move |view, cx| {
             let result = work.await;
+            #[cfg(test)]
+            if let Some(gate) = listing_gate {
+                let _ = gate.recv().await;
+            }
             let _ = view.update(cx, |v, cx| {
                 if v.files.generation != generation || !v.files.listing {
                     return;
                 }
                 match result {
                     Ok(listing) => {
-                        if v.files.accept(listing) {
+                        let changes = v.files.accept(listing);
+                        // A rename preserves both the tab ID and the listing generation.
+                        if v.files.enabled && changes.active_renamed {
+                            v.invalidate_document();
+                        }
+                        if changes.headers_changed {
                             v.sync_tab_headers(cx);
                         }
                         if v.files.enabled {

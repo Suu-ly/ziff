@@ -42,14 +42,13 @@ impl Viewer {
         let placeholder = name
             .is_empty()
             .then(|| text.placeholder("Group name", p.dim, width - zoom.px(40.), w));
-        let input = input(field, p, w, cx)
+        let input = borderless_input(field, cx)
             .w_full()
             .min_h(dp(48.))
             .max_h(dp(48.))
             .pr(dp(56.))
             .text_size(zoom.px(INPUT_TEXT_SIZE))
             .line_height(zoom.px(18.))
-            .border_0()
             .bg(rgb(p.surface(Surface::Dialog)))
             .rounded_t(dp(24.))
             .rounded_b(dp(if error.is_some() { 0. } else { 24. }));
@@ -109,22 +108,28 @@ impl Viewer {
                     .debug_selector(|| "Close group actions".into())
                     .justify_end()
                     .gap_2()
-                    .child(button(
-                        "cancel-group-close",
-                        "Cancel",
-                        false,
-                        p,
-                        cx,
-                        self.group_action(Self::dismiss_group_dialog),
-                    ))
-                    .child(button(
-                        "confirm-group-close",
-                        "Close",
-                        true,
-                        p,
-                        cx,
-                        self.group_action(Self::confirm_group),
-                    )),
+                    .child(
+                        button(
+                            "cancel-group-close",
+                            "Cancel",
+                            false,
+                            p,
+                            cx,
+                            self.group_action(Self::dismiss_group_dialog),
+                        )
+                        .track_focus(&self.group_cancel_focus),
+                    )
+                    .child(
+                        button(
+                            "confirm-group-close",
+                            "Close",
+                            true,
+                            p,
+                            cx,
+                            self.group_action(Self::confirm_group),
+                        )
+                        .track_focus(&self.group_confirm_focus),
+                    ),
             )
     }
 

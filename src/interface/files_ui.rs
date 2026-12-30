@@ -146,23 +146,35 @@ impl Viewer {
         };
         let location = Location::Tab(tab.id);
         let document = self.document_target(WorkspaceMode::File);
+        let path = row()
+            .id("file-header-path")
+            .cursor_pointer()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .pl_3()
+            .child(
+                label(tab.path.display().to_string(), p.text)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+            );
         let pane = pane.child(
             row()
                 .id(("file-header", tab.id.0))
+                .debug_selector(|| "File header".into())
+                .capture_any_mouse_down(Self::file_header_secondary_click(document, cx))
                 .w_full()
                 .h(dp(HEADER_HEIGHT))
                 .flex_shrink_0()
-                .pl_3()
                 .pr(dp(DIFF_BAND_PADDING))
-                .py(dp(DIFF_BAND_PADDING))
                 .gap_2()
                 .bg(rgb(p.surface(Surface::Header)))
-                .child(
-                    label(tab.path.display().to_string(), p.text)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate(),
-                )
+                .child(self.header_control(location, path, cx, |v, _, cx| {
+                    if let Some(tab) = v.files.tab() {
+                        v.copy_file_path(tab.path.clone(), cx);
+                    }
+                }))
                 .when_some(
                     tab.image.filter(|b| !self.previews.failed(*b)),
                     |header, blob| {
@@ -176,20 +188,17 @@ impl Viewer {
                         }
                     },
                 )
-                .when(
-                    matches!(tab.document, Some(Document::Text(..) | Document::Binary)),
-                    |header| {
-                        header.child(
-                            self.editor_button("open-source", location, cx, move |v, cx| {
-                                if let Some(target) = v.active_tab_editor_target() {
-                                    v.open_target(target, cx);
-                                }
-                            })
-                            .tab_stop(self.files.enabled)
-                            .debug_selector(|| "Open source file".into()),
-                        )
-                    },
-                ),
+                .when(tab.can_open_in_editor(), |header| {
+                    header.child(
+                        self.editor_button("open-source", location, cx, move |v, cx| {
+                            if let Some(target) = v.active_tab_editor_target() {
+                                v.open_target(target, cx);
+                            }
+                        })
+                        .tab_stop(self.files.enabled)
+                        .debug_selector(|| "Open source file".into()),
+                    )
+                }),
         );
         if let Some(blob) = tab.preview() {
             return pane.child(

@@ -408,6 +408,10 @@ pub struct Tab {
 }
 
 impl Tab {
+    pub(crate) fn can_open_in_editor(&self) -> bool {
+        matches!(self.document, Some(Document::Text(..) | Document::Binary))
+    }
+
     pub fn text(&self) -> Option<&File> {
         if self.preview().is_some() {
             return None;
@@ -456,6 +460,12 @@ impl Tab {
             scroll: ListState::new(0, ListAlignment::Top, px(128.)),
         }
     }
+}
+
+#[derive(Default)]
+pub struct TabChanges {
+    pub headers_changed: bool,
+    pub active_renamed: bool,
 }
 
 pub struct Workspace {
@@ -837,30 +847,26 @@ impl Workspace {
         }
         (old_tree, old_listing, old_request, documents)
     }
-    fn follow_move(&mut self, listing: &Listing) -> bool {
-        let Some((from, to)) = self.moved_tab.take() else {
-            return false;
-        };
+    fn follow_move(&mut self, listing: &Listing) -> Option<TabId> {
+        let (from, to) = self.moved_tab.take()?;
         if listing.entry(&from).is_some()
             || listing.entry(&to).is_none()
             || self.tab_paths.contains_key(&to)
         {
-            return false;
+            return None;
         }
-        let Some(index) = self.tab_for_path(&from) else {
-            return false;
-        };
+        let index = self.tab_for_path(&from)?;
         let tab = &mut self.tabs[index];
         self.tab_paths.remove(&from);
         self.tab_paths.insert(to.clone(), tab.id);
         tab.path = to;
-        true
+        Some(tab.id)
     }
 
-    pub fn accept(&mut self, listing: impl Into<Arc<Listing>>) -> bool {
+    pub fn accept(&mut self, listing: impl Into<Arc<Listing>>) -> TabChanges {
         let listing = listing.into();
         let Some(tree) = listing.tree.lock().unwrap().take() else {
-            return false;
+            return TabChanges::default();
         };
         let moved = self.follow_move(&listing);
         let count = self.tabs.len();
@@ -880,7 +886,10 @@ impl Workspace {
         self.record_visit();
         self.tree.install(tree);
         self.listing_data = listing;
-        moved || self.tabs.len() != count
+        TabChanges {
+            headers_changed: moved.is_some() || self.tabs.len() != count,
+            active_renamed: moved.is_some() && moved == active,
+        }
     }
 }
 

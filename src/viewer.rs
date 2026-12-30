@@ -23,8 +23,8 @@ use crate::{
     annotations::{Anchor, NoteIndex},
     git::{self, Kind, Review},
     interface::file_tabs::FileTabStrip,
-    interface::keyboard::ChoiceFocus,
-    motion::Slide,
+    interface::keyboard::{ChoiceFocus, PopupKeys},
+    motion::{IconMotion, Slide, SwitchMotion},
     navigation::{FilePicker, FileTree, PickerKind, RefSide},
     store::{Filter, Note, Pos, Side, State},
     theme::{ColorChoice, ColorSetting, InterfaceColors, Palette, Swatch},
@@ -163,7 +163,6 @@ pub struct ColorPickerUi {
 pub(crate) struct ColorEdit {
     pub setting: ColorSetting,
     pub choice: ColorChoice,
-    pub keyboard_focus: bool,
 }
 
 struct RangeProjection {
@@ -199,6 +198,9 @@ pub struct Viewer {
     pub(crate) group_tabs: Entity<FileTabStrip>,
     pub(crate) groups: groups::GroupView,
     pub(crate) group_dialog: Option<Rc<GroupDialog>>,
+    pub(crate) group_confirm_focus: FocusHandle,
+    pub(crate) group_cancel_focus: FocusHandle,
+    pub(crate) popup_keys: PopupKeys,
     pub ui: Inputs,
     pub field_edits: HashMap<EntityId, crate::edit_menu::FieldEdits>,
     pub page: Page,
@@ -210,7 +212,9 @@ pub struct Viewer {
     pub(crate) server_notices: server_notices::ServerNotices,
     pub(crate) toasts: server_notices::Toasts,
     pub(crate) launcher: crate::launcher::Launcher,
-    pub(crate) editor_warning: Option<(crate::editor::Mismatch, usize)>,
+    pub(crate) editor_warning: Option<(PathBuf, usize)>,
+    pub(crate) editor_confirm_focus: FocusHandle,
+    pub(crate) editor_cancel_focus: FocusHandle,
     pub(crate) editor_request: usize,
     pub(crate) language_servers:
         HashMap<crate::lsp::LanguageAdapter, Entity<crate::lsp::install::Installation>>,
@@ -220,15 +224,16 @@ pub struct Viewer {
     pub(crate) counts_anchor: Rc<Cell<Bounds<Pixels>>>,
     pub color_pickers: [ColorPickerUi; 2],
     pub sidebar_slide: Slide,
-    pub(crate) sidebar_icon: crate::motion::IconMotion,
-    pub(crate) fold_icon: crate::motion::IconMotion,
-    pub animation_switches: [Slide; 3],
-    pub signs_slide: Slide,
-    pub whitespace_slide: Slide,
+    pub(crate) sidebar_icon: IconMotion,
+    pub(crate) fold_icon: IconMotion,
+    pub(crate) layout_slide: Slide,
+    pub(crate) animation_switches: [SwitchMotion; 3],
+    pub(crate) signs_slide: SwitchMotion,
+    pub(crate) whitespace_slide: SwitchMotion,
     pub find_open: bool,
     pub diff_menu: Option<crate::interface::context_ui::DiffMenu>,
-    pub folder_counts_slide: Slide,
-    pub recent_tabs_slide: Slide,
+    pub(crate) folder_counts_slide: SwitchMotion,
+    pub(crate) recent_tabs_slide: SwitchMotion,
     pub sidebar_focus: FocusHandle,
     pub(crate) tree_focus: FocusHandle,
     pub notes_scroll: ScrollHandle,
@@ -244,8 +249,8 @@ pub struct Viewer {
     pub filter_scroll: ScrollHandle,
     pub(crate) filter_switch_focus: [FocusHandle; crate::store::PRESETS.len() + 1],
     pub tree_edge: crate::motion::ScrollEdge,
-    pub reviewed_slide: Slide,
-    pub preset_slides: [Slide; crate::store::PRESETS.len()],
+    pub(crate) reviewed_slide: SwitchMotion,
+    pub(crate) preset_slides: [SwitchMotion; crate::store::PRESETS.len()],
     pub settings_edge: crate::motion::ScrollEdge,
     pub notes_edge: crate::motion::ScrollEdge,
     pub choices: crate::motion::ChoiceMotion,
@@ -309,6 +314,8 @@ pub struct Viewer {
     #[cfg(test)]
     pub(crate) comparison_gate: Option<async_channel::Receiver<()>>,
     #[cfg(test)]
+    pub(crate) listing_gate: Option<async_channel::Receiver<()>>,
+    #[cfg(test)]
     pub(crate) picker_gate: Option<async_channel::Receiver<()>>,
     #[cfg(test)]
     pub(crate) discovery_gate: Option<async_channel::Receiver<()>>,
@@ -354,7 +361,6 @@ pub struct Viewer {
     filter_save: Option<Task<()>>,
     pub pending: Option<ComparisonRequest>,
     opened_at: Instant,
-    data_dir: PathBuf,
     saved_repo: PathBuf,
     generation: usize,
     _subscriptions: Vec<Subscription>,
@@ -606,13 +612,13 @@ impl Viewer {
         let file_tabs = cx.new(|cx| FileTabStrip::new(colors, cx));
         subscriptions.push(cx.subscribe_in(&file_tabs, window, Self::on_tab_event));
         let animation_switches = crate::store::Animation::ALL
-            .map(|kind| Slide::switch(*state.animations.preference(kind)));
-        let whitespace_slide = Slide::switch(state.show_whitespace);
-        let signs_slide = Slide::switch(state.show_line_signs);
-        let folder_counts_slide = Slide::switch(state.show_folder_line_counts);
-        let recent_tabs_slide = Slide::switch(state.cycle_recent_tabs);
-        let reviewed_slide = Slide::switch(state.show_reviewed);
-        let preset_slides = state.presets.map(|hidden| Slide::switch(!hidden));
+            .map(|kind| SwitchMotion::new(*state.animations.preference(kind)));
+        let whitespace_slide = SwitchMotion::new(state.show_whitespace);
+        let signs_slide = SwitchMotion::new(state.show_line_signs);
+        let folder_counts_slide = SwitchMotion::new(state.show_folder_line_counts);
+        let recent_tabs_slide = SwitchMotion::new(state.cycle_recent_tabs);
+        let reviewed_slide = SwitchMotion::new(state.show_reviewed);
+        let preset_slides = state.presets.map(|hidden| SwitchMotion::new(!hidden));
         let tools_dir = profile_root.as_ref().unwrap_or(&data_dir);
         let language_servers = crate::lsp::LanguageAdapter::ALL
             .into_iter()
@@ -624,6 +630,7 @@ impl Viewer {
                 (adapter, server)
             })
             .collect();
+        subscriptions.push(Self::observe_keyboard(window, cx));
         subscriptions.push(cx.on_app_quit(|v: &mut Self, _| {
             if v.filter_save.take().is_some() {
                 v.save();
@@ -637,11 +644,14 @@ impl Viewer {
             toasts: Default::default(),
             launcher: crate::launcher::Launcher::installed(),
             editor_warning: None,
+            editor_confirm_focus: cx.focus_handle().tab_stop(true),
+            editor_cancel_focus: cx.focus_handle().tab_stop(true),
             editor_request: 0,
             language_servers,
             definition_jump: None,
             preparing_file: Default::default(),
             previews: Default::default(),
+            layout_slide: Slide::panel(state.split),
             state,
             review: Review::default(),
             files: Default::default(),
@@ -651,6 +661,9 @@ impl Viewer {
             group_tabs,
             groups: Default::default(),
             group_dialog: None,
+            group_confirm_focus: cx.focus_handle().tab_stop(true),
+            group_cancel_focus: cx.focus_handle().tab_stop(true),
+            popup_keys: Default::default(),
             ui,
             field_edits,
             page: Page::Review,
@@ -764,6 +777,8 @@ impl Viewer {
             #[cfg(test)]
             comparison_gate: None,
             #[cfg(test)]
+            listing_gate: None,
+            #[cfg(test)]
             picker_gate: None,
             #[cfg(test)]
             discovery_gate: None,
@@ -809,7 +824,6 @@ impl Viewer {
             filter_save: None,
             pending: None,
             opened_at: Instant::now(),
-            data_dir,
             saved_repo,
             generation: 0,
             _subscriptions: subscriptions,
@@ -830,11 +844,13 @@ impl Viewer {
         this
     }
     pub fn set_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let show_focus = self.colors.show_focus;
         self.colors = Palette::with_colors(
             &self.state.theme,
             ThemeMode::from(window.appearance()).is_dark(),
             self.preview_colors(),
         );
+        self.colors.show_focus = show_focus;
         let p = self.colors;
         Theme::change(
             if p.dark {
@@ -865,6 +881,19 @@ impl Viewer {
         t.selection = rgb(p.text_selection()).into();
         t.popover = rgb(p.bg).into();
         t.popover_foreground = rgb(p.text).into();
+        self.refresh_control_styles(cx);
+    }
+
+    pub(crate) fn set_focus_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.colors.show_focus != visible {
+            self.colors.show_focus = visible;
+            self.refresh_control_styles(cx);
+        }
+    }
+
+    fn refresh_control_styles(&self, cx: &mut Context<Self>) {
+        // Both tab strips are cached views with their own copies of the palette.
+        let p = self.colors;
         self.file_tabs.update(cx, |tabs, cx| tabs.set_colors(p, cx));
         self.group_tabs
             .update(cx, |tabs, cx| tabs.set_colors(p, cx));
@@ -895,7 +924,6 @@ impl Viewer {
     pub(crate) fn toggle_swatches(
         &mut self,
         setting: ColorSetting,
-        event: &ClickEvent,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -911,7 +939,6 @@ impl Viewer {
             self.open_swatches = Some(ColorEdit {
                 setting,
                 choice: self.state.interface_colors[setting],
-                keyboard_focus: event.is_keyboard(),
             });
             let picker = &mut self.color_pickers[setting as usize];
             picker.hue_motion = Default::default();
@@ -934,11 +961,16 @@ impl Viewer {
         if edit.choice != choice {
             let previous = self.picker_swatch(edit.setting, edit.choice);
             let picker = &mut self.color_pickers[edit.setting as usize];
-            picker.motion.select(edit.choice.label(), choice.label());
+            picker.motion.select_at(
+                edit.choice.label(),
+                choice.label(),
+                cx.background_executor().now(),
+            );
             if previous.hue != swatch.hue {
-                picker.hue_motion.select(
+                picker.hue_motion.select_at(
                     &Swatch::hue_label(previous.hue),
                     &Swatch::hue_label(swatch.hue),
+                    cx.background_executor().now(),
                 );
             }
             self.open_swatches = Some(ColorEdit { choice, ..edit });
@@ -959,9 +991,10 @@ impl Viewer {
     pub(crate) fn cancel_swatches(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(edit) = self.open_swatches.take() {
             let picker = &mut self.color_pickers[edit.setting as usize];
-            picker.motion.select(
+            picker.motion.select_at(
                 edit.choice.label(),
                 self.state.interface_colors[edit.setting].label(),
+                cx.background_executor().now(),
             );
             w.focus(&picker.focus);
             self.set_theme(w, cx);
@@ -980,9 +1013,11 @@ impl Viewer {
         if choice == ColorChoice::Theme && *previous != ColorChoice::Theme {
             self.state.preferences.remembered_colors[setting] = *previous;
         }
-        self.color_pickers[setting as usize]
-            .motion
-            .select(previous.label(), choice.label());
+        self.color_pickers[setting as usize].motion.select_at(
+            previous.label(),
+            choice.label(),
+            cx.background_executor().now(),
+        );
         *previous = choice;
         self.set_theme(w, cx);
         self.save();
@@ -1002,13 +1037,14 @@ impl Viewer {
         self.error = message;
     }
 
-    pub(crate) fn success(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.toasts.show(
-            ToastKind::Success,
-            message.into(),
-            ToastOrigin::UserAction,
-            cx.background_executor().now(),
-        );
+    pub(crate) fn path_success(
+        &mut self,
+        message: impl Into<SharedString>,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.toasts
+            .path_success(message.into(), path, cx.background_executor().now());
         cx.notify();
     }
 
@@ -1157,7 +1193,8 @@ impl Viewer {
         if request.trigger != LoadTrigger::Repository {
             self.track_progress(&mut op, token, cx);
         }
-        let refs = self.review.refs.clone();
+        let clock = cx.background_executor().clone();
+        let refs = self.branch_cache.latest_refs(&self.review, clock.now());
         let root = self.state.repo.clone();
         self.pending = Some(request.clone());
         self.error.clear();
@@ -1191,9 +1228,15 @@ impl Viewer {
         let work = cx.background_spawn(async move {
             let current = || op.current();
             let mut request = request;
-            if request.trigger != LoadTrigger::Repository {
-                request.refresh_latest(&op, &root, &refs)?;
-            }
+            let tips = if request.trigger == LoadTrigger::Repository {
+                Vec::new()
+            } else {
+                request.refresh_latest(&op, &root, &refs)?
+            };
+            let fetched = revisions::FetchedTips {
+                tips,
+                at: clock.now(),
+            };
             op.begin_comparison()?;
             let mut review = git::compare_in(
                 &op,
@@ -1239,7 +1282,7 @@ impl Viewer {
                     })
                 })
                 .map(|anchor| anchor.map(&review, &index, current));
-            Ok::<_, anyhow::Error>((review, index, mapped))
+            Ok::<_, anyhow::Error>((review, index, mapped, fetched))
         });
         let loading = self.storage.loading();
         cx.spawn(async move |this, cx| {
@@ -1257,7 +1300,7 @@ impl Viewer {
                     this.clear_progress();
                 }
                 match result {
-                    Ok((review, index, mapped)) => {
+                    Ok((review, index, mapped, fetched)) => {
                         let preserve = refresh
                             && review.root == this.review.root
                             && review.head == this.review.head
@@ -1284,6 +1327,7 @@ impl Viewer {
                             this.session = None;
                             this.install_comparison(review, mapped, cx);
                         }
+                        this.branch_cache.record_fetch(fetched);
                     }
                     Err(e) => {
                         if this.incoming.take().is_some() {
@@ -1314,9 +1358,7 @@ impl Viewer {
         mapped: Option<refresh::MappedRefresh>,
         cx: &mut Context<Self>,
     ) {
-        if self.review.root != review.root {
-            self.branch_cache = Default::default();
-        }
+        self.branch_cache.set_repo(&review.root);
         self.workspace.reset(self.mode());
         let same_branches = self.same_branches(&review);
         let mapped = mapped.filter(|_| self.review.root == review.root);
@@ -1521,7 +1563,8 @@ impl Viewer {
     }
     pub fn toggle_whitespace(&mut self, cx: &mut Context<Self>) {
         self.state.show_whitespace = !self.state.show_whitespace;
-        self.whitespace_slide.set(self.state.show_whitespace);
+        self.whitespace_slide
+            .set_at(self.state.show_whitespace, cx.background_executor().now());
         self.refilter(cx);
         self.save();
     }
@@ -2071,6 +2114,12 @@ impl Viewer {
         self.rebuild_file(i)
     }
     pub fn switch_layout(&mut self, split: bool, cx: &mut Context<Self>) {
+        if self.state.animations.workspace {
+            self.layout_slide
+                .set_at(split, cx.background_executor().now());
+        } else {
+            self.layout_slide = Slide::panel(split);
+        }
         self.state.split = split;
         self.rebuild();
         self.save();
@@ -2164,8 +2213,11 @@ impl Viewer {
         font: crate::fonts::InterfaceFont,
         cx: &mut Context<Self>,
     ) {
-        self.choices
-            .select(self.state.interface_font.label(), font.label());
+        self.choices.select_at(
+            self.state.interface_font.label(),
+            font.label(),
+            cx.background_executor().now(),
+        );
         self.state.interface_font = font;
         Theme::global_mut(cx).font_family = font.family().into();
         self.reveal_active_tab(cx);
@@ -2174,7 +2226,8 @@ impl Viewer {
         cx.notify();
     }
     pub fn select_font(&mut self, name: &'static str, cx: &mut Context<Self>) {
-        self.choices.select(&self.state.code_font, name);
+        self.choices
+            .select_at(&self.state.code_font, name, cx.background_executor().now());
         self.state.code_font = name.into();
         gpui_component::Theme::global_mut(cx).mono_font_family = name.into();
         self.reveal_active_tab(cx);
@@ -2186,10 +2239,13 @@ impl Viewer {
         use crate::store::Animation;
         let enabled = self.state.animations.preference(kind);
         *enabled = !*enabled;
-        self.animation_switches[kind as usize].set(*enabled);
+        self.animation_switches[kind as usize].set_at(*enabled, cx.background_executor().now());
         if !*enabled {
             match kind {
-                Animation::Workspace => self.workspace.reset(self.mode()),
+                Animation::Workspace => {
+                    self.workspace.reset(self.mode());
+                    self.layout_slide.finish();
+                }
                 Animation::Floating => self.find_slide.finish(),
                 Animation::Side => {
                     self.sidebar_slide.finish();
@@ -2513,16 +2569,18 @@ impl Viewer {
             &self.focus
         });
     }
-    fn discard_note_draft(&mut self, cx: &mut Context<Self>) {
+    fn discard_note_draft(&mut self) {
         self.note_revision += 1;
         self.draft = None;
-        if self.inline_draft.take().is_some() {
-            self.rebuild_notes(cx);
-        }
+        self.inline_draft = None;
     }
     pub fn cancel_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.focus_after_note_edit(w);
-        self.discard_note_draft(cx);
+        let inline = self.inline_draft.is_some();
+        self.discard_note_draft();
+        if inline {
+            self.rebuild_notes(cx);
+        }
         cx.notify();
     }
     pub fn resolve_note(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -2623,23 +2681,20 @@ impl Viewer {
         };
         let selected = self.selection.map(|(p, _)| p).filter(|p| p.file == fi);
         let line = selected
-            .and_then(|p| p.side.number(f.lines.get(p.line)?))
+            .and_then(|p| f.source_line_at(p.line, self.projection(fi)))
             .unwrap_or(1);
-        let target = crate::editor::EditorTarget::from_review(
-            &self.review,
-            f,
-            selected.is_some_and(|p| p.side == Side::Base),
-            line,
-        );
-        self.open_target(target, cx);
+        if let Some(target) = crate::editor::EditorTarget::from_review(&self.review, f, line) {
+            self.open_target(target, cx);
+        }
     }
     pub fn open_note_file(&mut self, index: usize, cx: &mut Context<Self>) {
-        let target = crate::editor::EditorTarget::from_note(
+        if let Some(target) = crate::editor::EditorTarget::from_note(
             &self.review,
             &self.state.notes[index],
             self.anchors[index],
-        );
-        self.open_target(target, cx);
+        ) {
+            self.open_target(target, cx);
+        }
     }
     pub(crate) fn open_target(
         &mut self,
@@ -2649,9 +2704,8 @@ impl Viewer {
         self.editor_request += 1;
         self.editor_warning = None;
         let id = self.editor_request;
-        let data_dir = self.data_dir.clone();
         let line = target.line;
-        let pending = cx.background_spawn(async move { target.destination(&data_dir) });
+        let pending = cx.background_spawn(async move { target.destination() });
         cx.spawn(async move |this, cx| {
             let result = pending.await;
             let _ = this.update(cx, |v, cx| {
@@ -2660,12 +2714,10 @@ impl Viewer {
                 }
                 match result {
                     Ok(crate::editor::Destination::Open(path)) => v.open_path(path, line, cx),
-                    Ok(crate::editor::Destination::Choose(choice)) => {
-                        v.editor_warning = Some((choice, line))
+                    Ok(crate::editor::Destination::ConfirmLocal(path)) => {
+                        v.editor_warning = Some((path, line))
                     }
-                    Err(e) => {
-                        v.action_error(format!("Could not locate the reviewed file: {e:#}"), cx)
-                    }
+                    Err(e) => v.action_error(format!("{e:#}"), cx),
                 }
                 cx.notify();
             });
@@ -2673,32 +2725,20 @@ impl Viewer {
         .detach();
     }
 
-    pub(crate) fn open_editor_choice(
-        &mut self,
-        request: usize,
-        snapshot: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn confirm_local_copy(&mut self, request: usize, cx: &mut Context<Self>) {
         if self.editor_request == request
-            && let Some((choice, line)) = self.editor_warning.take()
+            && let Some((path, line)) = self.editor_warning.take()
         {
-            self.open_path(
-                if snapshot {
-                    choice.snapshot
-                } else {
-                    choice.local
-                },
-                line,
-                cx,
-            );
+            self.open_path(path, line, cx);
         }
     }
 
     fn open_path(&mut self, path: PathBuf, line: usize, cx: &mut Context<Self>) {
         let label = self.state.editor.clone();
+        let request = self.editor_request;
         let file = crate::editor::OpenFile {
             editor: label.clone(),
-            path,
+            path: path.clone(),
             line,
         };
         let pending = cx.background_spawn(async move { crate::editor::open(file) });
@@ -2706,7 +2746,8 @@ impl Viewer {
             let result = pending.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(()) => this.success(format!("Opened in {label}"), cx),
+                    _ if request != this.editor_request => return,
+                    Ok(()) => this.path_success(format!("Opened in {label}"), path, cx),
                     Err(e) => this.action_error(format!("Open in {label}: {e:#}"), cx),
                 }
                 cx.notify();

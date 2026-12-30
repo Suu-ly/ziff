@@ -1350,18 +1350,79 @@ fn restart_requires_a_saved_review_and_no_open_note(cx: &mut gpui::TestAppContex
     });
 }
 
-#[test]
-fn deleted_file_note_opens_the_original_snapshot_after_restore() {
+#[gpui::test]
+fn deleted_files_block_editor_requests_from_headers_and_notes(cx: &mut gpui::TestAppContext) {
     let repo = repository();
     let root = repo.path();
     let path = root.join("removed.txt");
     fs::write(&path, "original\n").unwrap();
     commit(root, "base");
     run(root, &["switch", "-qc", "topic"]);
+    fs::write(&path, "changed\n").unwrap();
+    commit(root, "edit");
+    let prior = git::compare(root, "topic", "main").unwrap();
+    let start = Pos {
+        file: 0,
+        side: Side::Source,
+        line: prior.files[0]
+            .lines
+            .iter()
+            .position(|line| line.new == Some(1))
+            .unwrap(),
+        byte: 0,
+    };
+    let mut older = Note::from_range(&prior, start, Pos { byte: 3, ..start }).unwrap();
+    older.resolved = true;
+    fs::remove_file(&path).unwrap();
+    commit(root, "delete");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.state.editor = "Test".into();
+            v.state.notes = vec![Note::for_file(&v.review, 0), older];
+            v.anchors();
+            assert!(v.anchors[0].is_some() && v.anchors[1].is_none());
+            v.rebuild();
+            v.open_panel(Page::Notes, w, cx);
+            v.panel_slide.finish();
+            v.resolved_slide.set_animated(true, false);
+
+            let before = v.editor_request;
+            v.open_file(0, cx);
+            v.open_note_file(0, cx);
+            v.open_note_file(1, cx);
+            assert_eq!(v.editor_request, before);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("panel-note-actions-0").is_some());
+    assert!(cx.debug_bounds("panel-note-actions-1").is_some());
+    assert!(cx.debug_bounds("Open in Test").is_none());
+}
+
+#[test]
+fn deleted_file_note_opens_the_local_file_after_restore() {
+    let repo = repository();
+    let root = repo.path();
+    let path = root.join("removed.txt");
+    fs::write(&path, "original\n").unwrap();
+    fs::create_dir(root.join("other")).unwrap();
+    fs::write(root.join("other/removed.txt"), "sibling\n").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "topic"]);
     fs::remove_file(&path).unwrap();
     commit(root, "delete");
     let review = git::compare(root, "topic", "main").unwrap();
     let note = Note::for_file(&review, 0);
+    let sibling = Note {
+        path: "other/removed.txt".into(),
+        ..note.clone()
+    };
+    let target = crate::editor::EditorTarget::from_note(&review, &sibling, None).unwrap();
+    assert_eq!(
+        fs::read_to_string(target.resolve().unwrap()).unwrap(),
+        "sibling\n"
+    );
 
     run(root, &["restore", "--source=main", "--", "removed.txt"]);
     commit(root, "restore");
@@ -1369,11 +1430,12 @@ fn deleted_file_note_opens_the_original_snapshot_after_restore() {
     let anchor = note.locate(&updated);
     assert!(anchor.is_none());
     fs::write(&path, "local edits\n").unwrap();
-    let target = crate::editor::EditorTarget::from_note(&updated, &note, anchor);
-    let data = tempfile::tempdir().unwrap();
+    let target = crate::editor::EditorTarget::from_note(&updated, &note, anchor).unwrap();
     assert_eq!(target.line, 1);
-    let snapshot = target.resolve(data.path()).unwrap();
-    assert_eq!(fs::read_to_string(snapshot).unwrap(), "original\n");
+    assert_eq!(
+        fs::read_to_string(target.resolve().unwrap()).unwrap(),
+        "local edits\n"
+    );
     assert_eq!(note.side, Side::Base);
     assert_eq!(note.rev, review.base);
 }

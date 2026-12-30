@@ -10,16 +10,24 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 enum Prepared {
-    Local(Box<Review>, Arc<Index>),
+    Local(Box<Review>, Arc<Index>, revisions::FetchedTips),
     External(external::Step, SessionChange),
 }
 
-fn prepare(
-    request: Intent,
-    directory: &Path,
-    provider: Option<&dyn ReviewProvider>,
-    op: &Operation,
-) -> Result<Prepared> {
+struct Preparation<'a> {
+    directory: &'a Path,
+    provider: Option<&'a dyn ReviewProvider>,
+    op: &'a Operation,
+    clock: &'a BackgroundExecutor,
+}
+
+fn prepare(request: Intent, context: Preparation<'_>) -> Result<Prepared> {
+    let Preparation {
+        directory,
+        provider,
+        op,
+        clock,
+    } = context;
     match request {
         Intent::Compare {
             direct,
@@ -28,7 +36,7 @@ fn prepare(
             source_rev,
             target_rev,
         } => {
-            if source_rev.is_none() || target_rev.is_none() {
+            let tips = if source_rev.is_none() || target_rev.is_none() {
                 let (refs, default) = git::branches(op, directory)?;
                 let target = if target.is_empty() {
                     default.as_ref().map_or(source.as_str(), |d| &d.name)
@@ -39,8 +47,14 @@ fn prepare(
                     .into_iter()
                     .filter(|(_, pin)| pin.is_none())
                     .filter_map(|(name, _)| git::Branch::tracking_ref(&refs, name));
-                op.fetch_latest(directory, latest)?;
-            }
+                op.fetch_latest(directory, latest)?
+            } else {
+                Vec::new()
+            };
+            let fetched = revisions::FetchedTips {
+                tips,
+                at: clock.now(),
+            };
             op.begin_comparison()?;
             let mut review = git::compare_in(
                 op,
@@ -62,7 +76,7 @@ fn prepare(
             op.report("Indexing changes…");
             let index = Index::prepare(&mut review.files, || op.current())
                 .context("Comparison timed out")?;
-            Ok(Prepared::Local(Box::new(review), Arc::new(index)))
+            Ok(Prepared::Local(Box::new(review), Arc::new(index), fetched))
         }
         Intent::OpenReview { link, selection } => {
             let provider = provider.context("Review extension unavailable")?;
@@ -325,8 +339,17 @@ impl Viewer {
                 self.track_progress(&mut op, token.clone(), cx);
                 cx.notify();
                 let worker = op.clone();
+                let clock = cx.background_executor().clone();
                 let task = cx.background_spawn(async move {
-                    prepare(open, &directory, provider.as_deref(), &worker)
+                    prepare(
+                        open,
+                        Preparation {
+                            directory: &directory,
+                            provider: provider.as_deref(),
+                            op: &worker,
+                            clock: &clock,
+                        },
+                    )
                 });
                 let loading = self.storage.loading();
                 cx.spawn(async move |this, cx| {
@@ -374,7 +397,7 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> Value {
         match prepared {
-            Prepared::Local(review, index) => {
+            Prepared::Local(review, index, fetched) => {
                 self.dismiss_picker(w, cx);
                 self.switch_view(false, w, cx);
                 if self.page != Page::Review {
@@ -386,6 +409,7 @@ impl Viewer {
                 let old = std::mem::replace(&mut self.search_index, index);
                 cx.background_spawn(async move { drop(old) }).detach();
                 self.install_comparison(*review, None, cx);
+                self.branch_cache.record_fetch(fetched);
             }
             Prepared::External(step, session) => {
                 if session == SessionChange::SignedIn

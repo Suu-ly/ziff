@@ -101,9 +101,8 @@ fn picker_focus_styles_follow_tab_navigation_and_clear_on_drag(cx: &mut gpui::Te
     let (_data, view, cx) = open_view(&repo, cx);
     show_settings(&view, cx);
     open_accent(cx);
-    let keyboard_focus = |cx: &mut VisualTestContext| {
-        cx.update(|_, cx| view.read(cx).open_swatches.unwrap().keyboard_focus)
-    };
+    let keyboard_focus =
+        |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).colors.show_focus);
     assert!(!keyboard_focus(cx));
     click(cx, "Lightness slider");
     assert!(!keyboard_focus(cx));
@@ -128,6 +127,32 @@ fn picker_focus_styles_follow_tab_navigation_and_clear_on_drag(cx: &mut gpui::Te
     assert!(keyboard_focus(cx));
     click(cx, "Hue 36°");
     assert!(!keyboard_focus(cx));
+}
+
+#[gpui::test]
+fn hue_ticks_follow_swatches_without_restarting_on_repeat_clicks(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    show_settings(&view, cx);
+    open_accent(cx);
+    let started = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let picker = &view.read(cx).color_pickers[Accent as usize];
+            picker
+                .hue_motion
+                .frame("Hue 72°", true, cx.background_executor().now())
+                .tick_started
+        })
+    };
+    assert!(started(cx).is_none());
+    click(cx, "Hue 36°");
+    click(cx, "Hue 72°");
+    let start = started(cx).unwrap();
+    advance_animation(cx, 150);
+    click(cx, "Hue 72°");
+    assert_eq!(started(cx), Some(start));
+    advance_animation(cx, 150);
+    assert!(started(cx).is_none());
 }
 
 #[gpui::test]

@@ -93,8 +93,20 @@ fn cli_latest_fetches_the_implicit_default_and_preserves_pins(cx: &mut gpui::Tes
 
     let implicit = compare(cx, "", None);
     assert_eq!(implicit["target"]["commit"], tip, "{implicit}");
+    run(origin, &["commit", "--allow-empty", "-qm", "newer default"]);
+    interactions::choose_branch(
+        &view,
+        cx,
+        crate::navigation::RefSide::Source,
+        "remote-topic",
+    );
+    assert_eq!(revision_id(root, "origin/main"), tip);
     let explicit = compare(cx, "origin/main", None);
-    assert_eq!(explicit["target"], implicit["target"], "{explicit}");
+    assert_eq!(
+        explicit["target"]["commit"],
+        revision_id(origin, "main"),
+        "{explicit}"
+    );
 }
 
 #[gpui::test]

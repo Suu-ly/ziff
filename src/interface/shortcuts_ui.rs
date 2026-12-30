@@ -94,9 +94,10 @@ impl Viewer {
         cx: &Context<Self>,
     ) -> Div {
         const ROW_GROUP: &str = "shortcut-row";
-        let focused = panel.rows[i].is_focused(w);
+        let focused = self.colors.show_focus && panel.rows[i].is_focused(w);
         // Clear is the row's only focusable child.
-        let clear_focused = !focused && panel.rows[i].contains_focused(w, cx);
+        let clear_focused =
+            self.colors.show_focus && !focused && panel.rows[i].contains_focused(w, cx);
         let recording = panel.capture == Some(cmd);
         let selected = focused || recording;
         let p = self.colors.for_dialog().for_row(selected);
@@ -132,7 +133,7 @@ impl Viewer {
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .focus(move |s| s.bg(rgb(p.tint)))
+                    .when(clear_focused, |s| s.bg(rgb(p.tint)))
                     // A recording row already has the focused hover tint.
                     .hover(hover_style::control(clear_focused && !selected, p))
                     .on_click(cx.listener(move |v, _, _, cx| {

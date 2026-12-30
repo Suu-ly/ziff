@@ -118,10 +118,7 @@ impl FileTabStrip {
         self.activation = groups.version;
         self.tabs.clear();
         if groups.visible() {
-            let headers =
-                std::iter::once((crate::groups::UNASSIGNED, crate::groups::UNASSIGNED_NAME))
-                    .chain(groups.data.named.iter().map(|g| (g.id, g.name.as_str())));
-            self.tabs.extend(headers.map(|(id, name)| TabHeader {
+            self.tabs.extend(groups.tabs().map(|(id, name)| TabHeader {
                 id: TabId(id),
                 name: name.to_owned().into(),
                 hint: name.to_owned().into(),
@@ -269,7 +266,7 @@ impl FileTabStrip {
         let hint = tab.hint.clone();
         let p = self.colors;
         let focused = tab.focus.contains_focused(w, cx);
-        let outline = if tab.focus.is_focused(w) {
+        let outline = if p.show_focus && tab.focus.is_focused(w) {
             p.focus_ring()
         } else {
             p.sidebar_border

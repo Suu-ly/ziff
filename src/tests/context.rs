@@ -30,6 +30,252 @@ fn copy_path(cx: &mut VisualTestContext) -> String {
 }
 
 #[gpui::test]
+fn sticky_header_folds_a_root_file_without_copying(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into()));
+        view.update(cx, |v, cx| {
+            v.scroll.scroll_to(ListOffset {
+                item_ix: 5,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let header = cx.debug_bounds("sticky-0").unwrap();
+    let check = cx.debug_bounds("review-file-0").unwrap();
+    let blank = point(check.left() - px(2.), header.center().y);
+    assert!(cx.debug_bounds("directory-path-0").is_none());
+    cx.simulate_click(blank, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "keep");
+        let v = view.read(cx);
+        assert!(v.collapsed.contains(&0) && v.reviewed.is_empty());
+    });
+    let name = cx.debug_bounds("file-name-0").unwrap();
+    cx.simulate_click(name.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).collapsed.is_empty()));
+    assert!(cx.debug_bounds("Success text").is_none());
+    menu(cx, "file-name-0", MouseButton::Right);
+    assert_eq!(copy_path(cx), "file00.txt");
+}
+
+#[gpui::test]
+fn diff_header_folds_on_either_rename_path_without_copying(cx: &mut gpui::TestAppContext) {
+    let repo = repository();
+    let root = repo.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/old.txt"), "unchanged").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "feature"]);
+    run(root, &["mv", "src/old.txt", "src/new.txt"]);
+    commit(root, "rename");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into())));
+    for id in [
+        "file-name-0",
+        "old-path-0",
+        "new-path-0",
+        "file-status-0",
+        "rename-arrow-0",
+    ] {
+        let collapsed = cx.update(|_, cx| view.read(cx).collapsed.contains(&0));
+        let bounds = cx.debug_bounds(id).unwrap();
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_ne!(view.read(cx).collapsed.contains(&0), collapsed, "{id}");
+            assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "keep");
+        });
+    }
+    assert!(cx.debug_bounds("Success text").is_none());
+}
+
+#[gpui::test]
+fn diff_header_folds_on_directory_labels_and_keeps_context_menu_copy(
+    cx: &mut gpui::TestAppContext,
+) {
+    let repo = repository();
+    let root = repo.path();
+    fs::write(root.join("base"), "base").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "feature"]);
+    let directory = "nested-directory-".repeat(5);
+    let path = format!("{directory}/test.txt");
+    fs::create_dir(root.join(directory)).unwrap();
+    fs::write(root.join(&path), "new").unwrap();
+    commit(root, "nested");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let label = cx.debug_bounds("directory-path-0").unwrap();
+    let blank = point(label.right() + px(2.), label.center().y);
+    assert!(blank.x < cx.debug_bounds("review-file-0").unwrap().left());
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into())));
+    for position in [blank, label.center()] {
+        cx.simulate_click(position, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).collapsed.contains(&0), position == blank);
+            assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "keep");
+        });
+    }
+    cx.simulate_resize(gpui::size(px(650.), px(550.)));
+    cx.run_until_parked();
+    let short = cx.debug_bounds("directory-path-0").unwrap();
+    assert!(short.size.width < label.size.width && short.size.width > px(0.));
+    cx.simulate_click(short.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(view.read(cx).collapsed.contains(&0));
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "keep");
+    });
+    assert!(cx.debug_bounds("Success text").is_none());
+    menu(cx, "directory-path-0", MouseButton::Right);
+    assert_eq!(copy_path(cx), path);
+    assert!(cx.debug_bounds("Success text").is_some());
+}
+
+#[gpui::test]
+fn folders_and_file_header_copy_repository_paths(cx: &mut gpui::TestAppContext) {
+    let repo = repository();
+    let root = repo.path();
+    fs::write(root.join("base"), "base").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "topic"]);
+    fs::create_dir_all(root.join("src/nested")).unwrap();
+    fs::write(root.join("src/a.txt"), "a").unwrap();
+    let path = format!("src/nested/{}.txt", "very-long-name".repeat(10));
+    fs::write(root.join(&path), "b").unwrap();
+    commit(root, "nested files");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let clipboard = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap())
+    };
+
+    menu(cx, "folder-src/nested", MouseButton::Right);
+    assert!(cx.debug_bounds("Context Open in Editor").is_none());
+    assert!(cx.debug_bounds("Context Add to group").is_some());
+    let copy = cx.debug_bounds("Context Copy File Path").unwrap();
+    cx.simulate_click(copy.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx), "src/nested");
+    assert!(cx.debug_bounds("Success text").is_some());
+
+    change_view(cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.open_snapshot_file(Path::new(&path), OpenMode::Permanent, cx);
+        })
+    });
+    cx.run_until_parked();
+    menu(cx, "folder-src", MouseButton::Left);
+    assert!(cx.debug_bounds("Context Open in Editor").is_none());
+    // With only Copy File Path available, Down wraps to the same action.
+    assert_eq!(copy_path(cx), "src");
+    let folder = cx.update(|_, cx| view.read(cx).toasts.ids());
+    assert_eq!(folder.len(), 1);
+
+    let header = cx.debug_bounds("File header").unwrap();
+    cx.simulate_click(header.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx), path);
+    assert!(cx.debug_bounds("Success text").is_some());
+    let original = cx.update(|_, cx| view.read(cx).toasts.ids());
+    assert_eq!(original.len(), 1);
+    assert_ne!(original, folder);
+    advance_animation(cx, 300);
+    menu(cx, "File header", MouseButton::Right);
+    assert_eq!(copy_path(cx), path);
+    advance_animation(cx, 54);
+    assert_eq!(toast_flashes(&view, cx), [(original[0], 1.)]);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.open_snapshot_file(Path::new("src/a.txt"), OpenMode::Permanent, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_click(header.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx), "src/a.txt");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let toasts = v.review_toasts(cx);
+            assert_eq!(toasts.len(), 1);
+            assert_ne!(toasts[0].id, original[0]);
+            assert_eq!(toasts[0].message, "File path copied");
+            assert!(toasts[0].flash.is_none());
+        })
+    });
+}
+
+#[gpui::test]
+fn dragging_off_the_editor_button_does_not_copy_the_file_path(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    change_view(cx);
+    let file = cx.debug_bounds("tracked-0").unwrap().center();
+    cx.simulate_click(file, Modifiers::default());
+    cx.run_until_parked();
+
+    let editor = cx.debug_bounds("Open source file").unwrap().center();
+    let header = cx.debug_bounds("File header").unwrap().center();
+    let request = cx.update(|_, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into()));
+        view.read(cx).editor_request
+    });
+    cx.simulate_mouse_down(editor, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(header, Some(MouseButton::Left), Modifiers::default());
+    cx.simulate_mouse_up(header, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(view.read(cx).editor_request, request);
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "keep");
+    });
+
+    cx.simulate_click(header, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+        "file00.txt"
+    );
+}
+
+#[gpui::test]
+fn submodule_header_allows_copying_but_has_no_editor_action(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let root = repo.path();
+    let oid = revision_id(root, "HEAD");
+    run(
+        root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{oid},submodule"),
+        ],
+    );
+    run(root, &["commit", "-qm", "Add gitlink"]);
+    let (_data, view, cx) = open_view(&repo, cx);
+    change_view(cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.open_snapshot_file(Path::new("submodule"), OpenMode::Permanent, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| matches!(
+        view.read(cx).files.tab().unwrap().document,
+        Some(crate::snapshot::Document::Message(_))
+    )));
+    menu(cx, "File header", MouseButton::Right);
+    assert!(cx.debug_bounds("Context Open in Editor").is_none());
+    assert_eq!(copy_path(cx), "submodule");
+}
+
+#[gpui::test]
 fn short_documents_and_file_tree_keep_the_preview_and_selection(cx: &mut gpui::TestAppContext) {
     let repo = repository();
     let root = repo.path();
@@ -54,16 +300,16 @@ fn short_documents_and_file_tree_keep_the_preview_and_selection(cx: &mut gpui::T
     let below = blank(cx);
     secondary_click(cx, below, MouseButton::Right);
     assert!(cx.debug_bounds("Context Open in File View").is_none());
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).diff_menu.as_ref().unwrap().target.line),
-        2
-    );
+    let target_line = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let menu = view.read(cx).diff_menu.as_ref().unwrap();
+            menu.target.editor.as_ref().unwrap().line
+        })
+    };
+    assert_eq!(target_line(cx), 2);
     assert_eq!(copy_path(cx), "a.txt");
     menu(cx, "code-0-0-source", MouseButton::Left);
-    assert_eq!(
-        cx.update(|_, cx| view.read(cx).diff_menu.as_ref().unwrap().target.line),
-        1
-    );
+    assert_eq!(target_line(cx), 1);
     cx.simulate_keystrokes("escape cmd-a");
     cx.run_until_parked();
     let tab = cx.update(|_, cx| view.read(cx).files.preview_tab.unwrap());
@@ -74,6 +320,13 @@ fn short_documents_and_file_tree_keep_the_preview_and_selection(cx: &mut gpui::T
         "first\nlast"
     );
     for button in [MouseButton::Right, MouseButton::Left] {
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into())));
+        menu(cx, "File header", button);
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+            "keep"
+        );
+        assert_eq!(copy_path(cx), "a.txt");
         menu(cx, "tracked-1", button);
         assert_eq!(copy_path(cx), "empty.txt");
         cx.update(|_, cx| {
@@ -217,16 +470,16 @@ fn code_and_gutters_open_the_renamed_source_at_the_paired_line(cx: &mut gpui::Te
             }
             cx.update(|_, cx| {
                 let v = view.read(cx);
-                let editor = &v.diff_menu.as_ref().unwrap().target;
-                assert_eq!(editor.line, target);
-                assert_eq!(
-                    editor.path,
-                    Path::new(if side == Side::Base {
-                        "old.txt"
-                    } else {
-                        "new.txt"
-                    })
-                );
+                let editor = v
+                    .diff_menu
+                    .as_ref()
+                    .unwrap()
+                    .target
+                    .editor
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(editor.line, expected);
+                assert_eq!(editor.path, Path::new("new.txt"));
             });
             cx.simulate_keystrokes("down down enter");
             advance_animation(cx, WORKSPACE_MS);
@@ -251,10 +504,54 @@ fn code_and_gutters_open_the_renamed_source_at_the_paired_line(cx: &mut gpui::Te
             );
         }
     }
+    // A differing checkout lets us inspect the path and line before launching an editor.
+    run(root, &["switch", "-q", "main"]);
+    fs::write(root.join("new.txt"), "local version\n").unwrap();
+    let expected = (root.join("new.txt").canonicalize().unwrap(), 130);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.state.editor = "Test".into();
+            let line = v.review.files[0]
+                .lines
+                .iter()
+                .position(|l| l.old == Some(100))
+                .unwrap();
+            let start = Pos {
+                file: 0,
+                side: Side::Base,
+                line,
+                byte: 0,
+            };
+            let end = Pos { byte: 1, ..start };
+            v.selection = Some((start, end));
+            let note = Note::from_range(&v.review, start, end).unwrap();
+            let outdated = crate::editor::EditorTarget::from_note(&v.review, &note, None).unwrap();
+            assert_eq!(outdated.path, Path::new("new.txt"));
+            assert_eq!(outdated.line, 1);
+            v.state.notes = vec![note];
+            v.anchors();
+            v.open_file(0, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).editor_warning.clone()),
+        Some(expected.clone())
+    );
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.open_note_file(0, cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).editor_warning.clone()),
+        Some(expected)
+    );
+    cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).editor_warning.is_none()));
 }
 
 #[gpui::test]
-fn tree_menu_opens_images_and_binary_files_but_uses_the_base_for_deletions(
+fn tree_menu_opens_images_and_binary_files_but_only_copies_deleted_paths(
     cx: &mut gpui::TestAppContext,
 ) {
     let repo = repository();
@@ -266,20 +563,31 @@ fn tree_menu_opens_images_and_binary_files_but_uses_the_base_for_deletions(
     fs::write(root.join("binary.bin"), b"\0\x01").unwrap();
     fs::write(root.join("image.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="60"><circle cx="25" cy="30" r="20"/></svg>"#).unwrap();
     commit(root, "change files");
-    let (data, view, cx) = open_view(&repo, cx);
-    menu(cx, "sidebar-0", MouseButton::Right);
-    assert!(cx.debug_bounds("Context Open in File View").is_none());
-    let deleted = cx.update(|_, cx| {
-        view.read(cx)
-            .diff_menu
-            .as_ref()
-            .unwrap()
-            .target
-            .resolve(data.path())
-            .unwrap()
-    });
-    assert_eq!(fs::read_to_string(deleted).unwrap(), "deleted");
-    assert_eq!(copy_path(cx), "a.txt");
+    let (_data, view, cx) = open_view(&repo, cx);
+    assert!(cx.debug_bounds("open-file-0").is_none());
+    assert!(cx.debug_bounds("add-file-note-0").is_some());
+    for id in [
+        "sidebar-0",
+        "card-title-0",
+        "gutter-0-base-1",
+        "code-0-0-base",
+    ] {
+        menu(cx, id, MouseButton::Right);
+        assert!(cx.debug_bounds("Context Open in File View").is_none());
+        assert!(cx.debug_bounds("Context Open in Editor").is_none());
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+            "a.txt"
+        );
+    }
+    let code = cx.debug_bounds("code-0-0-base").unwrap().center();
+    interactions::click_count(cx, code, 3);
+    secondary_click(cx, code, MouseButton::Right);
+    for action in ["Context Find", "Context Add Note", "Context Copy"] {
+        assert!(cx.debug_bounds(action).is_some(), "{action}");
+    }
+    cx.simulate_keystrokes("escape");
     for (id, path) in [("sidebar-1", "binary.bin"), ("sidebar-2", "image.svg")] {
         menu(cx, id, MouseButton::Right);
         cx.simulate_keystrokes("down down enter");
@@ -297,6 +605,9 @@ fn tree_menu_opens_images_and_binary_files_but_uses_the_base_for_deletions(
                 assert!(tab.preview().is_some());
             }
         });
+        menu(cx, "File header", MouseButton::Right);
+        assert!(cx.debug_bounds("Context Open in Editor").is_some());
+        assert_eq!(copy_path(cx), path);
         change_view(cx);
     }
 }

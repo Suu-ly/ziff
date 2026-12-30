@@ -279,6 +279,7 @@ struct Toast {
     flash: Option<Flash>,
     kind: ToastKind,
     message: SharedString,
+    path: Option<PathBuf>,
     clock: ToastClock,
 }
 
@@ -344,6 +345,15 @@ impl Toasts {
     }
 
     pub(super) fn insert(&mut self, kind: ToastKind, message: SharedString) -> usize {
+        self.insert_with_path(kind, message, None)
+    }
+
+    fn insert_with_path(
+        &mut self,
+        kind: ToastKind,
+        message: SharedString,
+        path: Option<PathBuf>,
+    ) -> usize {
         self.next += 1;
         let clock = ToastClock {
             remaining: kind.duration(),
@@ -355,10 +365,28 @@ impl Toasts {
                 flash: None,
                 kind,
                 message,
+                path,
                 clock,
             },
         );
         self.next
+    }
+
+    pub(super) fn path_success(&mut self, message: SharedString, path: PathBuf, now: Instant) {
+        if let Some((&id, toast)) = self
+            .messages
+            .iter_mut()
+            .find(|(_, t)| t.kind == ToastKind::Success && t.message == message)
+        {
+            if toast.path.as_ref() == Some(&path) {
+                toast.refresh(message, ToastOrigin::UserAction, now);
+                return;
+            }
+            // Remove even an exiting card before the new one enters. Dropping
+            // its clock also cancels the old path's expiry timer.
+            self.messages.remove(&id);
+        }
+        self.insert_with_path(ToastKind::Success, message, Some(path));
     }
 
     // Autosaves have no UI clock. A repeated failure leaves the card alone.

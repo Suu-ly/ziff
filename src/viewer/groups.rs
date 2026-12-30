@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    groups::{Assignment, Groups, Removal, Scope, Subject, UNASSIGNED},
+    groups::{Assignment, Groups, Removal, Scope, Subject, UNASSIGNED, UNASSIGNED_NAME},
     interface::file_tabs::{TabAction, TabEvent},
     shortcuts::FileTabCommand,
 };
@@ -11,9 +11,16 @@ pub(super) enum WriteMode {
     Durable,
 }
 
+enum GroupNavigation {
+    Stay,
+    First,
+    Follow(usize),
+}
+
 #[derive(Default)]
 pub(super) struct GroupFilter {
     owners: Vec<usize>,
+    has_unassigned: bool,
     active: usize,
     pub(super) grouped: bool,
 }
@@ -58,18 +65,52 @@ impl GroupView {
         self.visible() && !self.filter.owners.contains(&self.active())
     }
 
+    pub(crate) fn tabs(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.filter
+            .has_unassigned
+            .then_some((UNASSIGNED, UNASSIGNED_NAME))
+            .into_iter()
+            .chain(self.data.named.iter().map(|g| (g.id, g.name.as_str())))
+    }
+
     fn load_filter(&self, scope: &Scope, data: &Groups, review: &Review) -> GroupFilter {
-        let active =
-            if self.scope.as_ref() == Some(scope) && data.ids().any(|id| id == self.active()) {
-                self.active()
-            } else {
-                UNASSIGNED
-            };
+        let owners = data.membership(review);
+        let has_unassigned = owners.contains(&UNASSIGNED);
+        let active = if self.scope.as_ref() == Some(scope)
+            && data.named.iter().any(|g| g.id == self.active())
+        {
+            self.active()
+        } else if data.named.is_empty() || has_unassigned {
+            UNASSIGNED
+        } else {
+            let occupied: HashSet<_> = owners.iter().copied().collect();
+            data.named
+                .iter()
+                .find(|g| occupied.contains(&g.id))
+                .unwrap_or(&data.named[0])
+                .id
+        };
         GroupFilter {
-            owners: data.membership(review),
+            owners,
+            has_unassigned,
             active,
             grouped: !data.named.is_empty(),
         }
+    }
+
+    // Only compare file indices across edits of the same mounted review.
+    fn assignment_destination(&self, next: &GroupFilter) -> Option<usize> {
+        if self.active() != UNASSIGNED || next.active == UNASSIGNED {
+            return None;
+        }
+        let mut moved = next
+            .owners
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.owner(*i) == UNASSIGNED)
+            .map(|(_, &owner)| owner);
+        let first = moved.next()?;
+        moved.all(|owner| owner == first).then_some(first)
     }
 
     pub(super) fn preview(&self, state: &State, review: &Review) -> GroupFilter {
@@ -91,25 +132,25 @@ impl GroupView {
         }
     }
 
-    fn install(&mut self, scope: Scope, data: Groups, review: &Review) {
+    fn install(&mut self, scope: Scope, data: Groups, filter: GroupFilter) {
         if self.scope.as_ref() != Some(&scope) {
             self.recent.clear();
         }
-        self.filter = self.load_filter(&scope, &data, review);
+        self.filter = filter;
         self.data = data;
         self.scope = Some(scope);
-        let mut missing: HashSet<_> = self.data.ids().collect();
+        let tabs: Vec<_> = self.tabs().map(|(id, _)| id).collect();
+        let mut missing: HashSet<_> = tabs.iter().copied().collect();
         self.recent.retain(|id| missing.remove(id));
         self.recent
-            .extend(self.data.ids().filter(|id| missing.contains(id)));
+            .extend(tabs.into_iter().filter(|id| missing.contains(id)));
         self.visit(self.active());
         self.version += 1;
     }
 
     pub(crate) fn index(&self) -> usize {
-        self.data
-            .ids()
-            .position(|id| id == self.active())
+        self.tabs()
+            .position(|(id, _)| id == self.active())
             .unwrap_or_default()
     }
 }
@@ -145,7 +186,8 @@ impl Viewer {
         if changed {
             self.state.groups.replace(&scope, data.clone());
         }
-        self.groups.install(scope, data, &self.review);
+        let filter = self.groups.load_filter(&scope, &data, &self.review);
+        self.groups.install(scope, data, filter);
         self.sync_group_tabs(cx);
         changed
     }
@@ -185,23 +227,48 @@ impl Viewer {
                 }
             }
         }
-        let old = self.groups.active();
-        self.groups.install(scope, next, &self.review);
+        let mut filter = self.groups.load_filter(&scope, &next, &self.review);
+        let navigation = self.prepare_group_navigation(&mut filter);
+        self.groups.install(scope, next, filter);
         self.sync_group_tabs(cx);
-        self.refresh_group(old != self.groups.active(), cx);
+        self.refresh_group(navigation, cx);
         Ok(())
     }
 
-    fn refresh_group(&mut self, switched: bool, cx: &mut Context<Self>) {
+    fn prepare_group_navigation(&mut self, next: &mut GroupFilter) -> GroupNavigation {
+        if self.groups.active() == next.active {
+            return GroupNavigation::Stay;
+        }
+        if let Some(destination) = self.groups.assignment_destination(next) {
+            next.active = destination;
+            // Check the outgoing group before refiltering can reveal the draft again.
+            if let Some(anchor) = self.visible_inline_draft()
+                && self.shown.binary_search(&anchor.file()).is_err()
+            {
+                self.discard_note_draft();
+            }
+            let current = self
+                .active_file
+                .filter(|i| self.shown.binary_search(i).is_ok());
+            if let Some(file) = current.or_else(|| self.shown.first().copied()) {
+                return GroupNavigation::Follow(file);
+            }
+        }
+        GroupNavigation::First
+    }
+
+    fn refresh_group(&mut self, navigation: GroupNavigation, cx: &mut Context<Self>) {
         let previous = self.active_file;
         self.refilter(cx);
-        if !switched && previous.is_some_and(|i| self.shown.binary_search(&i).is_ok()) {
-            return;
-        }
-        let wanted = if switched {
-            0
-        } else {
-            previous.unwrap_or_default()
+        let wanted = match navigation {
+            GroupNavigation::Stay => {
+                if previous.is_some_and(|i| self.shown.binary_search(&i).is_ok()) {
+                    return;
+                }
+                previous.unwrap_or_default()
+            }
+            GroupNavigation::First => 0,
+            GroupNavigation::Follow(file) => file,
         };
         let pos = self.shown.partition_point(|&i| i < wanted);
         self.active_file = self.shown.get(pos).or_else(|| self.shown.last()).copied();
@@ -253,7 +320,8 @@ impl Viewer {
             self.set_field(self.ui.quick.clone(), "", w, cx);
             self.ui.quick.update(cx, |input, cx| input.focus(w, cx));
         } else {
-            w.focus(&self.focus);
+            self.set_focus_visible(true, cx);
+            w.focus(&self.group_confirm_focus);
         }
         self.group_dialog = Some(Rc::new(dialog));
         cx.notify();
@@ -339,7 +407,7 @@ impl Viewer {
     fn select_group(&mut self, id: usize, cx: &mut Context<Self>) {
         if id != self.groups.active() {
             self.activate_group(id, cx);
-            self.refresh_group(true, cx);
+            self.refresh_group(GroupNavigation::First, cx);
         }
     }
 
@@ -397,8 +465,11 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         use FileTabCommand::*;
+        let count = self.groups.tabs().count();
+        if count == 0 {
+            return;
+        }
         let focus_tab = self.group_tabs.read(cx).focus.contains_focused(w, cx);
-        let count = self.groups.data.named.len() + 1;
         let index = self.groups.index();
         let id = match *cmd {
             Cycle(dir) if self.state.cycle_recent_tabs => {
@@ -417,7 +488,7 @@ impl Viewer {
                     Position(i) if i < count => i,
                     _ => return,
                 };
-                let Some(id) = self.groups.data.ids().nth(next) else {
+                let Some((id, _)) = self.groups.tabs().nth(next) else {
                     return;
                 };
                 self.groups.visit(id);

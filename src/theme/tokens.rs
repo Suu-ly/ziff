@@ -124,7 +124,7 @@ impl Palette {
     }
 
     pub(crate) fn switch_colors(&self, progress: f32) -> (u32, u32) {
-        let percent = (progress * 100.).round() as u32;
+        let percent = (progress.clamp(0., 1.) * 100.).round() as u32;
         (
             mix(self.sidebar_border, self.accent_fill, percent),
             mix(self.bg, self.on_accent, percent),

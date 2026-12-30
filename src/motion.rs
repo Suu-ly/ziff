@@ -160,13 +160,6 @@ impl Slide {
         };
         Self::new(timing, timing, false)
     }
-    pub fn switch(open: bool) -> Self {
-        let timing = Timing {
-            duration: CHOICE_DURATION,
-            curve: CHOICE_CURVE,
-        };
-        Self::new(timing, timing, open)
-    }
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -231,55 +224,69 @@ impl Slide {
 }
 
 const CHOICE_DURATION: Duration = Duration::from_millis(150);
-const CHOICE_CURVE: Curve = Curve::Cubic {
-    x: [0.4, 0.2],
-    y: [0., 1.],
-};
-
 const RADIUS_CURVE: Curve = Curve::Cubic {
     x: [0.05, 0.],
     y: [0., 1.],
 };
 
-const ICON_DURATION: Duration = Duration::from_millis(150);
-const ICON_CURVE: Curve = Curve::Cubic {
+pub(crate) type IconMotion = ToggleMotion<150>;
+pub(crate) type SwitchMotion = ToggleMotion<300>;
+
+const TOGGLE_CURVE: Curve = Curve::Cubic {
     x: [0.34, 0.64],
     y: [1.56, 1.],
 };
 
 #[derive(Default)]
-pub(crate) struct IconMotion {
+pub(crate) struct ToggleMotion<const MILLIS: u64> {
     target: bool,
     transition: Option<(Instant, f32)>,
 }
 
-impl IconMotion {
-    #[cfg(test)]
-    pub(crate) fn moving(&self) -> bool {
-        self.transition.is_some()
+impl<const MILLIS: u64> ToggleMotion<MILLIS> {
+    const DURATION: Duration = Duration::from_millis(MILLIS);
+
+    pub(crate) fn new(target: bool) -> Self {
+        Self {
+            target,
+            transition: None,
+        }
     }
 
-    // This curve overshoots, so a reversal must start at the displayed value
-    // rather than invert the curve to recover a phase.
-    pub(crate) fn frame(&mut self, target: bool, now: Instant) -> Option<f32> {
-        let current = self.transition.and_then(|(started, from)| {
-            let elapsed = now.saturating_duration_since(started);
-            if elapsed >= ICON_DURATION {
-                return None;
-            }
-            let phase = elapsed.as_secs_f64() / ICON_DURATION.as_secs_f64();
-            Some(from + (f32::from(self.target) - from) * ICON_CURVE.value(phase) as f32)
-        });
+    #[cfg(test)]
+    pub(crate) fn is_open(&self) -> bool {
+        self.target
+    }
+
+    pub(crate) fn moving_at(&self, now: Instant) -> bool {
+        self.transition
+            .is_some_and(|(started, _)| now.saturating_duration_since(started) < Self::DURATION)
+    }
+
+    pub(crate) fn value_at(&self, now: Instant) -> f32 {
+        let to = f32::from(self.target);
+        let Some((started, from)) = self.transition else {
+            return to;
+        };
+        let elapsed = now.saturating_duration_since(started);
+        if elapsed >= Self::DURATION {
+            return to;
+        }
+        let phase = elapsed.as_secs_f64() / Self::DURATION.as_secs_f64();
+        from + (to - from) * TOGGLE_CURVE.value(phase) as f32
+    }
+
+    // The curve overshoots, so reverse from the displayed value.
+    pub(crate) fn set_at(&mut self, target: bool, now: Instant) {
         if self.target != target {
-            let from = current.unwrap_or(f32::from(self.target));
+            self.transition = Some((now, self.value_at(now)));
             self.target = target;
-            self.transition = Some((now, from));
-            return Some(from);
         }
-        if current.is_none() {
-            self.transition = None;
-        }
-        current
+    }
+
+    pub(crate) fn frame(&mut self, target: bool, now: Instant) -> Option<f32> {
+        self.set_at(target, now);
+        self.moving_at(now).then(|| self.value_at(now))
     }
 
     pub(crate) fn snap(&mut self, target: bool) {
@@ -303,22 +310,16 @@ impl RadiusTransition {
 #[derive(Default)]
 pub struct ChoiceMotion(std::collections::HashMap<String, RadiusTransition>);
 impl ChoiceMotion {
-    pub fn select(&mut self, previous: &str, next: &str) {
-        self.select_at(previous, next, Instant::now());
-    }
-    fn select_at(&mut self, previous: &str, next: &str, now: Instant) {
+    pub fn select_at(&mut self, previous: &str, next: &str, now: Instant) {
         if previous == next {
             return;
         }
         self.0
-            .retain(|_, t| now.saturating_duration_since(t.started) < CHOICE_DURATION);
+            .retain(|_, t| now.saturating_duration_since(t.started) < CHECK_DURATION);
         self.transition_at(previous, false, now);
         self.transition_at(next, true, now);
     }
-    pub fn toggle(&mut self, name: &str, selected: bool) {
-        self.transition_at(name, selected, Instant::now());
-    }
-    fn transition_at(&mut self, name: &str, selected: bool, now: Instant) {
+    pub fn transition_at(&mut self, name: &str, selected: bool, now: Instant) {
         let to = if selected { 1. } else { 0. };
         let from = self.0.get(name).map_or(1. - to, |t| t.value(now));
         self.0.insert(
@@ -330,16 +331,31 @@ impl ChoiceMotion {
             },
         );
     }
-    pub fn progress(&self, name: &str, selected: bool) -> f32 {
-        self.0
-            .get(name)
-            .map_or(if selected { 1. } else { 0. }, |t| t.value(Instant::now()))
+    pub fn frame(&self, name: &str, selected: bool, now: Instant) -> ChoiceFrame {
+        let transition = self.0.get(name);
+        ChoiceFrame {
+            selected,
+            progress: transition.map_or(f32::from(selected), |t| t.value(now)),
+            tick_started: transition
+                .filter(|t| {
+                    selected
+                        && t.to == 1.
+                        && now.saturating_duration_since(t.started) < CHECK_DURATION
+                })
+                .map(|t| t.started),
+        }
     }
-    pub fn moving(&self) -> bool {
+    pub fn moving_at(&self, now: Instant) -> bool {
         self.0
             .values()
-            .any(|t| t.started.elapsed() < CHOICE_DURATION)
+            .any(|t| now.saturating_duration_since(t.started) < CHOICE_DURATION)
     }
+}
+
+pub struct ChoiceFrame {
+    pub selected: bool,
+    pub progress: f32,
+    pub tick_started: Option<Instant>,
 }
 
 #[cfg(test)]
@@ -365,13 +381,31 @@ mod tests {
         let mut icon = IconMotion::default();
         let t = Instant::now();
         icon.frame(true, t);
-        let reverse = t + ICON_DURATION / 2;
+        let reverse = t + IconMotion::DURATION / 2;
         let position = icon.frame(true, reverse);
         assert_eq!(icon.frame(false, reverse), position);
-        assert_eq!(icon.frame(false, reverse + ICON_DURATION), None);
-        assert_eq!(icon.frame(true, reverse + ICON_DURATION), Some(0.));
+        assert_eq!(icon.frame(false, reverse + IconMotion::DURATION), None);
+        assert_eq!(icon.frame(true, reverse + IconMotion::DURATION), Some(0.));
         icon.snap(true);
-        assert_eq!(icon.frame(true, reverse + ICON_DURATION), None);
+        assert_eq!(icon.frame(true, reverse + IconMotion::DURATION), None);
+    }
+
+    #[test]
+    fn only_a_changed_selection_draws_a_tick_for_the_full_checkbox_duration() {
+        let mut motion = ChoiceMotion::default();
+        let t = Instant::now();
+        assert_eq!(motion.frame("a", true, t).tick_started, None);
+        motion.select_at("a", "b", t);
+        let half = t + CHECK_DURATION / 2;
+        motion.select_at("b", "b", half);
+        assert_eq!(motion.frame("a", false, half).tick_started, None);
+        let selected = motion.frame("b", true, half);
+        assert_eq!(selected.progress, 1.);
+        assert_eq!(selected.tick_started, Some(t));
+        assert_eq!(
+            motion.frame("b", true, t + CHECK_DURATION).tick_started,
+            None
+        );
     }
 
     #[test]
@@ -396,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn separator_and_switch_timing() {
+    fn separator_and_panel_timing() {
         let t = Instant::now();
         let edge = ScrollEdge::default();
         assert_eq!(edge.opacity(false, t), 0.);
@@ -419,14 +453,23 @@ mod tests {
             (panel.enter.duration, panel.exit.duration),
             (PANEL_DURATION, PANEL_DURATION)
         );
-        let mut toggle = Slide::switch(false);
+    }
+
+    #[test]
+    fn switches_keep_the_same_overshoot_and_reverse_smoothly_over_300ms() {
+        let t = Instant::now();
+        let mut toggle = SwitchMotion::new(false);
         toggle.set_at(true, t);
-        let midpoint = t + Duration::from_millis(75);
+        let midpoint = t + Duration::from_millis(150);
         let before = toggle.value_at(midpoint);
-        assert!((0.5..1.).contains(&before));
+        assert!((before - 1.0874).abs() < 0.0001);
         toggle.set_at(false, midpoint);
         assert!((toggle.value_at(midpoint) - before).abs() < 0.00001);
-        assert_eq!(toggle.value_at(midpoint + Duration::from_millis(150)), 0.);
+        assert!(toggle.value_at(midpoint + Duration::from_millis(150)) < 0.);
+        assert!(toggle.moving_at(midpoint + Duration::from_millis(299)));
+        let end = midpoint + Duration::from_millis(300);
+        assert!(!toggle.moving_at(end));
+        assert_eq!(toggle.value_at(end), 0.);
     }
     #[test]
     fn panel_curve_interpolates_every_segment() {

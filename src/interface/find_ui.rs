@@ -142,7 +142,12 @@ impl Viewer {
                     .enumerate()
                     .map(|(index, (title, flag))| {
                         let selected = self.search_options.enabled(flag);
-                        let inner = group_corner(14., self.choices.progress(title, selected));
+                        let inner = group_corner(
+                            14.,
+                            self.choices
+                                .frame(title, selected, cx.background_executor().now())
+                                .progress,
+                        );
                         let color = p.control_text(selected);
                         let glyph = match flag {
                             Flag::Case => Symbol::LetterCase,
@@ -164,7 +169,11 @@ impl Viewer {
                             .tooltip(move |w, cx| tooltip(title, w, cx))
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 v.search_options.toggle(flag);
-                                v.choices.toggle(title, v.search_options.enabled(flag));
+                                v.choices.transition_at(
+                                    title,
+                                    v.search_options.enabled(flag),
+                                    cx.background_executor().now(),
+                                );
                                 v.search(&v.ui.find.read(cx).value(), true, cx);
                                 v.ui.find.update(cx, |s, cx| s.focus(w, cx));
                             }))
@@ -282,15 +291,17 @@ mod tests {
     use gpui::{Styled, rgb};
 
     #[test]
-    fn find_field_keeps_its_layer_inside_the_dialog() {
+    fn find_field_shows_focus_for_both_pointer_and_keyboard() {
         for name in THEMES {
             let p = Palette::new(name, false);
-            let dialog = p.for_dialog();
-            for focused in [false, true] {
-                let mut field = query_frame(dialog, focused);
-                assert_eq!(field.style().background, Some(rgb(p.layer).into()));
-                let border = if focused { p.accent } else { p.layer };
-                assert_eq!(field.style().border_color, Some(rgb(border).into()));
+            let mut dialog = p.for_dialog();
+            for show_focus in [false, true] {
+                dialog.show_focus = show_focus;
+                for (focused, border) in [(false, p.layer), (true, p.accent)] {
+                    let mut field = query_frame(dialog, focused);
+                    assert_eq!(field.style().background, Some(rgb(p.layer).into()));
+                    assert_eq!(field.style().border_color, Some(rgb(border).into()));
+                }
             }
         }
     }

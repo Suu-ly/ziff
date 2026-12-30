@@ -196,11 +196,68 @@ fn filter_focus_follows_the_switch_while_the_whole_row_toggles(cx: &mut gpui::Te
         let ring = cx.debug_bounds("Filter switch focus").unwrap();
         assert_eq!(ring, track.dilate(px(3.)));
     };
-    check_ring(cx, "Reviewed files switch");
+    assert!(cx.debug_bounds("Filter switch focus").is_none());
     press(cx, "space");
+    check_ring(cx, "Reviewed files switch");
     assert!(cx.update(|_, cx| view.read(cx).state.show_reviewed));
     press(cx, "tab");
     check_ring(cx, "Tests and specs switch");
+    cx.simulate_mouse_move(row.center(), None, Default::default());
+    cx.run_until_parked();
+    check_ring(cx, "Tests and specs switch");
+    let next = cx.debug_bounds("Tests and specs switch").unwrap();
+    cx.simulate_click(next.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|w, cx| {
+        let v = view.read(cx);
+        assert!(v.filter_switch_focus[1].is_focused(w));
+        assert!(!v.colors.show_focus);
+    });
+    press(cx, "shift-tab");
+    check_ring(cx, "Reviewed files switch");
+}
+
+#[gpui::test]
+fn layout_indicator_follows_activation_and_workspace_motion_preference(
+    cx: &mut gpui::TestAppContext,
+) {
+    let repo = panels::comparison(1);
+    let data = tempfile::tempdir().unwrap();
+    let mut state = State::for_repo(repo.path());
+    state.split = false;
+    state.save(data.path()).unwrap();
+    let (view, cx) = open_profile(data.path(), None, cx);
+    cx.update(|w, cx| view.update(cx, |v, cx| v.open_panel(Page::Settings, w, cx)));
+    finish_transition(cx, crate::motion::PANEL_DURATION);
+    let layout = cx.update(|_, cx| view.read(cx).layout_focus.handles.clone());
+    let position = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let slide = &view.read(cx).layout_slide;
+            let now = cx.background_executor().now();
+            (slide.value_at(now), slide.moving_at(now))
+        })
+    };
+    focus(cx, &layout[0]);
+    press(cx, "right");
+    assert_eq!(position(cx), (0., false));
+    press(cx, "enter");
+    assert!(cx.update(|_, cx| view.read(cx).state.split));
+    assert!(focused(cx, &layout[1]));
+    advance_animation(cx, WORKSPACE_MS / 2);
+    let (x, moving) = position(cx);
+    assert!(moving && x > 0. && x < 1.);
+    advance_animation(cx, WORKSPACE_MS / 2);
+    assert_eq!(position(cx), (1., false));
+    let inline = cx.debug_bounds("Inline").unwrap();
+    cx.simulate_click(inline.center(), Default::default());
+    cx.run_until_parked();
+    assert!(!cx.update(|_, cx| view.read(cx).state.split));
+    assert!(position(cx).1);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_animation(Animation::Workspace, cx)));
+    assert_eq!(position(cx), (0., false));
+    focus(cx, &layout[1]);
+    press(cx, "space");
+    assert_eq!(position(cx), (1., false));
 }
 
 #[gpui::test]
@@ -210,6 +267,10 @@ fn settings_scroll_and_confirm_only_on_activation(cx: &mut gpui::TestAppContext)
     cx.simulate_resize(size(px(1220.), px(530.)));
     cx.update(|w, cx| view.update(cx, |v, cx| v.open_panel(Page::Settings, w, cx)));
     finish_transition(cx, crate::motion::PANEL_DURATION);
+    let servers = cx.debug_bounds("Language server group-kotlin-lsp").unwrap();
+    let transitions = cx.debug_bounds("Diff / File transitions").unwrap();
+    let font = cx.debug_bounds("Google Sans").unwrap();
+    assert!(servers.bottom() < transitions.top() && transitions.bottom() < font.top());
     let (themes, layout, initial) = cx.update(|_, cx| {
         let v = view.read(cx);
         (
@@ -242,6 +303,21 @@ fn settings_scroll_and_confirm_only_on_activation(cx: &mut gpui::TestAppContext)
         cx.update(|_, cx| view.read(cx).state.theme.clone()),
         THEMES[1]
     );
+    let tick = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            v.choices
+                .frame(
+                    THEMES[1],
+                    v.state.theme == THEMES[1],
+                    cx.background_executor().now(),
+                )
+                .tick_started
+        })
+    };
+    assert!(tick(cx).is_some());
+    advance_animation(cx, 300);
+    assert!(tick(cx).is_none());
     press(cx, "up");
     press(cx, "tab");
     assert!(!themes.iter().any(|t| focused(cx, t)));
@@ -254,4 +330,147 @@ fn settings_scroll_and_confirm_only_on_activation(cx: &mut gpui::TestAppContext)
     assert_eq!(cx.update(|_, cx| view.read(cx).state.split), split);
     press(cx, "enter");
     assert!(cx.update(|_, cx| view.read(cx).state.split));
+}
+
+fn click(cx: &mut VisualTestContext, name: &'static str) {
+    let at = cx
+        .debug_bounds(name)
+        .unwrap_or_else(|| panic!("Missing {name}"))
+        .center();
+    cx.simulate_click(at, Default::default());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn revision_dropdown_restores_or_advances_focus(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let triggers = cx.update(|_, cx| view.read(cx).segment_focus.clone());
+    for (name, index) in [
+        ("Source", 0),
+        ("Source commit", 1),
+        ("Target", 2),
+        ("Target commit", 3),
+    ] {
+        click(cx, name);
+        cx.update(|w, cx| {
+            let v = view.read(cx);
+            let input = if index % 2 == 0 {
+                &v.ui.branches
+            } else {
+                &v.ui.commits
+            };
+            assert!(input.read(cx).focus_handle(cx).is_focused(w));
+            assert!(!v.colors.show_focus);
+        });
+        press(cx, "escape");
+        assert!(focused(cx, &triggers[index]));
+        assert!(cx.update(|_, cx| view.read(cx).colors.show_focus));
+        press(cx, "enter");
+        assert!(cx.update(|_, cx| view.read(cx).picker.is_some()));
+        click(cx, name);
+        assert!(cx.update(|_, cx| {
+            let v = view.read(cx);
+            v.picker.is_none() && !v.colors.show_focus
+        }));
+    }
+    click(cx, "Source");
+    press(cx, "tab");
+    assert!(focused(cx, &triggers[1]));
+    assert!(cx.update(|_, cx| view.read(cx).picker.is_none()));
+    press(cx, "space");
+    press(cx, "shift-tab");
+    assert!(focused(cx, &triggers[0]));
+    assert!(cx.update(|_, cx| view.read(cx).picker.is_none()));
+}
+
+#[gpui::test]
+fn revision_dropdown_outside_click_reaches_the_destination_once(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    click(cx, "Source");
+    click(cx, "Target commit");
+    assert!(cx.debug_bounds("Commit picker").is_some());
+    click(cx, "Picker search");
+    assert!(cx.update(|w, cx| {
+        let v = view.read(cx);
+        v.picker.is_some() && v.ui.commits.read(cx).focus_handle(cx).is_focused(w)
+    }));
+    click(cx, "Settings");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.picker.is_none() && v.page == Page::Settings);
+        assert!(!v.colors.show_focus);
+    });
+    click(cx, "Target");
+    click(cx, "Settings");
+    assert!(cx.update(|_, cx| view.read(cx).page == Page::Review));
+    press(cx, "cmd-p");
+    click(cx, "Settings");
+    assert!(cx.update(|_, cx| {
+        let v = view.read(cx);
+        v.picker.is_none() && v.page == Page::Review
+    }));
+}
+
+#[gpui::test]
+fn keyboard_selection_does_not_reopen_the_branch_dropdown(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    click(cx, "Source");
+    press(cx, "enter");
+    cx.update(|w, cx| {
+        let v = view.read(cx);
+        assert!(v.picker.is_none());
+        assert!(v.segment_focus[0].is_focused(w) && v.colors.show_focus);
+    });
+}
+
+#[gpui::test]
+fn find_field_relinquishes_focus_to_its_navigation_buttons(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    press(cx, "cmd-f");
+    advance_animation(cx, 300);
+    cx.simulate_input("first");
+    cx.run_until_parked();
+    let field = cx.update(|_, cx| view.read(cx).ui.find.read(cx).focus_handle(cx));
+    assert!(focused(cx, &field));
+    press(cx, "tab");
+    assert!(!focused(cx, &field));
+    press(cx, "shift-tab");
+    assert!(focused(cx, &field));
+    click(cx, "Next match");
+    assert!(!focused(cx, &field));
+    click(cx, "Find query field");
+    assert!(focused(cx, &field));
+}
+
+#[gpui::test]
+fn shortcuts_show_initial_focus_and_return_to_the_find_field(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    click(cx, "Open Find");
+    advance_animation(cx, 300);
+    click(cx, "Find query field");
+    cx.update(|w, cx| {
+        let v = view.read(cx);
+        assert!(!v.colors.show_focus);
+        assert!(v.ui.find.read(cx).focus_handle(cx).is_focused(w));
+        view.update(cx, |v, cx| v.open_shortcuts(w, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|w, cx| {
+        let v = view.read(cx);
+        v.shortcut_panel.as_ref().unwrap().rows[0].is_focused(w) && v.colors.show_focus
+    }));
+    press(cx, "escape");
+    assert!(cx.update(|w, cx| {
+        view.read(cx)
+            .ui
+            .find
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(w)
+    }));
 }

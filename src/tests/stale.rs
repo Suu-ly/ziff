@@ -134,6 +134,129 @@ fn old_diff_cells_cannot_select_in_files_or_after_reversal(cx: &mut gpui::TestAp
 }
 
 #[gpui::test]
+fn file_header_menu_rejects_a_replaced_tab(cx: &mut gpui::TestAppContext) {
+    let repo = source_files();
+    let (_data, view, cx) = open_view(&repo, cx);
+    show_source(&view, cx);
+    let header = cx.debug_bounds("File header").unwrap().center();
+    before_event::<MouseDownEvent>(&view, cx, |v, _, cx| {
+        v.open_snapshot_file(Path::new("c.rs"), OpenMode::Permanent, cx);
+    });
+    cx.simulate_mouse_down(header, MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(header, MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files.tab().unwrap().path, Path::new("c.rs"));
+        assert!(v.diff_menu.is_none());
+    });
+}
+
+// Keep the old header interactive until the refreshed file list arrives.
+fn hold_file_listing(
+    view: &Entity<Viewer>,
+    cx: &mut VisualTestContext,
+) -> async_channel::Sender<()> {
+    let (release, gate) = async_channel::bounded(1);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.listing_gate = Some(gate);
+            v.refresh(cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.files.listing);
+        assert_eq!(v.files.tab().unwrap().path, Path::new("b.rs"));
+    });
+    release
+}
+
+fn open_file_header_menu(view: &Entity<Viewer>, cx: &mut VisualTestContext) {
+    let header = cx.debug_bounds("File header").unwrap().center();
+    cx.simulate_mouse_down(header, MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(header, MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let menu = view.read(cx).diff_menu.as_ref().unwrap();
+        assert_eq!(menu.target.path, Path::new("b.rs"));
+    });
+}
+
+#[gpui::test]
+fn file_header_menu_closes_when_refresh_renames_the_tab(cx: &mut gpui::TestAppContext) {
+    let repo = source_files();
+    let (_data, view, cx) = open_view(&repo, cx);
+    show_source(&view, cx);
+    run(repo.path(), &["mv", "b.rs", "renamed.rs"]);
+    commit(repo.path(), "rename active file");
+    let release = hold_file_listing(&view, cx);
+    open_file_header_menu(&view, cx);
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files.tab().unwrap().path, Path::new("renamed.rs"));
+        assert!(v.diff_menu.is_none());
+    });
+}
+
+#[gpui::test]
+fn file_header_press_cannot_copy_the_renamed_path(cx: &mut gpui::TestAppContext) {
+    let repo = source_files();
+    let (_data, view, cx) = open_view(&repo, cx);
+    show_source(&view, cx);
+    run(repo.path(), &["mv", "b.rs", "renamed.rs"]);
+    commit(repo.path(), "rename active file");
+    let release = hold_file_listing(&view, cx);
+    let header = cx.debug_bounds("File header").unwrap().center();
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("keep".into())));
+    cx.simulate_mouse_down(header, MouseButton::Left, Default::default());
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.simulate_mouse_up(header, MouseButton::Left, Default::default());
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).files.tab().unwrap().path,
+            Path::new("renamed.rs")
+        );
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "keep");
+    });
+    cx.simulate_click(header, Default::default());
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+        "renamed.rs"
+    );
+}
+
+#[gpui::test]
+fn file_header_menu_survives_removal_of_an_inactive_tab(cx: &mut gpui::TestAppContext) {
+    let repo = source_files();
+    let (_data, view, cx) = open_view(&repo, cx);
+    show_source(&view, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.open_snapshot_file(Path::new("c.rs"), OpenMode::Permanent, cx);
+            v.open_snapshot_file(Path::new("b.rs"), OpenMode::Permanent, cx);
+            assert_eq!(v.files.tabs.len(), 2);
+        })
+    });
+    run(repo.path(), &["rm", "c.rs"]);
+    commit(repo.path(), "remove inactive file");
+    let release = hold_file_listing(&view, cx);
+    open_file_header_menu(&view, cx);
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.files.tabs.len(), 1);
+        assert_eq!(v.files.tab().unwrap().path, Path::new("b.rs"));
+        assert!(v.diff_menu.is_some());
+    });
+}
+
+#[gpui::test]
 fn same_length_tab_replacement_only_accepts_new_hits(cx: &mut gpui::TestAppContext) {
     let repo = source_files();
     let (_data, view, cx) = open_view(&repo, cx);
@@ -441,13 +564,8 @@ fn replaced_editor_warning_cannot_be_cancelled_by_an_old_click(cx: &mut gpui::Te
     let (_data, view, cx) = open_view(&repo, cx);
     let show = |v: &mut Viewer, line: usize, cx: &mut Context<Viewer>| {
         v.editor_request += 1;
-        v.editor_warning = Some((
-            crate::editor::Mismatch {
-                local: "local.rs".into(),
-                snapshot: "snapshot.rs".into(),
-            },
-            line,
-        ));
+        v.state.animations.floating = false;
+        v.editor_warning = Some(("local.rs".into(), line));
         cx.notify();
     };
     for keyboard in [false, true] {

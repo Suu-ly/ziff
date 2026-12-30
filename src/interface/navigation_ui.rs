@@ -396,7 +396,7 @@ impl Viewer {
         run.font.family = self.state.interface_font.family().into();
         let full = w
             .text_system()
-            .shape_line(name.clone(), size, std::slice::from_ref(&run), None);
+            .shape_line(name, size, std::slice::from_ref(&run), None);
         div()
             .flex()
             .w(full.width.ceil())
@@ -438,7 +438,8 @@ impl Viewer {
             }
         };
         let p = self.colors.for_row(active);
-        let focused = mode == self.mode()
+        let focused = p.show_focus
+            && mode == self.mode()
             && self.tree_focus.is_focused(w)
             && self.tree_for(mode).keyboard_row == Some(ix);
         let base = row()
@@ -491,17 +492,15 @@ impl Viewer {
                 };
                 base.id(SharedString::from(format!("dir-{}", path.display())))
                     .debug_selector(|| format!("folder-{}", path.display()))
-                    .when(mode == WorkspaceMode::Diff, |row| {
-                        row.capture_any_mouse_down(self.folder_secondary_click(
-                            TreeFolder {
-                                source,
-                                row: ix,
-                                path: path.clone(),
-                                expanded: *expanded,
-                            },
-                            cx,
-                        ))
-                    })
+                    .capture_any_mouse_down(self.folder_secondary_click(
+                        TreeFolder {
+                            source,
+                            row: ix,
+                            path: path.clone(),
+                            expanded: *expanded,
+                        },
+                        cx,
+                    ))
                     .child(
                         name_column.child(
                             branch
@@ -947,17 +946,16 @@ impl Viewer {
             ))
     }
 
-    fn picker_input(&self, field: &Entity<InputState>, w: &Window, cx: &App) -> Input {
+    fn picker_input(&self, field: &Entity<InputState>, cx: &App) -> Input {
         let picker = self.picker.as_ref().expect("open picker");
         let zoom = self.state.zoom;
-        input(field, self.colors, w, cx)
+        borderless_input(field, cx)
             .when(picker.show_discovery_spinner(), |s| {
                 s.pr(dp(INPUT_INSET + 24.))
             })
             .text_size(zoom.px(INPUT_TEXT_SIZE))
             .line_height(zoom.px(18.))
             .w_full()
-            .border_0()
             .bg(transparent_black())
     }
 
@@ -1162,6 +1160,7 @@ impl Viewer {
                     "escape" => v.dismiss_picker(w, cx),
                     _ => return,
                 }
+                v.popup_keys.consume(&e.keystroke);
                 w.prevent_default();
                 cx.stop_propagation();
                 cx.notify();
@@ -1186,7 +1185,7 @@ impl Viewer {
                 },
                 colors: p,
                 surface: popup,
-                input: self.picker_input(field, w, cx),
+                input: self.picker_input(field, cx),
                 placeholder,
                 separator: scroll_separator(
                     &picker.edge,
@@ -1213,7 +1212,7 @@ impl Viewer {
                         .child(
                             // Keep the real editor, cursor and IME in one coordinate
                             // system if typing begins during the first 150 ms.
-                            self.picker_input(field, w, cx),
+                            self.picker_input(field, cx),
                         )
                         .children(placeholder)
                         .when(picker.show_discovery_spinner(), |s| {
@@ -1254,10 +1253,25 @@ impl Viewer {
             .relative()
             .child(entrance.picker_backdrop(backdrop, zoom))
             .child(popup);
+        if let Some(anchor) = trigger {
+            // Observe the press without covering the controls underneath. The
+            // trigger's own click toggles the picker, so do not dismiss it twice.
+            let dropdown =
+                picker.on_mouse_down_out(cx.listener(move |v, event: &MouseDownEvent, w, cx| {
+                    if !anchor.contains(&event.position)
+                        && v.picker
+                            .as_ref()
+                            .is_some_and(|p| p.version.session == session)
+                    {
+                        v.dismiss_picker(w, cx);
+                    }
+                }));
+            return entrance.panel(dropdown, placement).into_any_element();
+        }
         popup_backdrop("quick-backdrop")
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |v, event: &MouseDownEvent, w, cx| {
+                cx.listener(move |v, _, w, cx| {
                     if v.review_busy()
                         || v.picker
                             .as_ref()
@@ -1267,27 +1281,11 @@ impl Viewer {
                         cx.stop_propagation();
                         return;
                     }
-                    let segment = [
-                        PickerKind::Branch(RefSide::Source),
-                        PickerKind::Commit(RefSide::Source),
-                        PickerKind::Branch(RefSide::Target),
-                        PickerKind::Commit(RefSide::Target),
-                    ]
-                    .into_iter()
-                    .find(|k| {
-                        trigger.is_some()
-                            && v.branch_bounds[k.segment().unwrap()]
-                                .get()
-                                .contains(&event.position)
-                    });
-                    if let Some(next) = segment {
-                        v.pick_revision(next, w, cx);
-                    } else {
-                        v.dismiss_picker(w, cx);
-                    }
+                    v.dismiss_picker(w, cx);
                     cx.stop_propagation()
                 }),
             )
             .child(entrance.panel(picker, placement))
+            .into_any_element()
     }
 }

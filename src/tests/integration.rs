@@ -692,16 +692,17 @@ fn leaving_review_for_same_branches_previews_the_branch_groups(cx: &mut gpui::Te
     cx.update(|_, cx| {
         let v = view.read(cx);
         assert!(v.tree_ready());
-        assert!(!v.tree_files().contains(&0));
+        assert_eq!(v.header_counts().unwrap().group.unwrap().files, 1);
+        assert_eq!(v.tree_files(), [0]);
     });
     release.try_send(()).unwrap();
     cx.run_until_parked();
     cx.update(|_, cx| {
         let v = view.read(cx);
         assert!(v.session.is_none());
-        assert_eq!(v.groups.active(), crate::groups::UNASSIGNED);
+        assert_eq!(v.groups.active(), 1);
         assert_eq!(v.groups.owner(0), 1);
-        assert!(!v.shown.contains(&0));
+        assert_eq!(v.shown, [0]);
     });
 }
 

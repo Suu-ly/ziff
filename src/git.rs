@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-pub(crate) use tracking::TrackingRef;
+pub(crate) use tracking::{TrackingRef, VerifiedTip};
 pub(crate) use working::{Snapshot, WORKTREE, WORKTREE_LABEL};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +104,9 @@ pub struct File {
     pub paired: Vec<(Option<usize>, Option<usize>)>,
 }
 impl File {
+    pub fn is_deleted(&self) -> bool {
+        self.status == 'D'
+    }
     pub fn whole(&self) -> bool {
         matches!(self.status, 'A' | 'D')
     }
@@ -198,7 +201,6 @@ impl RemoteBranch {
 /// An origin can be repointed while retaining its remote name and tracking
 /// refs. Keep credentials and raw URLs out of the persisted review identity.
 pub(crate) fn remote_identity(root: &Path, name: &str) -> Option<String> {
-    use sha2::{Digest, Sha256};
     let repo = git2::Repository::open(root).ok()?;
     let remote = repo.find_remote(name).ok()?;
     let expected = format!("refs/heads/*:refs/remotes/{name}/*");
@@ -214,11 +216,16 @@ pub(crate) fn remote_identity(root: &Path, name: &str) -> Option<String> {
     {
         return None;
     }
+    Some(remote_fingerprint(name, &remote))
+}
+
+fn remote_fingerprint(name: &str, remote: &git2::Remote<'_>) -> String {
+    use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(name.as_bytes());
     hash.update([0]);
     hash.update(remote.url_bytes());
-    Some(format!("{:x}", hash.finalize()))
+    format!("{:x}", hash.finalize())
 }
 
 pub(crate) type VerifiedHeads =

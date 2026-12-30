@@ -17,6 +17,54 @@ pub struct WhitespaceDiff {
     changed: [Vec<bool>; 2],
 }
 
+impl File {
+    pub(crate) fn source_line_at(
+        &self,
+        row: usize,
+        projection: Option<&WhitespaceDiff>,
+    ) -> Option<usize> {
+        self.lines
+            .get(row)?
+            .new
+            .or_else(|| paired_source_line(self, projection, row))
+    }
+}
+
+// Unified replacements use the same alignment as split rows. A pure deletion
+// falls back to the closest surviving row, preferring the next on a tie.
+fn paired_source_line(
+    file: &File,
+    projection: Option<&WhitespaceDiff>,
+    row: usize,
+) -> Option<usize> {
+    let (at, count) = if let Some(diff) = projection {
+        (
+            diff.split
+                .iter()
+                .position(|(_, cells)| cells.0 == Some(row))?,
+            diff.split.len(),
+        )
+    } else {
+        // The first occupied cell of each raw pair follows patch order.
+        (
+            file.paired
+                .binary_search_by_key(&Some(row), |(a, b)| a.or(*b))
+                .ok()?,
+            file.paired.len(),
+        )
+    };
+    let source = |i: usize| {
+        let cells = match projection {
+            Some(diff) => diff.split.get(i)?.1,
+            None => *file.paired.get(i)?,
+        };
+        file.lines.get(cells.1?)?.new
+    };
+    (0..count).find_map(|distance| {
+        source(at + distance).or_else(|| at.checked_sub(distance).and_then(source))
+    })
+}
+
 struct Snapshot {
     text: String,
     // Nonblank lines in revision order, with their original diff IDs.

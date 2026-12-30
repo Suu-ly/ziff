@@ -233,6 +233,8 @@ pub struct Palette {
     pub sidebar_border: u32,
     // Resolved for the current window before building its controls.
     pub border_width: gpui::Pixels,
+    // Only control focus cues depend on the input device. Text fields always show focus.
+    pub(crate) show_focus: bool,
     // Accent ink is contrast-adjusted for labels, icons and focus rings.
     pub accent: u32,
     pub accent_fill: u32,
@@ -539,6 +541,7 @@ impl Palette {
             border: mix(bg, text, 19),
             sidebar_border: mix(panel, text, 19),
             border_width: gpui::px(1.),
+            show_focus: true,
             accent,
             accent_fill,
             on_accent: contrasting_ink(accent_fill),
@@ -882,6 +885,8 @@ mod tests {
                 assert_eq!(p.sidebar_resize_indicator(), p.sidebar_border);
                 assert_eq!(p.switch_colors(0.), (p.sidebar_border, p.bg));
                 assert_eq!(p.switch_colors(1.), (p.accent_fill, p.on_accent));
+                assert_eq!(p.switch_colors(-0.09), p.switch_colors(0.));
+                assert_eq!(p.switch_colors(1.09), p.switch_colors(1.));
                 for local in [p, dialog, p.for_menu(), dialog.for_row(true)] {
                     assert_eq!(local.control_text(false), local.text);
                     assert_eq!(local.control_text(true), local.accent);

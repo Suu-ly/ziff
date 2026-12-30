@@ -1,20 +1,16 @@
+use crate::annotations::Anchor;
 use crate::git::{self, File, Review};
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::OsString,
-    io::Write,
     path::{Path, PathBuf},
     process::Command,
 };
 
-pub struct Mismatch {
-    pub local: PathBuf,
-    pub snapshot: PathBuf,
-}
-
+#[derive(Debug, PartialEq, Eq)]
 pub enum Destination {
     Open(PathBuf),
-    Choose(Mismatch),
+    ConfirmLocal(PathBuf),
 }
 
 pub struct OpenFile {
@@ -44,51 +40,40 @@ impl EditorTarget {
             line,
         }
     }
-    pub fn from_review(review: &Review, file: &File, base_side: bool, line: usize) -> Self {
-        if !base_side && file.status != 'D' {
-            return Self::source_file(review, &file.path, line);
-        }
-        Self {
-            repository: review.root.clone(),
-            snapshot: review.snapshot.clone(),
-            branch: review.target.clone(),
-            historical: !review.pins.exact() || review.pins.target.is_some(),
-            revision: review.base.clone(),
-            path: file.before.clone(),
-            line,
-        }
+    pub fn from_review(review: &Review, file: &File, line: usize) -> Option<Self> {
+        (!file.is_deleted()).then(|| Self::source_file(review, &file.path, line))
     }
+
     pub fn from_note(
         review: &Review,
         note: &crate::store::Note,
-        anchor: Option<crate::annotations::Anchor>,
-    ) -> Self {
-        let base = note.side == crate::store::Side::Base;
+        anchor: Option<Anchor>,
+    ) -> Option<Self> {
         if let Some(target) = anchor {
-            return Self::from_review(
-                review,
-                &review.files[target.file()],
-                base,
-                note.location(review, anchor).first.max(1),
-            );
+            let file = &review.files[target.file()];
+            let line = match target {
+                Anchor::File(_) => 1,
+                Anchor::Lines(_, first, _) => file.source_line_at(first, None).unwrap_or(1),
+            };
+            return Self::from_review(review, file, line);
         }
-        Self {
-            repository: note.repo.clone(),
-            snapshot: review.snapshot.clone(),
-            branch: if base { &note.target } else { &note.source }.clone(),
-            historical: true,
-            revision: note.rev.clone(),
-            path: note.path.clone(),
-            line: note.first.max(1),
+        // Outdated notes may still identify a renamed file, but their old line is unreliable.
+        if let Some(file) = review
+            .files
+            .iter()
+            .find(|f| f.path == note.path)
+            .or_else(|| {
+                review
+                    .files
+                    .iter()
+                    .find(|f| f.before == note.path && f.status == 'R')
+            })
+        {
+            return Self::from_review(review, file, 1);
         }
+        Some(Self::source_file(review, &note.path, 1))
     }
-    #[cfg(test)]
-    pub fn resolve(&self, data_dir: &Path) -> Result<PathBuf> {
-        Ok(match self.destination(data_dir)? {
-            Destination::Open(path) => path,
-            Destination::Choose(choice) => choice.snapshot,
-        })
-    }
+
     fn read_snapshot(&self) -> Result<Vec<u8>> {
         let root = self
             .snapshot
@@ -96,78 +81,59 @@ impl EditorTarget {
             .map_or(self.repository.as_path(), |s| s.root());
         git::snapshot(root, &self.revision, &self.path)
     }
-    pub fn destination(&self, data_dir: &Path) -> Result<Destination> {
+    pub fn destination(&self) -> Result<Destination> {
         let matches = crate::worktrees::matching(&crate::worktrees::WorktreeQuery {
             repository: &self.repository,
             branch: &self.branch,
             revision: &self.revision,
             historical: self.historical,
         })?;
-        if matches.is_empty() {
-            let local = self.repository.join(&self.path);
-            if local.is_file() {
-                let bytes = self.read_snapshot()?;
-                if std::fs::read(&local).ok().as_deref() == Some(&bytes) {
-                    return Ok(Destination::Open(local));
-                }
-                let snapshot = self.cached_snapshot(data_dir, Some(bytes))?;
-                return Ok(Destination::Choose(Mismatch { local, snapshot }));
-            }
+        let fallback = matches.is_empty();
+        let mut candidates = matches
+            .iter()
+            .map(|tree| &tree.path)
+            .chain(fallback.then_some(&self.repository))
+            .map(|root| root.join(&self.path))
+            .filter(|path| path.is_file());
+        let Some(first) = candidates.next() else {
+            anyhow::bail!(
+                "Couldn’t open {}. No local copy was found.",
+                self.path.display()
+            );
+        };
+        if !fallback && !self.historical {
+            return Ok(Destination::Open(first));
         }
-        let mut reviewed = None;
-        for tree in matches {
-            let path = tree.path.join(&self.path);
-            if !path.is_file() {
-                continue;
-            }
-            if !self.historical {
-                return Ok(Destination::Open(path));
-            }
-            if reviewed.is_none() {
-                reviewed = Some(self.read_snapshot()?);
-            }
-            if std::fs::read(&path).ok().as_deref() == reviewed.as_deref() {
+        let reviewed = self.read_snapshot()?;
+        for path in std::iter::once(first.clone()).chain(candidates) {
+            if std::fs::read(&path).as_deref().ok() == Some(reviewed.as_slice()) {
                 return Ok(Destination::Open(path));
             }
         }
-        self.cached_snapshot(data_dir, reviewed)
-            .map(Destination::Open)
+        Ok(Destination::ConfirmLocal(first))
     }
 
-    fn cached_snapshot(&self, data_dir: &Path, reviewed: Option<Vec<u8>>) -> Result<PathBuf> {
-        let dest = data_dir
-            .join("Snapshots")
-            .join(&self.revision)
-            .join(&self.path);
-        if dest.is_file() {
-            return Ok(dest);
-        }
-        let parent = dest.parent().context("Missing snapshot directory")?;
-        std::fs::create_dir_all(parent)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        let bytes = match reviewed {
-            Some(bytes) => bytes,
-            None => self.read_snapshot()?,
-        };
-        tmp.write_all(&bytes)?;
-        let mut permissions = tmp.as_file().metadata()?.permissions();
-        permissions.set_readonly(true);
-        tmp.as_file().set_permissions(permissions)?;
-        match tmp.persist_noclobber(&dest) {
-            Ok(_) => {}
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-        Ok(dest)
-    }
     #[cfg(test)]
-    pub fn location(&self, data_dir: &Path) -> Result<OsString> {
-        let mut loc = self.resolve(data_dir)?.into_os_string();
+    pub fn resolve(&self) -> Result<PathBuf> {
+        match self.destination()? {
+            Destination::Open(path) => Ok(path),
+            Destination::ConfirmLocal(_) => anyhow::bail!("Local copy requires confirmation"),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn location(&self) -> Result<OsString> {
+        let mut loc = self.resolve()?.into_os_string();
         loc.push(format!(":{}", self.line));
         Ok(loc)
     }
 }
 pub fn open(file: OpenFile) -> Result<()> {
+    ensure!(
+        file.path.is_file(),
+        "Couldn’t open {}. No local copy was found.",
+        file.path.display()
+    );
     let editor = file.editor.as_str();
     let (app, binaries): (&str, &[&str]) = match editor {
         "Cursor" => ("Cursor", &["cursor"]),
@@ -197,8 +163,8 @@ pub fn open(file: OpenFile) -> Result<()> {
 }
 
 #[cfg(test)]
-pub(crate) fn launch(launcher: &Path, target: &EditorTarget, data_dir: &Path) -> Result<()> {
-    launch_at(launcher, target.location(data_dir)?)
+pub(crate) fn launch(launcher: &Path, target: &EditorTarget) -> Result<()> {
+    launch_at(launcher, target.location()?)
 }
 
 fn launch_at(launcher: &Path, location: OsString) -> Result<()> {

@@ -247,7 +247,9 @@ fn svg_files_toggle_preserves_git_source_and_per_tab_selection(cx: &mut gpui::Te
         cx.debug_bounds("Show SVG text").unwrap().right()
             <= cx.debug_bounds("Open source file").unwrap().left()
     );
+    let before = cx.update(|_, cx| view.read(cx).toasts.ids());
     click(cx, "Show SVG text");
+    assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), before);
     cx.update(|_, cx| {
         view.update(cx, |v, _| {
             let file = v.files.text().unwrap();
@@ -428,7 +430,8 @@ fn toolbar_icons_follow_the_fold_state_and_sidebar_shortcut(cx: &mut gpui::TestA
     let moving = |cx: &mut gpui::VisualTestContext| {
         cx.update(|_, cx| {
             let v = view.read(cx);
-            (v.fold_icon.moving(), v.sidebar_icon.moving())
+            let now = cx.background_executor().now();
+            (v.fold_icon.moving_at(now), v.sidebar_icon.moving_at(now))
         })
     };
     assert_eq!(moving(cx), (false, false));
@@ -455,10 +458,24 @@ fn toolbar_icons_follow_the_fold_state_and_sidebar_shortcut(cx: &mut gpui::TestA
 fn review_check_is_transient_and_cancels_on_uncheck(cx: &mut gpui::TestAppContext) {
     let repo = setup();
     let (_data, view, cx) = open_view(&repo, cx);
-    click(cx, "review-file-0");
-    assert!(cx.update(|_, cx| view.read(cx).check_started.contains_key(&0)));
-    click(cx, "review-file-0");
-    assert!(cx.update(|_, cx| view.read(cx).check_started.is_empty()));
+    for (keys, factor) in [("cmd-- cmd--", 0.75), ("cmd-0", 1.), ("cmd-= cmd-=", 1.25)] {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        for checked in [true, false] {
+            let target = cx.debug_bounds("review-file-0").unwrap();
+            let square = cx.debug_bounds("review-box-0").unwrap();
+            assert_eq!(target.size, size(px(32. * factor), px(32. * factor)));
+            assert_eq!(square.size, size(px(16. * factor), px(16. * factor)));
+            assert_eq!(target.center(), square.center());
+            click(cx, "review-file-0");
+            cx.update(|_, cx| {
+                let v = view.read(cx);
+                assert_eq!(v.reviewed.contains(&0), checked);
+                assert_eq!(v.check_started.contains_key(&0), checked);
+                assert!(!v.collapsed.contains(&0));
+            });
+        }
+    }
     click(cx, "review-file-0");
     cx.executor().advance_clock(crate::motion::CHECK_DURATION);
     cx.update(|w, _| w.refresh());

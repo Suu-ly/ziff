@@ -59,9 +59,13 @@ pub fn row() -> Div {
 }
 
 // The Tabler check path has two strokes in a 1:2 length ratio.
-fn review_tick(color: u32, started: Option<std::time::Instant>) -> impl IntoElement {
+fn animated_tick(
+    color: u32,
+    icon_size: u8,
+    started: Option<std::time::Instant>,
+) -> impl IntoElement {
     let Some(started) = started else {
-        return Symbol::Check.icon_at(color, 12).into_any_element();
+        return Symbol::Check.icon_at(color, icon_size).into_any_element();
     };
     canvas(
         |_, _, _| (),
@@ -84,7 +88,7 @@ fn review_tick(color: u32, started: Option<std::time::Instant>) -> impl IntoElem
             let start = at(5., 12.);
             let elbow = at(5. + first, 12. + first);
             let end = at(10. + second, 17. - second);
-            let width = unit * 3.;
+            let width = bounds.size.width * (1.5 / f32::from(icon_size));
             let mut path = PathBuilder::stroke(width);
             path.move_to(start);
             path.line_to(elbow);
@@ -107,7 +111,7 @@ fn review_tick(color: u32, started: Option<std::time::Instant>) -> impl IntoElem
             }
         },
     )
-    .size(dp(12.))
+    .size(dp(f32::from(icon_size)))
     .flex_shrink_0()
     .into_any_element()
 }
@@ -302,16 +306,14 @@ fn review_state_message(state: ReviewState, palette: Palette) -> Div {
 const INPUT_TEXT_SIZE: f32 = 13.;
 const INPUT_INSET: f32 = 16.;
 
-fn input(field: &Entity<InputState>, p: Palette, w: &Window, cx: &App) -> Input {
-    let focused = field.read(cx).focus_handle(cx).is_focused(w);
+// Pickers use the caret alone. Find and filters draw their own focus borders.
+fn borderless_input(field: &Entity<InputState>, cx: &App) -> Input {
     Input::new(field)
         .appearance(false)
         .bordered(false)
         .focus_bordered(false)
         .rounded_full()
-        .border(p.border_width)
-        .border_color(rgb(p.input_border(focused)))
-        .bg(rgb(p.surface(Surface::INPUT)))
+        .border_0()
         .px(dp(INPUT_INSET))
         .py(dp(7.))
         .min_h(dp(36.))
@@ -319,6 +321,14 @@ fn input(field: &Entity<InputState>, p: Palette, w: &Window, cx: &App) -> Input 
         .text_size(dp(INPUT_TEXT_SIZE))
         .font_family(Theme::global(cx).font_family.clone())
         .line_height(dp(18.))
+}
+
+fn filter_input(field: &Entity<InputState>, p: Palette, w: &Window, cx: &App) -> Input {
+    let focused = field.read(cx).focus_handle(cx).is_focused(w);
+    borderless_input(field, cx)
+        .border(p.border_width)
+        .border_color(rgb(p.input_border(focused)))
+        .bg(rgb(p.panel))
 }
 
 fn tooltip(text: impl Into<gpui_component::text::Text>, w: &mut Window, cx: &mut App) -> AnyView {
@@ -356,12 +366,20 @@ fn control_press(selected: bool, p: Palette) -> impl FnOnce(StyleRefinement) -> 
     }
 }
 
+fn focus_border(p: Palette) -> impl FnOnce(Stateful<Div>) -> Stateful<Div> {
+    move |button| {
+        button.when(p.show_focus, |s| {
+            s.focus(move |s| s.border_color(rgb(p.focus_ring())))
+        })
+    }
+}
+
 fn control_base(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
     button_shape(id, p)
         .text_color(rgb(p.control_text(selected)))
         .when(selected, |s| s.bg(rgb(p.tint)))
         .active(control_press(selected, p))
-        .focus(move |s| s.border_color(rgb(p.focus_ring())))
+        .map(focus_border(p))
 }
 
 pub fn control(id: impl Into<ElementId>, selected: bool, p: Palette) -> Stateful<Div> {
@@ -444,14 +462,13 @@ fn option_corners((index, count): (usize, usize), progress: f32) -> (Rems, Rems)
 fn choice_row(
     id: impl Into<ElementId>,
     name: &'static str,
-    selected: bool,
+    frame: crate::motion::ChoiceFrame,
     preview: impl IntoElement,
     position: (usize, usize),
-    motion: &crate::motion::ChoiceMotion,
     p: Palette,
 ) -> Stateful<Div> {
-    let progress = motion.progress(name, selected);
-    let (top, bottom) = option_corners(position, progress);
+    let selected = frame.selected;
+    let (top, bottom) = option_corners(position, frame.progress);
     row_control(id, selected, p.for_row(selected))
         .debug_selector(|| name.to_owned())
         .w_full()
@@ -469,12 +486,9 @@ fn choice_row(
         )
         .child(div().flex_1())
         .child(preview)
-        .child(
-            row()
-                .size(dp(16.))
-                .flex_shrink_0()
-                .when(selected, |r| r.child(Symbol::Check.icon(p.accent))),
-        )
+        .child(row().size(dp(16.)).flex_shrink_0().when(selected, |r| {
+            r.child(animated_tick(p.accent, 16, frame.tick_started))
+        }))
 }
 
 fn sidebar_indicator_quad(
@@ -592,8 +606,7 @@ fn settings_badge(p: Palette) -> Div {
     header_badge(fill, p).absolute().top(dp(2.)).right(dp(2.))
 }
 
-fn animated_switch(slide: &crate::motion::Slide, p: Palette) -> Div {
-    let progress = slide.value();
+fn animated_switch(progress: f32, p: Palette) -> Div {
     let (track, thumb) = p.switch_colors(progress);
     row()
         .w(dp(26.))
@@ -603,6 +616,7 @@ fn animated_switch(slide: &crate::motion::Slide, p: Palette) -> Div {
         .bg(rgb(track))
         .child(
             div()
+                .flex_shrink_0()
                 .ml(dp(11. * progress))
                 .size(dp(9.))
                 .rounded_full()
@@ -743,7 +757,7 @@ impl Viewer {
                     .when(!leading, |s| s.flex_shrink_0().px_2())
                     .border(p.border_width)
                     .border_color(transparent_black())
-                    .focus(move |s| s.border_color(rgb(p.focus_ring())))
+                    .map(focus_border(p))
                     .rounded_l(if leading { dp(17.) } else { radius })
                     .rounded_r(if leading { radius } else { dp(17.) })
                     .bg(rgb(p.surface(Surface::Layer)))
@@ -830,12 +844,12 @@ impl Viewer {
             .group_hover(GROUP, hover_style::control(selected, p))
             .group_active(GROUP, control_press(selected, p))
             .border(p.border_width)
-            .border_color(if self.notes_button_focus.is_focused(w) {
+            .border_color(if p.show_focus && self.notes_button_focus.is_focused(w) {
                 rgb(p.focus_ring()).into()
             } else {
                 transparent_black()
             })
-            .child(Symbol::Notes.icon(p.control_text(selected)));
+            .child(Symbol::Message.icon(p.control_text(selected)));
         row()
             .id("notes-tab")
             .debug_selector(|| "Notes".into())
@@ -1153,7 +1167,7 @@ impl Viewer {
                         .bg(rgb(p.panel))
                         .into_any_element()
                 } else {
-                    input(field, p, w, cx).bg(rgb(p.panel)).into_any_element()
+                    filter_input(field, p, w, cx).into_any_element()
                 })
         };
         let patterns = column()
@@ -1180,16 +1194,19 @@ impl Viewer {
         let switches = std::iter::once(reviewed).chain(patterns_by_type);
         for ((preset, (name, patterns)), focus) in switches.zip(&self.filter_switch_focus) {
             let slide = preset.map_or(&self.reviewed_slide, |i| &self.preset_slides[i]);
-            let switch = animated_switch(slide, p)
+            let switch = animated_switch(slide.value_at(cx.background_executor().now()), p)
                 .debug_selector(move || format!("{name} switch"))
                 .relative()
-                .when(!self.files.enabled && focus.is_focused(w), |s| {
-                    s.child(
-                        pill_outline(p.focus_ring(), p.border_width)
-                            .inset(dp(-3.))
-                            .debug_selector(|| "Filter switch focus".into()),
-                    )
-                });
+                .when(
+                    p.show_focus && !self.files.enabled && focus.is_focused(w),
+                    |s| {
+                        s.child(
+                            pill_outline(p.focus_ring(), p.border_width)
+                                .inset(dp(-3.))
+                                .debug_selector(|| "Filter switch focus".into()),
+                        )
+                    },
+                );
             let toggle = row()
                 .id(name)
                 .debug_selector(move || name.into())
@@ -1205,10 +1222,12 @@ impl Viewer {
                 .on_click(cx.listener(move |v, _, _, cx| {
                     if let Some(i) = preset {
                         v.state.presets[i] = !v.state.presets[i];
-                        v.preset_slides[i].set(!v.state.presets[i]);
+                        v.preset_slides[i]
+                            .set_at(!v.state.presets[i], cx.background_executor().now());
                     } else {
                         v.state.show_reviewed = !v.state.show_reviewed;
-                        v.reviewed_slide.set(v.state.show_reviewed);
+                        v.reviewed_slide
+                            .set_at(v.state.show_reviewed, cx.background_executor().now());
                     }
                     v.refilter(cx);
                     v.save()
@@ -1289,41 +1308,6 @@ impl Viewer {
                 )
             })
     }
-    fn diff_layout_selector(&self, w: &Window, cx: &Context<Self>) -> Div {
-        let p = self.colors;
-        let bind = self.layout_focus.bind(w, &self.settings_scroll);
-        let options = [("Inline", Symbol::Inline), ("Side by side", Symbol::Split)];
-        row()
-            .gap_1()
-            .bg(rgb(p.panel))
-            .w_full()
-            .p_1()
-            .rounded_t(dp(20.))
-            .rounded_b(dp(GROUP_INNER_RADIUS))
-            .children(
-                options
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (name, icon))| {
-                        let split = index == 1;
-                        let selected = self.state.split == split;
-                        let ink = if selected { p.accent } else { p.dim };
-                        let segment = button(
-                            ("diff-layout", index),
-                            name,
-                            selected,
-                            p,
-                            cx,
-                            move |v, _, cx| v.switch_layout(split, cx),
-                        )
-                        .gap_1()
-                        .flex_row_reverse()
-                        .child(icon.icon(ink));
-                        bind(segment.flex_1(), index, selected)
-                    }),
-            )
-    }
-
     fn toolbar(&mut self, frame: WorkspaceFrame, cx: &Context<Self>) -> Div {
         let p = self.colors;
         let switching = self.is_loading(LoadTrigger::Repository);
@@ -1767,8 +1751,9 @@ impl Viewer {
                     .child(TrackStyle::RoundedBottom(CARD_RADIUS).scrollbar(bar_id, scroll, p)),
             )
     }
-    fn header_paths(&self, file: &crate::git::File, w: &Window) -> Div {
-        let path = |path: &std::path::Path| {
+    fn header_paths(&self, fi: usize, w: &Window) -> Div {
+        let file = &self.review.files[fi];
+        let path = |path: &std::path::Path, selector: &'static str| {
             let style = TextStyle {
                 color: rgb(self.colors.dim).into(),
                 ..w.text_style()
@@ -1776,29 +1761,31 @@ impl Viewer {
             self.styled_fitted_label(&path.to_string_lossy(), px(11.), style, w)
                 .max_w_full()
                 .h(dp(15.))
+                .debug_selector(move || format!("{selector}-{fi}"))
         };
+        let paths = row().flex_1().min_w_0().pr_2();
         if file.status == 'R' {
-            row()
-                .min_w_0()
+            paths
                 .max_h(dp(30.))
                 .overflow_hidden()
                 .flex_wrap()
                 .gap_x(dp(4.))
-                .child(path(&file.before))
+                .child(path(&file.before, "old-path"))
                 .child(
                     row()
                         .min_w_0()
                         .max_w_full()
                         .gap(dp(4.))
-                        .child(Symbol::Moved.icon(self.colors.dim))
-                        .child(path(&file.path)),
+                        .child(
+                            Symbol::Moved
+                                .icon(self.colors.dim)
+                                .debug_selector(move || format!("rename-arrow-{fi}")),
+                        )
+                        .child(path(&file.path, "new-path")),
                 )
         } else {
-            path(
-                file.path
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("")),
-            )
+            let directory = file.path.parent().filter(|dir| !dir.as_os_str().is_empty());
+            paths.when_some(directory, |row, dir| row.child(path(dir, "directory-path")))
         }
     }
 
@@ -1839,12 +1826,16 @@ impl Viewer {
             }))
     }
 
-    pub(crate) fn file_header(&self, fi: usize, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
+    fn copy_file_path(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            path.to_string_lossy().into_owned(),
+        ));
+        self.path_success("File path copied", path, cx);
+    }
+
+    fn diff_header_identity(&self, fi: usize, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let f = &self.review.files[fi];
         let p = self.colors;
-        let base = div().flex().w_full().min_w_0();
-        let closed = self.collapsed.contains(&fi);
-        let location = Location::Diff(fi);
         let hint = paths_tooltip(f);
         let style = TextStyle {
             color: rgb(p.text).into(),
@@ -1855,19 +1846,46 @@ impl Viewer {
             .styled_fitted_label(f.name(), px(14.), style, w)
             .id(("file-name", fi))
             .debug_selector(|| format!("file-name-{fi}"));
+        let chevron = if self.collapsed.contains(&fi) {
+            Symbol::Disclosure
+        } else {
+            Symbol::Next
+        };
         let identity = row()
-            .min_w_0()
-            .flex_1()
+            .h_full()
+            .pl_3()
+            .pr_2()
             .gap_2()
+            .min_w_0()
+            .max_w(relative(0.65))
+            .child(chevron.icon(p.dim))
             .child(crate::file_icons::icon(f, p.dark, 16.))
-            .child(title.max_w(relative(0.54)))
+            .child(title)
             .when_some(file_badge(f.status, p, 16), |r, b| {
                 r.child(
                     b.id(("file-status", fi))
                         .debug_selector(|| format!("file-status-{fi}")),
                 )
-            })
-            .child(div().min_w_0().flex_1().child(self.header_paths(f, w)));
+            });
+        let toggle = row()
+            .id(("file-identity", fi))
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .cursor_pointer()
+            .tooltip(move |w, cx| tooltip(hint.clone(), w, cx))
+            .child(identity)
+            .child(self.header_paths(fi, w));
+        self.header_control(Location::Diff(fi), toggle, cx, move |v, _, _| {
+            v.toggle_file(fi)
+        })
+    }
+
+    pub(crate) fn file_header(&self, fi: usize, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let f = &self.review.files[fi];
+        let p = self.colors;
+        let base = div().flex().w_full().min_w_0();
+        let closed = self.collapsed.contains(&fi);
         base.h(dp(HEADER_HEIGHT))
             .overflow_hidden()
             .id(("card-title", fi))
@@ -1881,74 +1899,52 @@ impl Viewer {
                     .id(("header", self.mounted_revision))
                     .w_full()
                     .min_w_0()
-                    .pl_3()
+                    .h_full()
                     .pr_1()
-                    .py(dp(DIFF_BAND_PADDING))
-                    .gap_2()
-                    .child(
-                        self.header_control(
-                            location,
-                            row()
-                                .id(("toggle-file", fi))
-                                .gap_2()
-                                .min_w_0()
-                                .flex_1()
-                                .cursor_pointer()
-                                .tooltip(move |w, cx| tooltip(hint.clone(), w, cx))
-                                .child(
-                                    if closed {
-                                        Symbol::Disclosure
-                                    } else {
-                                        Symbol::Next
-                                    }
-                                    .icon(p.dim),
-                                )
-                                .child(identity),
-                            cx,
-                            move |v, _, _| v.toggle_file(fi),
-                        ),
-                    )
-                    .child(list_button(
-                        self.review_checkbox(fi, cx),
-                        !self.files.enabled,
-                    ))
-                    .when_some(self.previews.pair(fi).filter(|_| !closed), |r, pair| {
-                        if pair.svg() && !f.binary {
-                            r.child(self.svg_toggle(fi, cx))
-                        } else {
-                            self.playback_button(
-                                r,
-                                crate::image_preview::Location::Diff(fi),
-                                pair,
-                                cx,
-                            )
-                        }
-                    })
-                    .child(
-                        self.header_control(
-                            location,
-                            icon_control(
-                                ("add-file-note", fi),
-                                "Add note",
-                                Symbol::AddNote,
-                                false,
-                                p,
-                            )
-                            .debug_selector(move || format!("add-file-note-{fi}")),
-                            cx,
-                            move |v, w, cx| v.begin_file_note(fi, w, cx),
-                        )
-                        .map(|button| list_button(button, !self.files.enabled)),
-                    )
-                    .child(
-                        self.editor_button(("open", fi), location, cx, move |v, cx| {
-                            v.open_file(fi, cx)
-                        })
-                        .debug_selector(move || format!("open-file-{fi}"))
-                        .map(|button| list_button(button, !self.files.enabled)),
-                    ),
+                    .child(self.diff_header_identity(fi, w, cx))
+                    .child(self.diff_header_actions(fi, cx)),
             )
     }
+
+    fn diff_header_actions(&self, fi: usize, cx: &Context<Self>) -> Div {
+        let p = self.colors;
+        let location = Location::Diff(fi);
+        let closed = self.collapsed.contains(&fi);
+        row()
+            .gap_2()
+            .flex_shrink_0()
+            .child(list_button(
+                self.review_checkbox(fi, cx),
+                !self.files.enabled,
+            ))
+            .when_some(self.previews.pair(fi).filter(|_| !closed), |r, pair| {
+                if pair.svg() && !self.review.files[fi].binary {
+                    r.child(self.svg_toggle(fi, cx))
+                } else {
+                    self.playback_button(r, location, pair, cx)
+                }
+            })
+            .child(
+                self.header_control(
+                    location,
+                    icon_control(("add-file-note", fi), "Add note", Symbol::AddNote, false, p)
+                        .debug_selector(move || format!("add-file-note-{fi}")),
+                    cx,
+                    move |v, w, cx| v.begin_file_note(fi, w, cx),
+                )
+                .map(|button| list_button(button, !self.files.enabled)),
+            )
+            .when(!self.review.files[fi].is_deleted(), |r| {
+                r.child(
+                    self.editor_button(("open", fi), location, cx, move |v, cx| {
+                        v.open_file(fi, cx)
+                    })
+                    .debug_selector(move || format!("open-file-{fi}"))
+                    .map(|button| list_button(button, !self.files.enabled)),
+                )
+            })
+    }
+
     fn editor_button(
         &self,
         id: impl Into<ElementId>,
@@ -1981,10 +1977,11 @@ impl Viewer {
             .tooltip(move |w, cx| tooltip(tip, w, cx))
             .child(
                 row()
+                    .debug_selector(move || format!("review-box-{file}"))
                     .size(dp(16.))
                     .justify_center()
                     .rounded(dp(4.))
-                    .border(p.border_width)
+                    .border(dp(1.5))
                     .border_color(rgb(if checked {
                         p.accent_outline(p.surface(Surface::Header))
                             .unwrap_or(p.accent_fill)
@@ -1992,8 +1989,9 @@ impl Viewer {
                         p.dim
                     }))
                     .when(checked, |s| {
-                        s.bg(rgb(p.accent_fill)).child(review_tick(
+                        s.bg(rgb(p.accent_fill)).child(animated_tick(
                             p.on_accent,
+                            12,
                             self.check_started.get(&file).copied(),
                         ))
                     }),
@@ -2553,16 +2551,17 @@ impl Viewer {
             let option = choice_row(
                 (setting.title(), i),
                 name,
-                selected,
+                picker
+                    .motion
+                    .frame(name, selected, cx.background_executor().now()),
                 swatch,
                 (i, choices.len()),
-                &picker.motion,
                 p,
             )
             .debug_selector(|| format!("{} {name}", setting.title()))
-            .on_click(cx.listener(move |v, event, w, cx| {
+            .on_click(cx.listener(move |v, _, w, cx| {
                 if matches!(choice, ColorChoice::Custom(_)) {
-                    v.toggle_swatches(setting, event, w, cx);
+                    v.toggle_swatches(setting, w, cx);
                 } else {
                     v.select_color(setting, choice, w, cx);
                 }
@@ -2640,15 +2639,16 @@ impl Viewer {
                     )),
                 )
             }));
+        let now = cx.background_executor().now();
         let bind_font = self.font_focus.bind(w, &self.settings_scroll);
         let font_rows = self.code_fonts.iter().enumerate().map(|(i, &family)| {
             choice_row(
                 family,
                 family,
-                self.state.code_font == family,
+                self.choices
+                    .frame(family, self.state.code_font == family, now),
                 div(),
                 (i, self.code_fonts.len()),
-                &self.choices,
                 p,
             )
             .map(|row| bind_font(row, i, self.state.code_font == family))
@@ -2678,15 +2678,15 @@ impl Viewer {
             choice_row(
                 ("theme", i),
                 name,
-                self.state.theme == name,
+                self.choices.frame(name, self.state.theme == name, now),
                 swatch,
                 (i, THEMES.len()),
-                &self.choices,
                 p,
             )
             .map(|row| bind_theme(row, i, self.state.theme == name))
             .on_click(cx.listener(move |v, _, w, cx| {
-                v.choices.select(&v.state.theme, name);
+                v.choices
+                    .select_at(&v.state.theme, name, cx.background_executor().now());
                 v.state.theme = name.into();
                 v.set_theme(w, cx);
                 v.save();
@@ -2701,15 +2701,15 @@ impl Viewer {
             choice_row(
                 name,
                 name,
-                self.state.editor == name,
+                self.choices.frame(name, self.state.editor == name, now),
                 logo,
                 (i, EDITORS.len()),
-                &self.choices,
                 p,
             )
             .map(|row| bind_editor(row, i, self.state.editor == name))
             .on_click(cx.listener(move |v, _, _, cx| {
-                v.choices.select(&v.state.editor, name);
+                v.choices
+                    .select_at(&v.state.editor, name, cx.background_executor().now());
                 v.state.editor = name.into();
                 v.save();
                 cx.notify();
@@ -2721,7 +2721,8 @@ impl Viewer {
             choice_row(
                 face.label(),
                 face.label(),
-                self.state.interface_font == face,
+                self.choices
+                    .frame(face.label(), self.state.interface_font == face, now),
                 label(
                     "Aa",
                     if self.state.interface_font == face {
@@ -2732,13 +2733,15 @@ impl Viewer {
                 )
                 .font_family(face.family()),
                 (i, faces.len()),
-                &self.choices,
                 p,
             )
             .map(|row| bind_face(row, i, self.state.interface_font == face))
             .on_click(cx.listener(move |v, _, _, cx| v.select_interface_font(face, cx)))
         });
-        let display_switch = |id: &'static str, title: &'static str, slide, position| {
+        let display_switch = |id: &'static str,
+                              title: &'static str,
+                              slide: &crate::motion::SwitchMotion,
+                              position| {
             let (top, bottom) = option_corners(position, 0.);
             row()
                 .id(id)
@@ -2754,10 +2757,10 @@ impl Viewer {
                 .cursor_pointer()
                 .border(p.border_width)
                 .border_color(transparent_black())
-                .focus(move |s| s.border_color(rgb(p.focus_ring())))
+                .map(focus_border(p))
                 .child(label(title, p.text))
                 .child(div().flex_1())
-                .child(animated_switch(slide, p))
+                .child(animated_switch(slide.value_at(now), p))
         };
         let layouts = self.diff_layout_selector(w, cx);
         let whitespace = display_switch(
@@ -2777,7 +2780,8 @@ impl Viewer {
         .debug_selector(|| "Show line signs".into())
         .on_click(cx.listener(|v, _, _, cx| {
             v.state.show_line_signs = !v.state.show_line_signs;
-            v.signs_slide.set(v.state.show_line_signs);
+            v.signs_slide
+                .set_at(v.state.show_line_signs, cx.background_executor().now());
             v.rebuild();
             v.save();
             cx.notify();
@@ -2791,7 +2795,10 @@ impl Viewer {
         .debug_selector(|| "Show folder line counts".into())
         .on_click(cx.listener(|v, _, _, cx| {
             v.state.show_folder_line_counts = !v.state.show_folder_line_counts;
-            v.folder_counts_slide.set(v.state.show_folder_line_counts);
+            v.folder_counts_slide.set_at(
+                v.state.show_folder_line_counts,
+                cx.background_executor().now(),
+            );
             v.save();
             cx.notify();
         }));
@@ -2805,7 +2812,8 @@ impl Viewer {
         .on_click(cx.listener(|v, _, _, cx| {
             v.finish_tab_cycle(cx);
             v.state.cycle_recent_tabs = !v.state.cycle_recent_tabs;
-            v.recent_tabs_slide.set(v.state.cycle_recent_tabs);
+            v.recent_tabs_slide
+                .set_at(v.state.cycle_recent_tabs, cx.background_executor().now());
             v.save();
             cx.notify();
         }));
@@ -2878,18 +2886,18 @@ impl Viewer {
                     .child(scroll_button(folder_counts, &self.settings_scroll)),
             ))
             .child(group(
-                "File tabs",
+                "Tabs",
                 settings_options().child(scroll_button(recent_tabs, &self.settings_scroll)),
+            ))
+            .child(group(
+                "Language servers",
+                self.language_server_settings(w, cx),
             ))
             .child(group(
                 "Animations",
                 settings_options().children(
                     animations.map(|button| scroll_button(button, &self.settings_scroll)),
                 ),
-            ))
-            .child(group(
-                "Language servers",
-                self.language_server_settings(w, cx),
             ))
             .child(group(
                 "Interface font",
@@ -3153,53 +3161,6 @@ fn styles(
         .collect()
 }
 impl Viewer {
-    fn editor_choice(&self, choice: &crate::editor::Mismatch, cx: &Context<Self>) -> Div {
-        let p = self.colors.for_dialog();
-        let request = self.editor_request;
-        let name = choice
-            .local
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let message = format!(
-            "The local copy of {name} differs from the reviewed revision. Line numbers may differ."
-        );
-        column().gap_2().child(warning(message, p)).child(
-            row()
-                .id(("editor-choice", request))
-                .flex_wrap()
-                .gap_1()
-                .child(button(
-                    "snapshot-choice",
-                    "Open snapshot",
-                    true,
-                    p,
-                    cx,
-                    move |v, _, cx| v.open_editor_choice(request, true, cx),
-                ))
-                .child(button(
-                    "local-choice",
-                    "Open local",
-                    false,
-                    p,
-                    cx,
-                    move |v, _, cx| v.open_editor_choice(request, false, cx),
-                ))
-                .child(button(
-                    "editor-cancel",
-                    "Cancel",
-                    false,
-                    p,
-                    cx,
-                    move |v, _, _| {
-                        if v.editor_request == request {
-                            v.editor_warning = None
-                        }
-                    },
-                )),
-        )
-    }
-
     fn feedback_card(&self, p: Palette) -> Div {
         column()
             .occlude()
@@ -3212,31 +3173,92 @@ impl Viewer {
             .shadow(Elevation::Menu.shadows(self.state.zoom))
     }
 
-    fn editor_prompt(&self, toasts: Option<&ToastLayout>, cx: &Context<Self>) -> Option<Div> {
-        let (choice, _) = self.editor_warning.as_ref()?;
-        let bottom =
-            if self.attribution(self.mode()).is_some() || self.review.source_worktree.is_some() {
-                PANE_GAP + FLOATING_INSET + 32.
-            } else {
-                16.
-            };
-        Some(
-            column()
-                .absolute()
-                .bottom(dp(bottom))
-                .right(dp(16.))
-                .items_end()
-                .max_w(relative(0.9))
-                .when_some(toasts, |s, layout| layout.avoid_children(s))
-                .child(
-                    self.feedback_card(self.colors.for_dialog())
-                        .debug_selector(|| "Editor prompt".into())
-                        .pr_4()
-                        .py_2()
-                        .max_w_full()
-                        .child(self.editor_choice(choice, cx)),
-                ),
-        )
+    fn editor_dialog(
+        &self,
+        path: &std::path::Path,
+        w: &mut Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let request = self.editor_request;
+        let entrance = self.entrance(("editor-dialog-entry", request), w, cx);
+        let zoom = self.state.zoom;
+        let width = zoom.px(420.).min(w.viewport_size().width - zoom.px(16.));
+        let p = self.colors.for_dialog();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let message = format!(
+            "Your local copy of {name} differs from the version in this review. The contents of the file will be different."
+        );
+        let cancel = move |v: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+            if v.editor_request == request {
+                v.editor_warning = None;
+                w.focus(&v.focus);
+                cx.notify();
+            }
+        };
+        let confirm = move |v: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+            if v.editor_request == request {
+                v.confirm_local_copy(request, cx);
+                w.focus(&v.focus);
+                cx.notify();
+            }
+        };
+        let panel = popup_surface(("editor-dialog", request), p, zoom)
+            .debug_selector(|| "Editor dialog".into())
+            .w(width * entrance.scale)
+            .rounded(dp(28.))
+            .p(dp(24.))
+            .child(
+                label("Open local copy?", p.text)
+                    .mb(dp(16.))
+                    .text_size(dp(15.))
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(label(message, p.dim).mb(dp(24.)))
+            .child(
+                row()
+                    .justify_end()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        button("editor-cancel", "Cancel", false, p, cx, cancel)
+                            .track_focus(&self.editor_cancel_focus),
+                    )
+                    .child(
+                        button("editor-confirm", "Open anyway", true, p, cx, confirm)
+                            .track_focus(&self.editor_confirm_focus),
+                    ),
+            );
+        if !self.editor_cancel_focus.is_focused(w) && !self.editor_confirm_focus.is_focused(w) {
+            w.focus(&self.editor_confirm_focus);
+        }
+        popup_backdrop("editor-backdrop")
+            .font_family(self.state.interface_font.family())
+            .line_height(relative(1.35))
+            .bg(theme::dialog_backdrop().opacity(entrance.opacity))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _, w, cx| {
+                    cx.stop_propagation();
+                    cancel(v, w, cx);
+                }),
+            )
+            .capture_key_down(cx.listener(move |v, event: &KeyDownEvent, w, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => cancel(v, w, cx),
+                    "enter" | "space" => {
+                        v.popup_keys.consume(&event.keystroke);
+                        if v.editor_cancel_focus.is_focused(w) {
+                            cancel(v, w, cx);
+                        } else {
+                            confirm(v, w, cx);
+                        }
+                    }
+                    _ => return,
+                }
+                w.prevent_default();
+                cx.stop_propagation();
+            }))
+            .child(entrance.panel(panel, Placement::Center))
     }
 }
 
@@ -3284,27 +3306,28 @@ impl Render for Viewer {
             || !self.note_transfers.is_empty()
             || !self.note_exits.is_empty()
             || self.find_slide.moving()
-            || (self.find_open && self.choices.moving())
+            || (self.find_open && self.choices.moving_at(now))
             || self.filters_slide.moving()
             || (!self.files.enabled
                 && self.filters_open
-                && (self.reviewed_slide.moving() || self.preset_slides.iter().any(|s| s.moving())))
+                && (self.reviewed_slide.moving_at(now)
+                    || self.preset_slides.iter().any(|s| s.moving_at(now))))
             || self.resolved_slide.moving()
             || self.segment_motion.iter().any(|s| s.moving())
             || self.panel_slide.moving()
             || self.sidebar_slide.moving()
             || (self.page == Page::Settings
-                && (self.whitespace_slide.moving()
-                    || self.signs_slide.moving()
-                    || self.folder_counts_slide.moving()
-                    || self.recent_tabs_slide.moving()
-                    || self.animation_switches.iter().any(|s| s.moving())))
+                && (self.layout_slide.moving_at(now)
+                    || self.whitespace_slide.moving_at(now)
+                    || self.signs_slide.moving_at(now)
+                    || self.folder_counts_slide.moving_at(now)
+                    || self.recent_tabs_slide.moving_at(now)
+                    || self.animation_switches.iter().any(|s| s.moving_at(now))))
             || (self.page == Page::Settings
-                && (self.choices.moving()
-                    || self
-                        .color_pickers
-                        .iter()
-                        .any(|picker| picker.motion.moving() || picker.hue_motion.moving())))
+                && (self.choices.moving_at(now)
+                    || self.color_pickers.iter().any(|picker| {
+                        picker.motion.moving_at(now) || picker.hue_motion.moving_at(now)
+                    })))
         {
             w.request_animation_frame();
         }
@@ -3331,7 +3354,13 @@ impl Render for Viewer {
                 s.capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
                     match e.keystroke.key.as_str() {
                         "escape" => v.dismiss_group_dialog(w, cx),
-                        "enter" => v.confirm_group(w, cx),
+                        "enter"
+                            if v.group_confirm_focus.is_focused(w)
+                                || v.ui.quick.read(cx).focus_handle(cx).is_focused(w) =>
+                        {
+                            v.popup_keys.consume(&e.keystroke);
+                            v.confirm_group(w, cx)
+                        }
                         _ => return,
                     }
                     w.prevent_default();
@@ -3409,10 +3438,6 @@ impl Render for Viewer {
                     v.dismiss_group_dialog(w, cx);
                     return;
                 }
-                if v.editor_warning.take().is_some() {
-                    cx.notify();
-                    return;
-                }
                 if v.definition_pending() {
                     v.cancel_definition();
                     cx.notify();
@@ -3422,7 +3447,7 @@ impl Render for Viewer {
                     return;
                 }
                 if v.diff_menu.is_some() {
-                    v.dismiss_diff_menu(w, cx);
+                    v.escape_diff_menu(w, cx);
                     return;
                 }
                 if v.picker.is_some() {
@@ -3511,7 +3536,6 @@ impl Render for Viewer {
                     && self.shortcut_panel.is_none(),
                 |root| root.child(self.hover_card(w, cx)),
             )
-            .children(self.editor_prompt(toast_layout.as_ref(), cx))
             .when_some(toast_layout, |root, layout| {
                 root.child(self.toast_stack(server_toast, toasts, layout, cx))
             })
@@ -3536,18 +3560,29 @@ impl Render for Viewer {
             .on_action(cx.listener(|v, _: &ZoomIn, w, cx| v.change_zoom(1, w, cx)))
             .on_action(cx.listener(|v, _: &ZoomOut, w, cx| v.change_zoom(-1, w, cx)))
             .on_action(cx.listener(|v, _: &ActualSize, w, cx| v.change_zoom(0, w, cx)))
-            .when(!self.review_busy() && self.group_dialog.is_none(), |s| {
-                s.on_action(cx.listener(|v, _: &ShowShortcuts, w, cx| v.open_shortcuts(w, cx)))
-                    .on_action(cx.listener(|v, _: &Preferences, w, cx| {
-                        v.close_shortcuts(w, cx);
-                        v.dismiss_picker(w, cx);
-                        v.toggle_panel(Page::Settings, w, cx)
-                    }))
-            })
+            .when(
+                !self.review_busy() && self.group_dialog.is_none() && self.editor_warning.is_none(),
+                |s| {
+                    s.on_action(cx.listener(|v, _: &ShowShortcuts, w, cx| v.open_shortcuts(w, cx)))
+                        .on_action(cx.listener(|v, _: &Preferences, w, cx| {
+                            v.close_shortcuts(w, cx);
+                            v.dismiss_picker(w, cx);
+                            v.toggle_panel(Page::Settings, w, cx)
+                        }))
+                },
+            )
+            .capture_key_up(cx.listener(|v, event: &KeyUpEvent, w, _| {
+                if v.popup_keys.take(&event.keystroke) {
+                    w.prevent_default();
+                }
+            }))
             .child(self.code_pointer_listener(cx))
             .child(review)
             .when_some(self.shortcut_panel.as_ref(), |root, panel| {
                 root.child(self.shortcut_overlay(panel, w, cx))
+            })
+            .when_some(self.editor_warning.as_ref(), |root, (path, _)| {
+                root.child(self.editor_dialog(path, w, cx))
             })
     }
 }
@@ -3559,6 +3594,27 @@ mod control_tests {
         sidebar_indicator_quad,
     };
     use gpui::{Bounds, Hsla, Styled, point, px, rgb, size};
+
+    #[gpui::test]
+    fn popup_fields_stay_borderless_while_filters_show_focus(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext, Focusable};
+
+        cx.update(gpui_component::init);
+        cx.add_empty_window().update(|w, cx| {
+            let field = cx.new(|cx| super::InputState::new(w, cx));
+            w.focus(&field.read(cx).focus_handle(cx));
+            let mut popup = super::borderless_input(&field, cx);
+            assert_eq!(popup.style().border_color, None);
+            assert_eq!(popup.style().border_widths.top, Some(px(0.).into()));
+
+            let p = Palette::new("GitHub Dark", true);
+            let mut filter = super::filter_input(&field, p, w, cx);
+            assert_eq!(
+                filter.style().border_color,
+                Some(rgb(p.focus_ring()).into())
+            );
+        });
+    }
 
     #[test]
     fn badge_gap_paints_only_the_panel_color() {

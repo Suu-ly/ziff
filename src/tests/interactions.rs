@@ -338,6 +338,55 @@ fn latest_respects_mappings_and_falls_back_for_unmapped_tracking_refs() {
 }
 
 #[test]
+fn cached_tracking_tip_requires_the_same_remote_and_mapping() {
+    use git::TrackingRef::{Cached, Existing};
+    let (upstream, local) = remote_fixture();
+    let root = local.path();
+    let main = "refs/remotes/origin/main";
+    let mut op = crate::operation::Operation::default();
+    let initial = op.fetch_latest(root, [Existing(main)]).unwrap();
+    let progress = op.track();
+    assert!(
+        op.fetch_latest(root, [Cached(&initial[0])])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(progress.is_empty());
+
+    run(
+        root,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/topic:refs/remotes/origin/main",
+        ],
+    );
+    let mapped = op.fetch_latest(root, [Cached(&initial[0])]).unwrap();
+    assert_eq!(progress.try_recv().unwrap(), "Fetching remote branches…");
+    assert_eq!(
+        revision_id(root, main),
+        revision_id(upstream.path(), "topic")
+    );
+
+    let other = panels::comparison(1);
+    run(
+        other.path(),
+        &["commit", "--allow-empty", "-qm", "new upstream"],
+    );
+    run(
+        root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            other.path().to_str().unwrap(),
+        ],
+    );
+    op.fetch_latest(root, [Cached(&mapped[0])]).unwrap();
+    assert_eq!(revision_id(root, main), revision_id(other.path(), "topic"));
+}
+
+#[test]
 fn latest_protects_a_discovered_destination_claimed_by_another_remote() {
     let (upstream, local) = remote_fixture();
     let root = local.path();
@@ -420,8 +469,74 @@ fn latest_rejects_ambiguous_and_excluded_branches_before_fetching() {
     }
 }
 
+pub(super) fn choose_branch(
+    view: &gpui::Entity<crate::viewer::Viewer>,
+    cx: &mut VisualTestContext,
+    side: RefSide,
+    name: &str,
+) {
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.pick_revision(PickerKind::Branch(side), w, cx);
+            let id = v
+                .picker
+                .as_ref()
+                .unwrap()
+                .branches
+                .iter()
+                .position(|b| b.name == name)
+                .unwrap();
+            v.choose_result(id, w, cx);
+        })
+    });
+    cx.run_until_parked();
+}
+
 #[gpui::test]
-fn selecting_and_refreshing_latest_fetches_both_tracking_refs(cx: &mut gpui::TestAppContext) {
+fn local_picks_reuse_the_remote_target_for_one_hour_from_fetch(cx: &mut gpui::TestAppContext) {
+    let (upstream, local) = remote_fixture();
+    let origin = upstream.path();
+    let root = local.path();
+    run(root, &["branch", "feature"]);
+    let original = revision_id(root, "main");
+    let advanced = revision_id(origin, "topic");
+    let (_data, view, cx) = open_view(&local, cx);
+    let choose = |cx: &mut VisualTestContext, source: &str, expected: &str| {
+        choose_branch(&view, cx, RefSide::Source, source);
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(v.error.is_empty(), "{}", v.error);
+            assert_eq!(v.review.source, source);
+            assert_eq!(v.review.target_tip, expected);
+            assert!(v.review.pins.target.is_none());
+        });
+        assert_eq!(revision_id(root, "origin/main"), expected);
+    };
+
+    // A tracking ref present at startup has no verified fetch time.
+    run(origin, &["branch", "-f", "main", "topic"]);
+    choose(cx, "feature", &advanced);
+    run(origin, &["branch", "-f", "main", &original]);
+    advance_animation(cx, 3_599_999);
+    choose(cx, "main", &advanced);
+    advance_animation(cx, 1);
+    choose(cx, "feature", &original);
+
+    // A missing ref invalidates the snapshot even within the new hour.
+    run(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    run(origin, &["branch", "-f", "main", "topic"]);
+    choose(cx, "main", &advanced);
+
+    run(origin, &["branch", "-f", "main", &original]);
+    for checkout in [origin, root] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.open_checkout(checkout.into(), cx)));
+        cx.run_until_parked();
+    }
+    choose(cx, "feature", &original);
+}
+
+#[gpui::test]
+fn picking_fetches_the_selected_remote_and_refresh_fetches_both(cx: &mut gpui::TestAppContext) {
     let (upstream, local) = remote_fixture();
     let origin = upstream.path();
     let root = local.path();
@@ -431,23 +546,6 @@ fn selecting_and_refreshing_latest_fetches_both_tracking_refs(cx: &mut gpui::Tes
         &["update-ref", "refs/remotes/origin/topic", &original],
     );
     let (_data, view, cx) = open_view(&local, cx);
-    let choose = |cx: &mut VisualTestContext, side, name| {
-        cx.update(|w, cx| {
-            view.update(cx, |v, cx| {
-                v.pick_revision(PickerKind::Branch(side), w, cx);
-                let id = v
-                    .picker
-                    .as_ref()
-                    .unwrap()
-                    .branches
-                    .iter()
-                    .position(|b| b.name == name)
-                    .unwrap();
-                v.choose_result(id, w, cx);
-            })
-        });
-        cx.run_until_parked();
-    };
     let refresh = |cx: &mut VisualTestContext| {
         cx.update(|_, cx| view.update(cx, |v, cx| v.refresh(cx)));
         cx.run_until_parked();
@@ -461,12 +559,16 @@ fn selecting_and_refreshing_latest_fetches_both_tracking_refs(cx: &mut gpui::Tes
             assert!(v.load_progress().is_none());
         });
     };
-    choose(cx, RefSide::Target, "origin/main");
+    choose_branch(&view, cx, RefSide::Target, "origin/main");
     run(origin, &["branch", "-f", "main", "topic"]);
     run(origin, &["commit", "--allow-empty", "-qm", "advanced"]);
-    choose(cx, RefSide::Source, "origin/topic");
+    choose_branch(&view, cx, RefSide::Source, "origin/topic");
     let advanced = revision_id(origin, "topic");
     let tip = revision_id(origin, "main");
+    check(cx, &advanced, &original);
+    assert_eq!(revision_id(root, "origin/main"), original);
+    run(origin, &["commit", "--allow-empty", "-qm", "newer source"]);
+    choose_branch(&view, cx, RefSide::Target, "origin/main");
     check(cx, &advanced, &tip);
     assert_eq!(revision_id(root, "origin/main"), tip);
     assert_eq!(revision_id(root, "origin/topic"), advanced);
@@ -485,6 +587,7 @@ fn selecting_and_refreshing_latest_fetches_both_tracking_refs(cx: &mut gpui::Tes
     });
     cx.run_until_parked();
     run(origin, &["switch", "-q", "topic"]);
+    run(origin, &["branch", "-f", "main", &tip]);
     run(
         origin,
         &["commit", "--allow-empty", "-qm", "moved while choosing"],

@@ -860,7 +860,7 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
     let target = cx.update(|_, cx| view.read(cx).active_tab_editor_target().unwrap());
     assert_eq!(target.line, 1);
     assert_eq!(
-        target.resolve(data.path()).unwrap().canonicalize().unwrap(),
+        target.resolve().unwrap().canonicalize().unwrap(),
         checkout.join("a/same.rs").canonicalize().unwrap()
     );
 
@@ -1111,12 +1111,12 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
     assert_eq!(target.path, Path::new("a/same.rs"));
     // The pinned worktree now differs from the reviewed contents.
     fs::write(checkout.join("a/same.rs"), "// work in progress\n").unwrap();
-    let snapshot = target.resolve(data.path()).unwrap();
     assert_eq!(
-        fs::read_to_string(&snapshot).unwrap(),
-        "// a\nfn stable() {}\n"
+        target.destination().unwrap(),
+        crate::editor::Destination::ConfirmLocal(
+            checkout.join("a/same.rs").canonicalize().unwrap()
+        )
     );
-    assert!(fs::metadata(&snapshot).unwrap().permissions().readonly());
     let generation = cx.update(|_, cx| view.read(cx).files.generation);
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
@@ -1201,10 +1201,7 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
     assert!(cx.debug_bounds("Open source file").is_some());
     let binary = cx.update(|_, cx| view.read(cx).active_tab_editor_target().unwrap());
     assert_eq!(binary.line, 1);
-    assert_eq!(
-        fs::read(binary.resolve(data.path()).unwrap()).unwrap(),
-        [0, 1, 2]
-    );
+    assert_eq!(fs::read(binary.resolve().unwrap()).unwrap(), [0, 1, 2]);
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
             v.close_file_tab(v.files.active.unwrap(), w, cx);

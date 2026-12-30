@@ -53,15 +53,14 @@ fn private_snapshot_preserves_index_and_includes_working_files() {
     assert_eq!(author(1).author, "Reviewer");
     assert!(review.local_revision(&author(2).sha));
     let editor = crate::editor::EditorTarget::source_file(&review, path, 2);
-    let cache = tempfile::tempdir().unwrap();
     assert_eq!(
-        editor.resolve(cache.path()).unwrap(),
+        editor.resolve().unwrap(),
         root.join(path).canonicalize().unwrap()
     );
     fs::write(root.join(path), "keep\n40\n").unwrap();
     assert_eq!(
-        fs::read(editor.resolve(cache.path()).unwrap()).unwrap(),
-        b"keep\n30\n"
+        editor.destination().unwrap(),
+        crate::editor::Destination::ConfirmLocal(root.join(path).canonicalize().unwrap())
     );
     assert_ne!(load().head, review.head);
     assert_eq!(

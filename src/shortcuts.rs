@@ -347,10 +347,108 @@ pub struct ShortcutPanel {
     pub error: String,
     pub scroll: ScrollHandle,
     pub edge: crate::motion::ScrollEdge,
-    _keys: Subscription,
+}
+
+struct ConfirmationFocus<'a> {
+    confirm: &'a FocusHandle,
+    cancel: &'a FocusHandle,
+}
+
+impl ConfirmationFocus<'_> {
+    fn handle_tab(&self, stroke: &Keystroke, w: &mut Window) -> bool {
+        if stroke.key != "tab" || !stroke.modifiers.is_subset_of(&Modifiers::shift()) {
+            return false;
+        }
+        // Both Tab directions cycle between the only two actions.
+        w.focus(if self.cancel.is_focused(w) {
+            self.confirm
+        } else {
+            self.cancel
+        });
+        true
+    }
 }
 
 impl Viewer {
+    // Bound actions (including Tab) can run before a view receives key down.
+    pub(crate) fn observe_keyboard(w: &Window, cx: &mut Context<Self>) -> Subscription {
+        let owner = cx.weak_entity();
+        let window = w.window_handle().window_id();
+        cx.intercept_keystrokes(move |event, w, cx| {
+            if w.window_handle().window_id() != window {
+                return;
+            }
+            let _ = owner.update(cx, |viewer, cx| {
+                viewer.set_focus_visible(true, cx);
+                let stroke = &event.keystroke;
+                // A fresh press supersedes an unobserved release (e.g. after blur).
+                viewer.popup_keys.take(stroke);
+                let handled = if let Some(dialog) = viewer.confirmation_focus() {
+                    dialog.handle_tab(stroke, w)
+                } else if viewer.shortcut_panel.is_some() {
+                    viewer.shortcut_panel_key(stroke, w, cx)
+                } else {
+                    viewer.tab_out_of_menu(stroke, w, cx)
+                };
+                if handled {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                }
+            });
+        })
+    }
+
+    fn confirmation_focus(&self) -> Option<ConfirmationFocus<'_>> {
+        if self.editor_warning.is_some() {
+            Some(ConfirmationFocus {
+                confirm: &self.editor_confirm_focus,
+                cancel: &self.editor_cancel_focus,
+            })
+        } else if matches!(
+            self.group_dialog.as_deref(),
+            Some(GroupDialog::Close { .. })
+        ) {
+            Some(ConfirmationFocus {
+                confirm: &self.group_confirm_focus,
+                cancel: &self.group_cancel_focus,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn tab_out_of_menu(
+        &mut self,
+        stroke: &Keystroke,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if stroke.key != "tab" || !stroke.modifiers.is_subset_of(&Modifiers::shift()) {
+            return false;
+        }
+        // Restore the menu's anchor before traversing the window's tab stops.
+        if self.diff_menu.is_some() {
+            self.dismiss_diff_menu(w, cx);
+        } else if self
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.kind.segment().is_some())
+        {
+            self.dismiss_picker(w, cx);
+        } else if self.counts_open {
+            self.counts_open = false;
+            cx.notify();
+        } else {
+            return false;
+        }
+        if stroke.modifiers.shift {
+            w.focus_prev();
+        } else {
+            w.focus_next();
+        }
+        true
+    }
+
     pub fn open_shortcuts(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_diff_menu(w, cx);
         if let Some(panel) = &self.shortcut_panel {
@@ -370,19 +468,8 @@ impl Viewer {
             .iter()
             .map(|_| cx.focus_handle().tab_stop(true))
             .collect();
+        self.set_focus_visible(true, cx);
         w.focus(&rows[0]);
-        let owner = cx.weak_entity();
-        let window = w.window_handle().window_id();
-        let keys = cx.intercept_keystrokes(move |event, w, cx| {
-            if w.window_handle().window_id() == window {
-                let _ = owner.update(cx, |viewer, cx| {
-                    if viewer.shortcut_panel_key(&event.keystroke, w, cx) {
-                        w.prevent_default();
-                        cx.stop_propagation();
-                    }
-                });
-            }
-        });
         self.shortcut_panel = Some(ShortcutPanel {
             focus,
             return_focus,
@@ -392,7 +479,6 @@ impl Viewer {
             error: String::new(),
             scroll: ScrollHandle::new(),
             edge: Default::default(),
-            _keys: keys,
         });
         cx.notify();
     }

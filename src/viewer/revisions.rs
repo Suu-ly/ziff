@@ -178,10 +178,24 @@ impl Histories {
 
 const BRANCH_TTL: Duration = Duration::from_secs(5 * 60);
 const BRANCH_RETRY: Duration = Duration::from_secs(30);
+const TIP_TTL: Duration = Duration::from_secs(60 * 60);
+
+type RecentTips = Arc<HashMap<String, (Instant, git::VerifiedTip)>>;
+
+pub(super) struct FetchedTips {
+    pub tips: Vec<git::VerifiedTip>,
+    pub at: Instant,
+}
+
+pub(super) struct LatestRefs {
+    refs: Arc<[git::Branch]>,
+    tips: RecentTips,
+}
 
 #[derive(Default)]
 pub(super) struct BranchCache {
     root: PathBuf,
+    tips: RecentTips,
     snapshot: Option<BranchSnapshot>,
     order: Arc<[usize]>,
     last_selected: [Option<usize>; 2],
@@ -197,29 +211,41 @@ struct BranchSnapshot {
 }
 
 impl ComparisonRequest {
+    fn tracking<'a>(&'a self, refs: &'a LatestRefs, side: RefSide) -> Option<git::TrackingRef<'a>> {
+        let (name, head) = match side {
+            RefSide::Source => (&self.source, &self.remote.source),
+            RefSide::Target => (&self.target, &self.remote.target),
+        };
+        if side.pin(&self.pins).is_some() || head.is_some() {
+            return None;
+        }
+        if let Some((selected, branch)) = &self.fetch
+            && *selected == side
+        {
+            return Some(git::TrackingRef::Discovered(branch));
+        }
+        let tracking = git::Branch::tracking_ref(&refs.refs, name)?;
+        if let LoadTrigger::Picker(PickerKind::Branch(selected) | PickerKind::Commit(selected)) =
+            self.trigger
+            && selected != side
+            && let git::TrackingRef::Existing(full) = tracking
+            && let Some((_, tip)) = refs.tips.get(full)
+        {
+            return Some(git::TrackingRef::Cached(tip));
+        }
+        Some(tracking)
+    }
+
     pub(super) fn refresh_latest(
         &mut self,
         op: &Operation,
         root: &std::path::Path,
-        refs: &[git::Branch],
-    ) -> anyhow::Result<()> {
-        let tracking = |side, name: &str| {
-            if let Some((selected, branch)) = &self.fetch
-                && *selected == side
-            {
-                Some(git::TrackingRef::Discovered(branch))
-            } else {
-                git::Branch::tracking_ref(refs, name)
-            }
-        };
-        let mut latest = Vec::new();
-        if self.pins.source.is_none() && self.remote.source.is_none() {
-            latest.extend(tracking(RefSide::Source, &self.source));
-        }
-        if self.pins.target.is_none() && self.remote.target.is_none() {
-            latest.extend(tracking(RefSide::Target, &self.target));
-        }
-        op.fetch_latest(root, latest)?;
+        refs: &LatestRefs,
+    ) -> anyhow::Result<Vec<git::VerifiedTip>> {
+        let latest = [RefSide::Source, RefSide::Target]
+            .into_iter()
+            .filter_map(|side| self.tracking(refs, side));
+        let fetched = op.fetch_latest(root, latest)?;
         if let Some((side, branch)) = &self.fetch {
             let name = branch.short_name(op, root)?;
             match side {
@@ -229,7 +255,7 @@ impl ComparisonRequest {
         }
         self.remote.refresh(op, root);
         self.remote.unpin_latest(&mut self.pins);
-        Ok(())
+        Ok(fetched)
     }
 }
 
@@ -254,6 +280,31 @@ impl BranchSnapshot {
 }
 
 impl BranchCache {
+    pub(super) fn set_repo(&mut self, root: &std::path::Path) {
+        if self.root != root {
+            *self = Self {
+                root: root.to_owned(),
+                ..Default::default()
+            };
+        }
+    }
+
+    pub(super) fn latest_refs(&mut self, review: &Review, now: Instant) -> LatestRefs {
+        Arc::make_mut(&mut self.tips).retain(|_, (expires, _)| now < *expires);
+        LatestRefs {
+            refs: review.refs.clone(),
+            tips: self.tips.clone(),
+        }
+    }
+
+    pub(super) fn record_fetch(&mut self, fetched: FetchedTips) {
+        // Reusing a tip must not extend its lifetime.
+        for tip in fetched.tips {
+            Arc::make_mut(&mut self.tips)
+                .insert(tip.destination.clone(), (fetched.at + TIP_TTL, tip));
+        }
+    }
+
     pub(super) fn invalidate(&mut self) {
         // Retain the previous heads as a fallback if a remote is offline.
         self.next_check = None;
@@ -350,12 +401,7 @@ impl Viewer {
 
     fn open_branches(&mut self, picker: &mut FilePicker, cx: &mut Context<Self>) {
         let cache = &mut self.branch_cache;
-        if cache.root != self.review.root {
-            *cache = BranchCache {
-                root: self.review.root.clone(),
-                ..Default::default()
-            };
-        }
+        cache.set_repo(&self.review.root);
         picker.branches = cache.prepare_branches(picker, &self.review);
         picker.branch_warning = cache.warning.clone();
         picker.show_all();
