@@ -30,24 +30,51 @@ enum ToastTarget {
 enum ToastAction {
     Settings(crate::lsp::LanguageAdapter),
     ShowWhitespace(usize),
+    Update(usize),
+    Retry(usize),
 }
 
 impl ToastAction {
     fn button(self, exiting: bool, p: Palette, cx: &Context<Viewer>) -> Stateful<Div> {
         let (id, label) = match self {
             Self::Settings(_) => ("open-server-settings", "Open Settings"),
+            Self::Update(_) => ("update-remote", "Update"),
+            Self::Retry(_) => ("retry-workspace", "Retry"),
             Self::ShowWhitespace(_) => ("reveal-indentation", "Show whitespace"),
         };
+        let selected = matches!(self, Self::Update(_));
         if exiting {
             // Keep the same geometry without any focus or pointer handlers.
-            let color = p.control_text(false);
-            return button_body(button_frame(label, p), label.into(), color, cx);
+            let color = p.control_text(selected);
+            let frame = button_frame(label, p).when(selected, |el| el.bg(rgb(p.tint)));
+            return button_body(frame, label.into(), color, cx);
         }
-        button(id, label, false, p, cx, move |v, w, cx| match self {
+        button(id, label, selected, p, cx, move |v, w, cx| match self {
+            Self::Update(id) => {
+                if v.toasts.showing(id, ToastKind::RemoteUpdate) {
+                    v.refresh(cx);
+                }
+            }
+            Self::Retry(id) => {
+                if v.toasts.showing(id, ToastKind::RestoreError) {
+                    v.retry_workspace(cx);
+                }
+            }
             Self::Settings(adapter) => v.reveal_server(adapter, w, cx),
             Self::ShowWhitespace(id) => v.reveal_indentation(id, cx),
         })
     }
+}
+
+fn with_action(
+    body: Div,
+    action: ToastAction,
+    exiting: bool,
+    p: Palette,
+    cx: &Context<Viewer>,
+) -> Div {
+    body.gap_3()
+        .child(row().justify_end().child(action.button(exiting, p, cx)))
 }
 
 impl ToastTarget {
@@ -60,7 +87,9 @@ impl ToastTarget {
             .hover_tooltip("Dismiss notification")
             .absolute()
             .right_0()
-            .top(dp((18. - DISMISS_SIZE) / 2.))
+            .top(dp((Typography::BodySmall.style().line_height
+                - DISMISS_SIZE)
+                / 2.))
             .size(dp(DISMISS_SIZE))
             .child(
                 Symbol::Close
@@ -360,7 +389,7 @@ impl Viewer {
                                             v.open_definition(target.clone(), w, cx);
                                         }
                                     }))
-                                    .map(|button| scroll_button(button, &scroll))
+                                    .map(|button| self.scroll_button(button, &scroll))
                             })),
                     ),
             )
@@ -396,7 +425,13 @@ impl Viewer {
                     .min_w_0()
                     .gap_2()
                     .child(spinner(p.dim, 12))
-                    .child(label(frame.message, p.text).flex_1().min_w_0().truncate())
+                    .child(
+                        label(frame.message, p.text)
+                            .typography(Typography::BodySmall)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
                     .when_some(self.load_progress(), |row, (_, token)| {
                         row.child(
                             button(
@@ -420,7 +455,7 @@ impl Viewer {
                 let message = row().min_w_0().gap_2().child(spinner(p.dim, 12)).child(
                     label(frame.message, p.text)
                         .min_w_0()
-                        .line_height(dp(18.))
+                        .typography(Typography::BodySmall)
                         .truncate(),
                 );
                 let card = self
@@ -429,7 +464,32 @@ impl Viewer {
                     .child(target.body(message, frame.exiting, p, cx));
                 return target.card(card, frame.exiting, cx);
             }
-            ToastKind::Error => Severity::Error,
+            ToastKind::RemoteUpdate => {
+                let title = row()
+                    .gap_2()
+                    .child(Symbol::CloudDownload.icon_at(p.accent, 12))
+                    .child(
+                        label("Remote update available", p.text)
+                            .typography(Typography::BodySmall)
+                            .debug_selector(|| "Update title".into()),
+                    );
+                let body = target.body(title, frame.exiting, p, cx).gap_1().child(
+                    label(frame.message, p.dim)
+                        .debug_selector(|| "Update description".into())
+                        .pl(dp(NOTICE_TEXT_INSET))
+                        .typography(Typography::BodySmall)
+                        .whitespace_normal(),
+                );
+                let content = with_action(
+                    column().child(body),
+                    ToastAction::Update(id),
+                    frame.exiting,
+                    p,
+                    cx,
+                );
+                return target.card(self.feedback_card(p).child(content), frame.exiting, cx);
+            }
+            ToastKind::Error | ToastKind::RestoreError => Severity::Error,
             ToastKind::Success => Severity::Success,
             ToastKind::Warning
             | ToastKind::Definition
@@ -444,16 +504,17 @@ impl Viewer {
                 s.debug_selector(|| "Filter toast".into())
             });
         let body = target.body(message, frame.exiting, p, cx);
-        let action = |a: ToastAction| a.button(frame.exiting, p, cx);
         let body = match frame.kind {
-            ToastKind::Indentation => body
-                .debug_selector(|| "Indentation toast".into())
-                .gap_2()
-                .child(
-                    row()
-                        .justify_end()
-                        .child(action(ToastAction::ShowWhitespace(id))),
-                ),
+            ToastKind::Indentation => with_action(
+                body.debug_selector(|| "Indentation toast".into()),
+                ToastAction::ShowWhitespace(id),
+                frame.exiting,
+                p,
+                cx,
+            ),
+            ToastKind::RestoreError => {
+                with_action(body, ToastAction::Retry(id), frame.exiting, p, cx)
+            }
             _ => body,
         };
         let card = self
@@ -576,7 +637,7 @@ impl Viewer {
             ServerMessage::Installing => (
                 "Installing language server",
                 label(format!("Installing {name} language server…"), p.text)
-                    .line_height(dp(18.))
+                    .typography(Typography::BodySmall)
                     .whitespace_normal(),
             ),
             ServerMessage::Installed => (
@@ -599,15 +660,10 @@ impl Viewer {
                 ("Missing language server", warning(message, p))
             }
         };
-        ToastTarget::Server(adapter)
+        let body = ToastTarget::Server(adapter)
             .body(body, frame.exiting, p, cx)
-            .debug_selector(move || selector.into())
-            .gap_2()
-            .child(
-                row()
-                    .justify_end()
-                    .child(ToastAction::Settings(adapter).button(frame.exiting, p, cx)),
-            )
+            .debug_selector(move || selector.into());
+        with_action(body, ToastAction::Settings(adapter), frame.exiting, p, cx)
     }
 
     pub(super) fn language_server_settings(&self, w: &Window, cx: &Context<Self>) -> Div {
@@ -684,22 +740,14 @@ impl Viewer {
             .flex_1()
             .child(
                 label(adapter.name(), p.text)
-                    .line_height(dp(18.))
+                    .typography(Typography::BodySmall)
                     .truncate(),
             )
             .child(
-                self.styled_fitted_label(
-                    &detail,
-                    px(12.),
-                    TextStyle {
-                        color: rgb(p.dim).into(),
-                        ..w.text_style()
-                    },
-                    w,
-                )
-                .w_full()
-                .h(dp(16.))
-                .debug_selector(|| selector("Language server version")),
+                self.fitted_label(&detail, Typography::BodyCompact, p.dim, w)
+                    .w_full()
+                    .h(dp(Typography::BodyCompact.style().line_height))
+                    .debug_selector(|| selector("Language server version")),
             )
             .id(("server-details", adapter as usize))
             .hover_tooltip(format!("{} · {detail}", adapter.id()));
@@ -727,7 +775,7 @@ impl Viewer {
             )
             .when(removing, |b| b.text_color(rgb(p.error())))
             .debug_selector(|| selector("Language server action"))
-            .map(|button| scroll_button(button, &self.settings_scroll)),
+            .map(|button| self.scroll_button(button, &self.settings_scroll)),
         );
         let error = if let Status::Failed(e) = &install.status {
             Some(e)

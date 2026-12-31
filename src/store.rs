@@ -256,6 +256,7 @@ mod recovery;
 mod storage;
 #[cfg(test)]
 mod tests;
+pub(crate) mod workspace;
 pub(crate) use database::Change;
 pub(crate) use profiles::directory as profile_directory;
 #[cfg(test)]

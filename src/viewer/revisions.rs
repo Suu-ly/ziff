@@ -401,7 +401,7 @@ impl Viewer {
 
     fn open_branches(&mut self, picker: &mut FilePicker, cx: &mut Context<Self>) {
         let cache = &mut self.branch_cache;
-        cache.set_repo(&self.review.root);
+        cache.set_repo(&self.state.repo);
         picker.branches = cache.prepare_branches(picker, &self.review);
         picker.branch_warning = cache.warning.clone();
         picker.show_all();

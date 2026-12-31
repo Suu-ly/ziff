@@ -45,6 +45,9 @@ impl ReviewProvider for Fixture {
         }
     }
     fn authenticate(&self, _: &Operation) -> anyhow::Result<SessionChange> {
+        if self.repo.join("expired-session").exists() {
+            anyhow::bail!("Sign in to continue");
+        }
         Ok(SessionChange::Existing)
     }
     fn resolve(&self, request: Request<'_, str>) -> anyhow::Result<Vec<ReviewChoice>> {

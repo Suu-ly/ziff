@@ -4,6 +4,9 @@ use anyhow::{Context, bail};
 use std::path::{Component, Path};
 
 pub(super) fn comparison(args: &Arguments) -> Result<Intent> {
+    if args.is_empty() {
+        return Ok(Intent::Resume);
+    }
     let pin = |name: &str| -> Result<Option<String>> {
         match args.get(name).map(String::as_str) {
             None | Some("latest") => Ok(None),
@@ -236,9 +239,10 @@ fn execute(registry: &Registry, tokens: &[String], json: bool) -> Result<Value> 
     if let Some(local) = registry.discovery(tokens, json)? {
         return Ok(local);
     }
-    let request = invocation(registry, directory, tokens)?;
+    let mut request = invocation(registry, directory, tokens)?;
     if request.action == "compare" {
-        git::git(&request.directory, &["rev-parse", "--show-toplevel"])
+        request.directory = crate::operation::Operation::default()
+            .checkout_root(&request.directory)
             .context("Not a Git checkout")?;
     }
     ipc::send(&request, registry.actions[&request.action].starts_viewer())
@@ -290,6 +294,22 @@ mod tests {
         let args: Vec<_> = tokens.iter().map(|v| v.to_string()).collect();
         let (directory, args) = checkout_arguments(PathBuf::new(), &args)?;
         registry.resolve(&invocation(&registry, directory, args)?)
+    }
+    #[test]
+    fn resume_only_without_comparison_arguments() {
+        for args in [&[][..], &["compare"], &["-C", "."], &["./"]] {
+            assert!(matches!(parse(args).unwrap(), Intent::Resume));
+        }
+        for option in [
+            ["--source", "HEAD"],
+            ["--source-rev", "latest"],
+            ["--mode", "auto"],
+        ] {
+            assert!(matches!(
+                parse(&["compare", option[0], option[1]]).unwrap(),
+                Intent::Compare { .. }
+            ));
+        }
     }
     #[test]
     fn git_styles_keep_direct_comparisons_distinct() {

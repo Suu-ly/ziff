@@ -20,7 +20,6 @@ mod icon_motion;
 use icon_motion::ButtonIcon;
 mod image_ui;
 pub(crate) mod keyboard;
-use keyboard::{list_button, reveal_focus, scroll_button};
 mod navigation_ui;
 mod notes_ui;
 mod picker_text;
@@ -32,9 +31,11 @@ pub(crate) mod selection_scroll;
 mod shortcuts_ui;
 mod startup;
 mod tooltip_ui;
+mod typography;
 pub use tooltip_ui::TooltipExt;
 #[cfg(test)]
 pub(crate) use tooltip_ui::blame_footer_edge;
+use typography::{Typography, TypographyExt};
 mod workspace_selector;
 mod workspace_ui;
 use crate::{
@@ -55,8 +56,11 @@ use gpui_component::{
 use std::ops::Range;
 
 const NOTE_ACTION_GAP: f32 = 12.;
-const NOTE_LINE_HEIGHT: f32 = 20.;
 const BUTTON_HEIGHT: f32 = 32.;
+
+pub(crate) fn code_line_height(zoom: crate::zoom::Zoom) -> Pixels {
+    Typography::Code.resolve(zoom).line_height
+}
 
 pub fn row() -> Div {
     div().flex().items_center()
@@ -175,7 +179,7 @@ fn settings_options() -> Div {
 }
 pub fn label(text: impl Into<SharedString>, color: u32) -> Div {
     div()
-        .text_size(dp(12.))
+        .typography(Typography::BodyCompact)
         .text_color(rgb(color))
         .child(text.into())
 }
@@ -218,10 +222,8 @@ fn notice(
     p: Palette,
     transform: Option<Transformation>,
 ) -> Div {
-    let content = label(text, severity.color(p))
-        .line_height(dp(18.))
-        .whitespace_normal();
-    notice_body(severity, content, p, transform)
+    let content = label(text, severity.color(p)).whitespace_normal();
+    notice_body(severity, content, Typography::BodySmall, p, transform)
 }
 
 const NOTICE_TEXT_INSET: f32 = 12. + 8.;
@@ -229,6 +231,7 @@ const NOTICE_TEXT_INSET: f32 = 12. + 8.;
 fn notice_body(
     severity: Severity,
     content: Div,
+    role: Typography,
     p: Palette,
     transform: Option<Transformation>,
 ) -> Div {
@@ -250,18 +253,15 @@ fn notice_body(
                     .when_some(transform, |icon, t| icon.with_transformation(t))
                     .absolute()
                     .left_0()
-                    .top(dp(3.))
+                    .top(dp((role.style().line_height - 12.) / 2.))
                     .debug_selector(move || format!("{name} icon")),
             )
-            .child(content.debug_selector(move || format!("{name} text"))),
+            .child(
+                content
+                    .typography(role)
+                    .debug_selector(move || format!("{name} text")),
+            ),
     )
-}
-fn heading(text: impl Into<SharedString>) -> Div {
-    div()
-        .line_height(dp(28.))
-        .text_size(dp(22.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(text.into())
 }
 fn review_state_message(state: ReviewState, palette: Palette) -> Div {
     let path = SharedString::from(state.asset_path(palette));
@@ -294,18 +294,20 @@ fn review_state_message(state: ReviewState, palette: Palette) -> Div {
         )
         .child(
             (if matches!(state, ReviewState::LoadError) {
-                error_message(title, palette)
+                notice_body(
+                    Severity::Error,
+                    label(title, Severity::Error.color(palette)).whitespace_normal(),
+                    Typography::LabelLarge,
+                    palette,
+                    None,
+                )
             } else {
-                label(title, palette.dim)
+                label(title, palette.dim).typography(Typography::LabelLarge)
             })
             .debug_selector(|| title.into())
-            .text_size(dp(14.))
-            .line_height(dp(18.))
-            .font_weight(FontWeight::MEDIUM)
             .text_center(),
         )
 }
-const INPUT_TEXT_SIZE: f32 = 13.;
 const INPUT_INSET: f32 = 16.;
 
 // Pickers use the caret alone. Find and filters draw their own focus borders.
@@ -320,9 +322,8 @@ fn borderless_input(field: &Entity<InputState>, cx: &App) -> Input {
         .py(dp(7.))
         .min_h(dp(36.))
         .max_h(dp(36.))
-        .text_size(dp(INPUT_TEXT_SIZE))
+        .typography(Typography::BodySmall)
         .font_family(Theme::global(cx).font_family.clone())
-        .line_height(dp(18.))
 }
 
 fn filter_input(field: &Entity<InputState>, p: Palette, w: &Window, cx: &App) -> Input {
@@ -402,9 +403,8 @@ fn filled_dialog_control(id: impl Into<ElementId>, selected: bool, p: Palette) -
 
 fn button_typography(element: Div, cx: &App) -> Div {
     element
-        .text_size(dp(12.))
+        .typography(Typography::LabelMedium)
         .font_family(Theme::global(cx).font_family.clone())
-        .font_weight(FontWeight::MEDIUM)
 }
 
 pub fn button_body(
@@ -474,12 +474,7 @@ fn choice_row(
         .px_3()
         .gap_2()
         .bg(rgb(if selected { p.tint } else { p.panel }))
-        .child(
-            div()
-                .text_size(dp(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .child(name),
-        )
+        .child(div().typography(Typography::LabelMedium).child(name))
         .child(div().flex_1())
         .child(preview)
         .child(row().size(dp(16.)).flex_shrink_0().when(selected, |r| {
@@ -778,7 +773,7 @@ impl Viewer {
                     .cursor_pointer()
                     .hover(hover_style::filled(FilledSurface::Panel, p))
                     .child(
-                        self.fitted_label(title, px(12.), w)
+                        self.fitted_label(title, Typography::BodyCompact, self.colors.text, w)
                             .when(leading && loading, |label| {
                                 // Fit the text beside the overlay within its original measured width.
                                 label.child(div().w(dp(16.)).flex_shrink_0())
@@ -811,11 +806,13 @@ impl Viewer {
         let text = SharedString::from(count.to_string());
         let mut run = w.text_style().to_run(text.len());
         run.font.family = self.state.interface_font.family().into();
-        run.font.weight = FontWeight::MEDIUM;
-        let size = zoom.px(11.);
-        let height = zoom.px(16.);
+        let style = Typography::LabelSmall.resolve(zoom);
+        run.font.weight = style.weight;
+        let height = style.line_height;
         let padding = zoom.px(4.);
-        let line = w.text_system().shape_line(text.clone(), size, &[run], None);
+        let line = w
+            .text_system()
+            .shape_line(text.clone(), style.size, &[run], None);
         let width = (line.width.ceil() + padding * 2.).max(height);
         let fill = label(text, self.colors.on_accent)
             .debug_selector(|| "Open notes badge".into())
@@ -824,9 +821,7 @@ impl Viewer {
             .px(padding)
             .text_center()
             .whitespace_nowrap()
-            .font_weight(FontWeight::MEDIUM)
-            .text_size(size)
-            .line_height(height);
+            .typography_px(style);
         let badge = header_badge(fill, self.colors);
         (badge, width + zoom.px(2. * BADGE_GAP))
     }
@@ -1041,8 +1036,7 @@ impl Viewer {
                     .gap_2()
                     .child(
                         label(if files { "Files" } else { "Files changed" }, p.text)
-                            .text_size(dp(16.))
-                            .font_weight(FontWeight::SEMIBOLD),
+                            .typography(Typography::TitleSmall),
                     )
                     .child(div().flex_1())
                     .when(!files && skeleton.is_none(), |r| {
@@ -1164,10 +1158,9 @@ impl Viewer {
                 .id(title)
                 .relative()
                 .when(!self.files.enabled, |s| {
-                    s.child(reveal_focus(
-                        &field.read(cx).focus_handle(cx),
-                        &self.filter_scroll,
-                    ))
+                    s.child(
+                        self.reveal_focus(&field.read(cx).focus_handle(cx), &self.filter_scroll),
+                    )
                 })
                 .gap(dp(8.))
                 .child(label(title, p.dim))
@@ -1198,7 +1191,7 @@ impl Viewer {
             ));
         let mut visibility = column()
             .gap(dp(8.))
-            .child(label("Visibility", p.text).font_weight(FontWeight::SEMIBOLD));
+            .child(label("Visibility", p.text).typography(Typography::LabelMedium));
         let reviewed = (None, ("Reviewed files", "Show files marked as reviewed"));
         let patterns_by_type = PRESETS
             .iter()
@@ -1226,7 +1219,7 @@ impl Viewer {
                 .debug_selector(move || name.into())
                 .when(!self.files.enabled, |r| {
                     r.track_focus(focus)
-                        .child(reveal_focus(focus, &self.filter_scroll))
+                        .child(self.reveal_focus(focus, &self.filter_scroll))
                 })
                 .p(p.border_width)
                 .gap_2()
@@ -1297,7 +1290,12 @@ impl Viewer {
                         .min_w_0()
                         .gap_2()
                         .child(Symbol::Worktree.icon(p.dim))
-                        .child(self.fitted_label(&name, px(12.), w))
+                        .child(self.fitted_label(
+                            &name,
+                            Typography::BodyCompact,
+                            self.colors.text,
+                            w,
+                        ))
                         .hover_tooltip(tip),
                 )
             })
@@ -1452,7 +1450,32 @@ impl Viewer {
                     };
                     s.child(review_state_message(state, self.colors)).when(
                         self.review.root.as_os_str().is_empty() && self.pending.is_none(),
-                        |s| s.child(row().justify_center().child(chooser())),
+                        |s| {
+                            s.child(
+                                row()
+                                    .justify_center()
+                                    .gap_2()
+                                    .when(self.restore_failed(), |r| {
+                                        r.child(button(
+                                            "retry-saved",
+                                            "Retry",
+                                            false,
+                                            self.colors,
+                                            cx,
+                                            |v, _, cx| v.retry_workspace(cx),
+                                        ))
+                                        .child(button(
+                                            "open-default",
+                                            "Compare current branch",
+                                            false,
+                                            self.colors,
+                                            cx,
+                                            |v, _, cx| v.reload(String::new(), String::new(), cx),
+                                        ))
+                                    })
+                                    .child(chooser()),
+                            )
+                        },
                     )
                 },
             )
@@ -1717,7 +1740,11 @@ impl Viewer {
                     .pt_4()
                     .pb_2()
                     .justify_between()
-                    .child(heading(if settings { "Settings" } else { "Review notes" }))
+                    .child(div().typography(Typography::TitleLarge).child(if settings {
+                        "Settings"
+                    } else {
+                        "Review notes"
+                    }))
                     .child(icon_button(
                         "close-panel",
                         "Close",
@@ -1747,20 +1774,18 @@ impl Viewer {
     }
     fn header_paths(&self, fi: usize, w: &Window) -> Div {
         let file = &self.review.files[fi];
+        let role = Typography::BodyCompact;
+        let line_height = role.style().line_height;
         let path = |path: &std::path::Path, selector: &'static str| {
-            let style = TextStyle {
-                color: rgb(self.colors.dim).into(),
-                ..w.text_style()
-            };
-            self.styled_fitted_label(&path.to_string_lossy(), px(11.), style, w)
+            self.fitted_label(&path.to_string_lossy(), role, self.colors.dim, w)
                 .max_w_full()
-                .h(dp(15.))
+                .h(dp(line_height))
                 .debug_selector(move || format!("{selector}-{fi}"))
         };
         let paths = row().flex_1().min_w_0().pr_2();
         if file.status == 'R' {
             paths
-                .max_h(dp(30.))
+                .max_h(dp(2. * line_height))
                 .overflow_hidden()
                 .flex_wrap()
                 .gap_x(dp(4.))
@@ -1830,13 +1855,8 @@ impl Viewer {
     fn diff_header_identity(&self, fi: usize, w: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let f = &self.review.files[fi];
         let p = self.colors;
-        let style = TextStyle {
-            color: rgb(p.text).into(),
-            font_weight: FontWeight::SEMIBOLD,
-            ..w.text_style()
-        };
         let title = self
-            .styled_fitted_label(f.name(), px(14.), style, w)
+            .fitted_label(f.name(), Typography::LabelLarge, p.text, w)
             .id(("file-name", fi))
             .debug_selector(|| format!("file-name-{fi}"));
         let chevron = if self.collapsed.contains(&fi) {
@@ -1907,10 +1927,7 @@ impl Viewer {
         row()
             .gap_2()
             .flex_shrink_0()
-            .child(list_button(
-                self.review_checkbox(fi, cx),
-                !self.files.enabled,
-            ))
+            .child(self.list_button(self.review_checkbox(fi, cx)))
             .when_some(self.previews.pair(fi).filter(|_| !closed), |r, pair| {
                 if pair.svg() && !self.review.files[fi].binary {
                     r.child(self.svg_toggle(fi, cx))
@@ -1926,7 +1943,7 @@ impl Viewer {
                     cx,
                     move |v, w, cx| v.begin_file_note(fi, w, cx),
                 )
-                .map(|button| list_button(button, !self.files.enabled)),
+                .map(|button| self.list_button(button)),
             )
             .when(!self.review.files[fi].is_deleted(), |r| {
                 r.child(
@@ -1934,7 +1951,7 @@ impl Viewer {
                         v.open_file(fi, cx)
                     })
                     .debug_selector(move || format!("open-file-{fi}"))
-                    .map(|button| list_button(button, !self.files.enabled)),
+                    .map(|button| self.list_button(button)),
                 )
             })
     }
@@ -2039,7 +2056,7 @@ impl Viewer {
                             }
                         },
                     )
-                    .map(|button| list_button(button, !self.files.enabled))
+                    .map(|button| self.list_button(button))
                 };
                 row()
                     .w_full()
@@ -2104,6 +2121,7 @@ impl Viewer {
                         .py_1()
                         .child(
                             label(f.lines[i].text.clone(), p.dim)
+                                .typography(Typography::Code)
                                 .font_family(self.state.code_font.clone()),
                         );
                 }
@@ -2221,8 +2239,7 @@ impl Viewer {
                 .flex_shrink_0()
                 .text_right()
                 .pr_1()
-                .text_size(dp(10.))
-                .line_height(dp(18.))
+                .typography(Typography::LineNumber)
                 .id((gutter_side.label(), li))
                 .on_click(cx.listener(move |v, event: &ClickEvent, _, cx| {
                     if event.standard_click()
@@ -2237,6 +2254,7 @@ impl Viewer {
                         }
                         && file.lines.get(index).and_then(|l| gutter_side.number(l)) == Some(line)
                     {
+                        v.clear_occurrences(cx);
                         v.blame_line(fi, gutter_side, line, cx);
                     }
                 }))
@@ -2306,12 +2324,18 @@ impl Viewer {
             &matches,
             &marks,
             CodeDecorations {
+                occurrences: if active {
+                    self.occurrences_on_line(pos, represented_side)
+                } else {
+                    &[]
+                },
                 link: link.as_ref(),
                 deprecated: self.deprecated_on_line(mode, fi, side, line),
             },
         ));
         let layout = text.layout().clone();
         let drag = layout.clone();
+        let click_layout = layout.clone();
         let bg = if f.whole() {
             p.bg
         } else {
@@ -2336,8 +2360,7 @@ impl Viewer {
             .when(link.is_some(), |s| s.cursor_pointer())
             .text_color(rgb(p.code_text))
             .font_family(self.state.code_font.clone())
-            .text_size(dp(12.))
-            .line_height(dp(18.))
+            .typography(Typography::Code)
             .when(!files && !split && !f.whole(), |r| {
                 r.child(gutter(cells.0.and_then(|i| f.lines[i].old), Side::Base))
                     .child(gutter(cells.1.and_then(|i| f.lines[i].new), Side::Source))
@@ -2357,7 +2380,7 @@ impl Viewer {
                         .debug_selector(move || format!("sign-{fi}-{li}-{}", side.label()))
                         .w(dp(12.))
                         .flex_shrink_0()
-                        .line_height(dp(18.)),
+                        .typography(Typography::Code),
                 )
             })
             .child(
@@ -2375,7 +2398,7 @@ impl Viewer {
                     div()
                         .absolute()
                         .w(dp(7.))
-                        .h(dp(18.))
+                        .h(dp(Typography::Code.style().line_height))
                         .bg(rgb(p.text_selection())),
                 )
             });
@@ -2394,7 +2417,12 @@ impl Viewer {
                     let geometry = self
                         .center_match
                         .as_ref()
-                        .filter(|g| g.source_range.is_none() || self.is_source_cell(g.row, pos))
+                        .filter(|g| {
+                            g.jump.as_ref().is_none_or(|(s, _)| {
+                                represented_side.is_none_or(|side| side == *s)
+                                    && self.is_jump_cell(g.row, Pos { side: *s, ..pos })
+                            })
+                        })
                         .cloned();
                     let active = self
                         .hits
@@ -2420,7 +2448,7 @@ impl Viewer {
                             endpoint.set(layout.position_for_index(b.byte.min(line_len)));
                         }
                         if let Some(g) = &geometry
-                            && let Some(range) = &g.source_range
+                            && let Some((_, range)) = &g.jump
                         {
                             g.start.set(layout.position_for_index(range.start));
                             g.bottom.set(
@@ -2429,7 +2457,7 @@ impl Viewer {
                                     .map(|p| p.y + layout.line_height()),
                             );
                         } else if let (Some(g), Some(h)) = (&geometry, &active)
-                            && g.source_range.is_none()
+                            && g.jump.is_none()
                         {
                             if h.first == li {
                                 g.start.set(layout.position_for_index(h.start));
@@ -2456,6 +2484,8 @@ impl Viewer {
                         && v.selection.is_some_and(|(a, b)| a == b)
                         && let Some(n) = document.line(v, pos).and_then(|line| side.number(line))
                     {
+                        let word = v.code_word_at(document, pos, &click_layout, event.position());
+                        v.highlight_word(word, cx);
                         v.blame_line(fi, side, n, cx);
                     }
                 }))
@@ -2468,20 +2498,19 @@ impl Viewer {
                         if e.modifiers.platform {
                             cx.stop_propagation();
                             w.prevent_default();
-                            if side == Side::Source {
-                                v.hover_code(
-                                    CodePointer {
-                                        document,
-                                        pos,
-                                        point: e.position,
-                                        command: true,
-                                        click: true,
-                                    },
-                                    &layout,
-                                    w,
-                                    cx,
-                                );
-                            }
+                            v.clear_occurrences(cx);
+                            v.hover_code(
+                                CodePointer {
+                                    document,
+                                    pos,
+                                    point: e.position,
+                                    command: true,
+                                    click: true,
+                                },
+                                &layout,
+                                w,
+                                cx,
+                            );
                             return;
                         }
                         if e.modifiers.control {
@@ -2489,6 +2518,9 @@ impl Viewer {
                         }
                         let unit = SelectionUnit::from_clicks(e.click_count);
                         let hit = unit.hit(&layout, e.position, line);
+                        if e.click_count > 1 {
+                            v.clear_occurrences(cx);
+                        }
                         v.cancel_definition();
                         v.dismiss_hover(cx);
                         let start = Pos {
@@ -2579,7 +2611,7 @@ impl Viewer {
                     .child(
                         option
                             .track_focus(&picker.focus)
-                            .child(reveal_focus(&picker.focus, &self.settings_scroll)),
+                            .child(self.reveal_focus(&picker.focus, &self.settings_scroll)),
                     )
                     .on_children_prepainted(move |bounds, w, _| {
                         let clip = w.content_mask().bounds;
@@ -2592,7 +2624,8 @@ impl Viewer {
                     })
                     .into_any_element()
             } else {
-                scroll_button(option, &self.settings_scroll).into_any_element()
+                self.scroll_button(option, &self.settings_scroll)
+                    .into_any_element()
             }
         }))
     }
@@ -2603,7 +2636,7 @@ impl Viewer {
                 .w_full()
                 .flex_shrink_0()
                 .gap_2()
-                .child(label(title, p.dim).font_weight(FontWeight::SEMIBOLD))
+                .child(label(title, p.dim).typography(Typography::LabelMedium))
                 .child(content)
         };
         let preview_family = self
@@ -2629,11 +2662,12 @@ impl Viewer {
             .bg(rgb(p.bg))
             .font_family(preview_family.to_owned())
             .text_color(rgb(p.code_text))
-            .text_size(dp(12.))
-            .line_height(dp(18.))
+            .typography(Typography::Code)
             .children(crate::syntax::FONT_SAMPLE.iter().map(|line| {
-                div().min_h(dp(18.)).whitespace_normal().child(
-                    StyledText::new(line.text.clone()).with_highlights(styles(
+                div()
+                    .min_h(dp(Typography::Code.style().line_height))
+                    .whitespace_normal()
+                    .child(StyledText::new(line.text.clone()).with_highlights(styles(
                         line,
                         &line.tokens,
                         p,
@@ -2641,11 +2675,10 @@ impl Viewer {
                         &[],
                         &[],
                         CodeDecorations::default(),
-                    )),
-                )
+                    )))
             }));
         let now = cx.background_executor().now();
-        let bind_font = self.font_focus.bind(w, &self.settings_scroll);
+        let bind_font = self.font_focus.bind(w, self);
         let font_rows = self.code_fonts.iter().enumerate().map(|(i, &family)| {
             choice_row(
                 family,
@@ -2667,7 +2700,7 @@ impl Viewer {
             }))
             .on_click(cx.listener(move |v, _, _, cx| v.select_font(family, cx)))
         });
-        let bind_theme = self.theme_focus.bind(w, &self.settings_scroll);
+        let bind_theme = self.theme_focus.bind(w, self);
         let system_dark = ThemeMode::from(w.appearance()).is_dark();
         let theme_rows = THEMES.iter().enumerate().map(|(i, &name)| {
             let c = Palette::new(name, system_dark);
@@ -2678,8 +2711,8 @@ impl Viewer {
                 .rounded_full()
                 .bg(rgb(c.bg))
                 .font_family(self.state.code_font.clone())
-                .child(label("fn", c.token(3)))
-                .child(label("()", c.token(5)));
+                .child(label("fn", c.token(3)).typography(Typography::Code))
+                .child(label("()", c.token(5)).typography(Typography::Code));
             choice_row(
                 ("theme", i),
                 name,
@@ -2697,7 +2730,7 @@ impl Viewer {
                 v.save();
             }))
         });
-        let bind_editor = self.editor_focus.bind(w, &self.settings_scroll);
+        let bind_editor = self.editor_focus.bind(w, self);
         let editor_rows = EDITORS.into_iter().enumerate().map(|(i, (name, asset))| {
             let logo = svg()
                 .path(asset)
@@ -2721,7 +2754,7 @@ impl Viewer {
             }))
         });
         let faces = InterfaceFont::ALL;
-        let bind_face = self.face_focus.bind(w, &self.settings_scroll);
+        let bind_face = self.face_focus.bind(w, self);
         let face_rows = faces.into_iter().enumerate().map(|(i, face)| {
             choice_row(
                 face.label(),
@@ -2761,7 +2794,7 @@ impl Viewer {
                     .border(p.border_width)
                     .border_color(transparent_black())
                     .map(focus_border(p))
-                    .child(content.min_w_0().flex_1())
+                    .child(content.typography(Typography::BodySmall).min_w_0().flex_1())
                     .child(animated_switch(slide.value_at(now), p))
             };
         let layouts = self.diff_layout_selector(w, cx);
@@ -2808,13 +2841,16 @@ impl Viewer {
             "always-open-definitions-in-file-view",
             column()
                 .py_2()
-                .child(label("Always open definitions in file view", p.text).line_height(dp(18.)))
+                .child(
+                    label("Always open definitions in file view", p.text)
+                        .typography(Typography::BodySmall),
+                )
                 .child(
                     label(
                         "When off, definitions in the same file open in the diff.",
                         p.dim,
                     )
-                    .line_height(dp(16.))
+                    .typography(Typography::BodySmall)
                     .whitespace_normal(),
                 ),
             &self.definitions_slide,
@@ -2884,7 +2920,7 @@ impl Viewer {
             .rounded(dp(20.))
             .bg(rgb(p.panel))
             .child(repo_label.min_w_0().flex_1().truncate())
-            .child(scroll_button(
+            .child(self.scroll_button(
                 button("pick", action, false, p, cx, |v, _, cx| v.pick_repo(cx)),
                 &self.settings_scroll,
             ));
@@ -2913,14 +2949,14 @@ impl Viewer {
                 "Diff display",
                 settings_options()
                     .child(layouts)
-                    .child(scroll_button(whitespace, &self.settings_scroll))
-                    .child(scroll_button(diff_signs, &self.settings_scroll))
-                    .child(scroll_button(folder_counts, &self.settings_scroll))
-                    .child(scroll_button(definitions, &self.settings_scroll)),
+                    .child(self.scroll_button(whitespace, &self.settings_scroll))
+                    .child(self.scroll_button(diff_signs, &self.settings_scroll))
+                    .child(self.scroll_button(folder_counts, &self.settings_scroll))
+                    .child(self.scroll_button(definitions, &self.settings_scroll)),
             ))
             .child(group(
                 "Tabs",
-                settings_options().child(scroll_button(recent_tabs, &self.settings_scroll)),
+                settings_options().child(self.scroll_button(recent_tabs, &self.settings_scroll)),
             ))
             .child(group(
                 "Language servers",
@@ -2929,7 +2965,7 @@ impl Viewer {
             .child(group(
                 "Animations",
                 settings_options().children(
-                    animations.map(|button| scroll_button(button, &self.settings_scroll)),
+                    animations.map(|button| self.scroll_button(button, &self.settings_scroll)),
                 ),
             ))
             .child(group(
@@ -2965,10 +3001,16 @@ impl Viewer {
     ) -> Stateful<Div> {
         let p = self.colors.for_dialog();
         let zoom = self.state.zoom;
-        // The normal card has 24 pt of inset, two 12 pt gaps, a 20 pt
-        // location, and 32 pt actions. Keep the actions reachable at high zoom.
-        let compact = available < zoom.px(136.);
-        let chrome = if compact { 52. } else { 100. };
+        // Keep one editable line and the actions reachable at high zoom.
+        let normal_chrome =
+            24. + 2. * NOTE_ACTION_GAP + Typography::BodySmall.style().line_height + BUTTON_HEIGHT;
+        let minimum_input = selection_scroll::minimum_note_height(zoom);
+        let compact = available < zoom.px(normal_chrome) + minimum_input;
+        let chrome = if compact {
+            8. + NOTE_ACTION_GAP + BUTTON_HEIGHT
+        } else {
+            normal_chrome
+        };
         let input_cap = (available - zoom.px(chrome)).max(zoom.px(24.));
         column()
             .id("diff-note-editor")
@@ -2978,7 +3020,7 @@ impl Viewer {
             .debug_selector(|| "Diff note editor".into())
             .shadow(Elevation::Floating.shadows(zoom))
             .p(dp(if compact { 4. } else { 12. }))
-            .gap(dp(12.))
+            .gap(dp(NOTE_ACTION_GAP))
             .bg(rgb(p.panel))
             .when(!compact, |card| {
                 let location = n.location(&self.review, self.inline_draft);
@@ -2995,7 +3037,7 @@ impl Viewer {
                 card.child(
                     label(title, p.accent)
                         .id("note-location")
-                        .line_height(dp(20.))
+                        .typography(Typography::BodySmall)
                         .truncate()
                         .debug_selector(|| "Note location".into()),
                 )
@@ -3071,7 +3113,8 @@ impl Viewer {
                     .id(("note-form-actions", self.note_revision))
                     .debug_selector(|| "Note editor actions".into())
                     .child(if input_cap.is_none() && editable {
-                        scroll_button(save, &self.notes_scroll).into_any_element()
+                        self.scroll_button(save, &self.notes_scroll)
+                            .into_any_element()
                     } else {
                         save.into_any_element()
                     })
@@ -3084,7 +3127,8 @@ impl Viewer {
                         .tab_stop(outgoing.is_none())
                         .map(|button| {
                             if input_cap.is_none() {
-                                scroll_button(button, &self.notes_scroll).into_any_element()
+                                self.scroll_button(button, &self.notes_scroll)
+                                    .into_any_element()
                             } else {
                                 button.into_any_element()
                             }
@@ -3095,6 +3139,7 @@ impl Viewer {
 }
 #[derive(Default)]
 struct CodeDecorations<'a> {
+    occurrences: &'a [crate::viewer::Occurrence],
     link: Option<&'a Range<usize>>,
     deprecated: [&'a [crate::syntax::deprecated::Mark]; 2],
 }
@@ -3108,7 +3153,11 @@ fn styles(
     notes: &[Range<usize>],
     decorations: CodeDecorations<'_>,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    let CodeDecorations { link, deprecated } = decorations;
+    let CodeDecorations {
+        link,
+        deprecated,
+        occurrences,
+    } = decorations;
     let mut cuts = vec![0, line.text.len()];
     for r in tokens
         .iter()
@@ -3117,6 +3166,7 @@ fn styles(
         .chain(hits.iter().map(|(range, _)| range))
         .chain(notes.iter())
         .chain(link)
+        .chain(occurrences.iter().map(|m| &m.bytes))
         .chain(deprecated.into_iter().flatten().map(|m| &m.bytes))
     {
         cuts.extend([r.start, r.end])
@@ -3127,6 +3177,7 @@ fn styles(
         .iter()
         .find(|(_, active)| *active)
         .map(|(range, _)| range);
+    let mut symbols = occurrences.iter().peekable();
     let mut matches = hits.iter().peekable();
     let mut tokens = tokens.iter().peekable();
     cuts.windows(2)
@@ -3146,6 +3197,9 @@ fn styles(
             while matches.peek().is_some_and(|(range, _)| range.end <= left) {
                 matches.next();
             }
+            while symbols.peek().is_some_and(|m| m.bytes.end <= left) {
+                symbols.next();
+            }
             let bg = if active.is_some_and(|r| r.contains(&left)) {
                 Some(p.find)
             } else if matches
@@ -3157,6 +3211,8 @@ fn styles(
                 Some(p.text_selection())
             } else if notes.iter().any(|r| r.contains(&left)) {
                 Some(p.note_bg())
+            } else if symbols.peek().is_some_and(|m| m.bytes.contains(&left)) {
+                Some(p.symbol_highlight())
             } else {
                 None
             };
@@ -3245,8 +3301,7 @@ impl Viewer {
             .child(
                 label("Open local copy?", p.text)
                     .mb(dp(16.))
-                    .text_size(dp(15.))
-                    .font_weight(FontWeight::SEMIBOLD),
+                    .typography(Typography::TitleMedium),
             )
             .child(label(message, p.dim).mb(dp(24.)))
             .child(
@@ -3268,7 +3323,7 @@ impl Viewer {
         }
         popup_backdrop("editor-backdrop")
             .font_family(self.state.interface_font.family())
-            .line_height(relative(1.35))
+            .typography(Typography::BodyCompact)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, _, w, cx| {
@@ -3382,8 +3437,7 @@ impl Render for Viewer {
             .edit_actions(column(), w, cx)
             .relative()
             .font_family(self.state.interface_font.family())
-            .font_weight(FontWeight::NORMAL)
-            .line_height(relative(1.35))
+            .typography(Typography::BodyCompact)
             .size_full()
             .when(self.group_dialog.is_some(), |s| {
                 s.capture_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
@@ -3439,7 +3493,6 @@ impl Render for Viewer {
                     && self.group_dialog.is_none(),
                 |s| s.on_action(cx.listener(Viewer::group_tab_command)),
             )
-            .text_size(dp(14.))
             .text_color(rgb(p.text))
             .bg(rgb(p.panel))
             .when(!self.review_busy() && self.group_dialog.is_none(), |s| {
@@ -3643,6 +3696,9 @@ mod control_tests {
             let field = cx.new(|cx| super::InputState::new(w, cx));
             w.focus(&field.read(cx).focus_handle(cx));
             let mut popup = super::borderless_input(&field, cx);
+            let text = popup.text_style().as_ref().unwrap();
+            assert_eq!(text.font_size, Some(dp(12.).into()));
+            assert_eq!(text.line_height, Some(dp(18.).into()));
             assert_eq!(popup.style().border_color, None);
             assert_eq!(popup.style().border_widths.top, Some(px(0.).into()));
 
@@ -3827,6 +3883,10 @@ class App extends React.Component<Props> {}"#;
             CodeDecorations {
                 link: Some(&range),
                 deprecated: [marks.line(1), &[]],
+                occurrences: &[crate::viewer::Occurrence {
+                    line: 1,
+                    bytes: range.clone(),
+                }],
             },
         );
         let at = |i: usize| &result.iter().find(|(r, _)| r.contains(&i)).unwrap().1;
@@ -3836,6 +3896,7 @@ class App extends React.Component<Props> {}"#;
             assert_eq!(at(i).color, Some(gpui::rgb(colors.token(3)).into()));
         }
         for (i, color) in [
+            (6, colors.symbol_highlight()),
             (7, colors.tint),
             (8, crate::theme::mix(colors.bg, colors.find, 50)),
             (9, colors.find),

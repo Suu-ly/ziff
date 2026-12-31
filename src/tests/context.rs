@@ -195,6 +195,56 @@ fn tree_and_header_tooltips_follow_the_file_or_status_icon(cx: &mut gpui::TestAp
 }
 
 #[gpui::test]
+fn renamed_paths_fit_the_header_at_every_zoom(cx: &mut gpui::TestAppContext) {
+    use crate::fonts::InterfaceFont;
+
+    let repo = repository();
+    let root = repo.path();
+    let folder = "long-directory-".repeat(8);
+    fs::create_dir(root.join(&folder)).unwrap();
+    let old = format!("{folder}/before.txt");
+    let new = format!("{folder}/after.txt");
+    fs::write(root.join(&old), "unchanged").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "feature"]);
+    run(root, &["mv", &old, &new]);
+    commit(root, "rename");
+    let (_data, view, cx) = open_view(&repo, cx);
+    for (width, font) in [
+        (850., InterfaceFont::GoogleSans),
+        (1600., InterfaceFont::Inter),
+    ] {
+        cx.simulate_resize(gpui::size(px(width), px(900.)));
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.select_interface_font(font, cx);
+                v.change_zoom(0, w, cx);
+                v.change_zoom(-1, w, cx);
+            })
+        });
+        for step in [-1, 1, 1, 1, 1, 1, 1, 1, 1] {
+            let zoom = cx.update(|w, cx| {
+                view.update(cx, |v, cx| {
+                    v.change_zoom(step, w, cx);
+                    v.state.zoom
+                })
+            });
+            cx.run_until_parked();
+            let header = cx.debug_bounds("card-title-0").unwrap();
+            let old = cx.debug_bounds("old-path-0").unwrap();
+            let new = cx.debug_bounds("new-path-0").unwrap();
+            for path in [old, new] {
+                assert!((path.size.height - zoom.px(16.)).abs() <= px(1.));
+                assert!(path.top() >= header.top() && path.bottom() <= header.bottom());
+            }
+            if width == 850. {
+                assert!(new.top() >= old.bottom() - px(1.), "{old:?} {new:?}");
+            }
+        }
+    }
+}
+
+#[gpui::test]
 fn diff_header_folds_on_either_rename_path_without_copying(cx: &mut gpui::TestAppContext) {
     let repo = repository();
     let root = repo.path();

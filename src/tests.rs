@@ -11,8 +11,11 @@ mod notes;
 mod panels;
 mod performance;
 mod recovery;
+mod resume;
+mod source;
 mod stale;
 mod svg;
+mod typography;
 mod worktree;
 use super::{
     git::{self, Kind},
@@ -1848,6 +1851,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     let location = cx.debug_bounds("Note location").unwrap();
     let fields = cx.debug_bounds("Note editor fields").unwrap();
     let actions = cx.debug_bounds("Note editor actions").unwrap();
+    assert_eq!(location.size.height, px(18.));
     assert_eq!(location.top() - editor.top(), px(12.));
     assert_eq!(fields.top() - location.bottom(), px(12.));
     let one = actions.top() - fields.top();
@@ -3048,7 +3052,7 @@ fn first_comparison_uses_the_saved_layout_while_loading(cx: &mut gpui::TestAppCo
         assert!((illustration.size.height - px(96. * zoom)).abs() <= px(1.));
         assert!((label.top() - illustration.bottom() - px(4. * zoom)).abs() <= px(1.));
         assert!(
-            (label.size.height - px(18. * zoom)).abs() <= px(1.),
+            (label.size.height - px(20. * zoom)).abs() <= px(1.),
             "{message} {label:?} at {zoom}"
         );
         assert!((label.center().x - illustration.center().x).abs() <= px(1.));
@@ -3821,7 +3825,7 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
             run.font.family = v.state.interface_font.family().into();
             let full = w
                 .text_system()
-                .shape_line(text, px(13.), std::slice::from_ref(&run), None);
+                .shape_line(text, px(12.), std::slice::from_ref(&run), None);
             let display = Viewer::fit_filename(&full, run, name.size.width, w);
             assert!(display.text.ends_with('…') && display.width <= name.size.width);
             (f.path, f.added, f.removed) = old;

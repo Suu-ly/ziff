@@ -6,6 +6,18 @@ use markdown::mdast::AlignKind;
 use std::{cell::Cell, rc::Rc};
 use unicode_linebreak::linebreaks;
 
+// Markdown has its own six heading levels. H5 shares the UI's 14/20 metrics.
+fn paragraph_style(element: Div, heading: Option<u8>) -> Div {
+    match heading {
+        None => element.typography(Typography::BodySmall),
+        Some(5) => element.typography(Typography::BodyMedium),
+        Some(level) => {
+            let size = 19. - f32::from(level);
+            element.text_size(dp(size)).line_height(dp(size * 1.5))
+        }
+    }
+}
+
 struct ProseSelection {
     viewer: WeakEntity<Viewer>,
     generation: u64,
@@ -245,10 +257,9 @@ impl Viewer {
 
     fn hover_document(&self, block: &DocBlock, prose: &mut Document, p: Palette) -> AnyElement {
         match block {
-            DocBlock::Paragraph { text, heading } => {
-                let size = heading.map_or(12., |level| (19. - level as f32).max(12.));
-                self.hover_paragraph(text, size, prose).into_any_element()
-            }
+            DocBlock::Paragraph { text, heading } => self
+                .hover_paragraph(text, *heading, prose)
+                .into_any_element(),
             DocBlock::Quote(blocks) => {
                 let quote = column()
                     .pl_2()
@@ -280,13 +291,12 @@ impl Viewer {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(dp(12.))
+                                    .typography(Typography::BodySmall)
                                     .child(prose.label(marker.clone()))
                                     .absolute()
                                     .left_0()
                                     .top_0()
-                                    .whitespace_nowrap()
-                                    .line_height(dp(18.)),
+                                    .whitespace_nowrap(),
                             )
                             .children(blocks.iter().map(|b| self.hover_document(b, prose, p)))
                     }))
@@ -297,8 +307,7 @@ impl Viewer {
                     .w_full()
                     .font_family(self.state.code_font.clone())
                     .text_color(rgb(p.text))
-                    .text_size(dp(12.))
-                    .line_height(dp(18.))
+                    .typography(Typography::Code)
                     .children(lines.iter().map(|line| prose.signature(line, p)));
                 prose.record(block, Decoration::Signature)
             }
@@ -312,7 +321,7 @@ impl Viewer {
                         .children(cells.iter().enumerate().map(|(j, cell)| {
                             let alignment = align.get(j);
                             div().flex_1().min_w_0().p_1().child(
-                                self.hover_paragraph(cell, 12., prose)
+                                self.hover_paragraph(cell, None, prose)
                                     .when(alignment == Some(&AlignKind::Center), |s| {
                                         s.justify_center()
                                     })
@@ -328,7 +337,12 @@ impl Viewer {
         }
     }
 
-    fn hover_paragraph(&self, paragraph: &Paragraph, size: f32, prose: &mut Document) -> Div {
+    fn hover_paragraph(
+        &self,
+        paragraph: &Paragraph,
+        heading: Option<u8>,
+        prose: &mut Document,
+    ) -> Div {
         let offset = prose.text.len();
         prose.text.push_str(&paragraph.text);
         prose.text.push('\n');
@@ -339,8 +353,7 @@ impl Viewer {
             .w_full()
             .min_w_0()
             .font_family(self.state.interface_font.family())
-            .text_size(dp(size))
-            .line_height(dp(size * 1.5));
+            .map(|element| paragraph_style(element, heading));
         // Group adjacent marked fragments at Unicode line-break opportunities. A backtick
         // boundary alone must not separate a word from its following punctuation.
         let mut start = 0;
@@ -460,6 +473,24 @@ mod tests {
     use gpui::{
         Context, Entity, IntoElement, MouseButton, Render, Window, div, point, prelude::*, px, size,
     };
+    #[test]
+    fn documentation_preserves_its_heading_scale_with_a_twenty_pixel_h5() {
+        for (level, size, height) in [
+            (None, 12., 18.),
+            (Some(1), 18., 27.),
+            (Some(2), 17., 25.5),
+            (Some(3), 16., 24.),
+            (Some(4), 15., 22.5),
+            (Some(5), 14., 20.),
+            (Some(6), 13., 19.5),
+        ] {
+            let mut element = super::paragraph_style(div(), level);
+            let style = element.text_style().as_ref().unwrap();
+            assert_eq!(style.font_size, Some(super::dp(size).into()));
+            assert_eq!(style.line_height, Some(super::dp(height).into()));
+        }
+    }
+
     struct Card(Entity<Viewer>);
     impl Render for Card {
         fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

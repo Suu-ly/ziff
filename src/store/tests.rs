@@ -614,3 +614,48 @@ fn missing_review_table_cannot_replace_the_good_backup() {
         "Changed after import"
     );
 }
+
+#[test]
+fn workspace_quit_drains_saves_before_backup_and_preserves_unknown_versions() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let root = review().root;
+    let mut p = open(dir);
+    assert_eq!(p.storage.workspace(&root).unwrap(), None);
+    let mut value = workspace::Workspace {
+        comparison: workspace::Comparison::Git {
+            source: "topic".into(),
+            target: "main".into(),
+            pins: Default::default(),
+            remote: Default::default(),
+        },
+        view: Default::default(),
+    };
+    for group in [0, 1, 2] {
+        value.view.group = group;
+        p.storage
+            .save_workspace(root.clone(), value.clone())
+            .unwrap();
+        assert_eq!(p.storage.workspace(&root).unwrap().unwrap(), value);
+    }
+    p.storage.finish();
+    drop(p);
+    let backup = database::connect(&dir.join(BACKUP), true).unwrap();
+    assert_eq!(
+        workspace::Workspace::read(&backup, &root).unwrap().unwrap(),
+        value
+    );
+    let db = database::connect(&dir.join(FILE), false).unwrap();
+    db.execute("UPDATE workspaces SET version=2", []).unwrap();
+    let mut p = open(dir);
+    assert!(p.storage.workspace(&root).is_err());
+    let result = p.storage.save_workspace(root, value).unwrap();
+    p.storage.finish();
+    assert!(result.recv_blocking().unwrap().is_err());
+    assert_eq!(
+        db.query_row("SELECT version FROM workspaces", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}

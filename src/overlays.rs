@@ -200,10 +200,10 @@ impl Viewer {
         });
     }
 
-    // Measure a source jump at its final width before the list reads its offset.
+    // Measure a code jump at its final width before the list reads its offset.
     // Both File and Diff must paint the destination on the first frame.
     pub(crate) fn source_positioner(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
-        self.center_match.as_ref()?.source_range.as_ref()?;
+        self.center_match.as_ref()?.jump.as_ref()?;
         let view = cx.entity();
         Some(
             canvas(
@@ -224,10 +224,7 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let before_list = self
-            .center_match
-            .as_ref()
-            .is_some_and(|g| g.source_range.is_some());
+        let before_list = self.center_match.as_ref().is_some_and(|g| g.jump.is_some());
         #[cfg(test)]
         if !before_list {
             let top = self.document_scroll().logical_scroll_top();
@@ -288,7 +285,7 @@ impl Viewer {
             return;
         };
         let last = measure.bottom.take();
-        let line_height = self.state.zoom.px(18.);
+        let line_height = crate::interface::code_line_height(self.state.zoom);
         let mut inset = self
             .state
             .zoom

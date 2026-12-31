@@ -21,11 +21,7 @@ impl Viewer {
             .pl_4()
             .pr_2()
             .py_2()
-            .child(
-                label("Shortcuts", p.text)
-                    .text_size(dp(16.))
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
+            .child(label("Shortcuts", p.text).typography(Typography::TitleSmall))
             .child(button(
                 "restore-shortcuts",
                 "Restore defaults",
@@ -64,7 +60,7 @@ impl Viewer {
             .track_focus(&panel.focus)
             .tab_group()
             .font_family(self.state.interface_font.family())
-            .text_size(dp(12.))
+            .typography(Typography::BodySmall)
             .text_color(rgb(p.text))
             .w(zoom.px(544.).min(viewport.width - zoom.px(16.)) * entrance.scale)
             .max_h((viewport.height - zoom.px(72.)) * entrance.scale)
@@ -106,16 +102,19 @@ impl Viewer {
         let keys = self.state.shortcuts.hint(cmd);
         let bound = !keys.is_empty();
         let caps = if recording {
-            label("Press keys…", p.tint_hover_ink)
+            label("Press keys…", p.tint_hover_ink).typography(Typography::BodySmall)
         } else if bound {
             label(keys, p.text)
                 .debug_selector(move || format!("Shortcut keys {}", name))
-                .line_height(dp(20.))
+                .typography(Typography::BodySmall)
+                .flex()
+                .items_center()
+                .h(dp(20.))
                 .px(dp(8.))
                 .rounded_full()
                 .map(hover_style::row_badge(ROW_GROUP, selected, p))
         } else {
-            label("Unassigned", p.dim)
+            label("Unassigned", p.dim).typography(Typography::BodySmall)
         };
         let clear = row()
             .id(("clear-binding", i))
@@ -153,7 +152,7 @@ impl Viewer {
                     .rounded(dp(8.))
                     .debug_selector(move || format!("Bind {}", name))
                     .track_focus(&panel.rows[i])
-                    .child(reveal_focus(&panel.rows[i], &panel.scroll))
+                    .child(self.reveal_focus(&panel.rows[i], &panel.scroll))
                     .cursor_pointer()
                     .when(selected, |s| s.bg(rgb(p.tint)))
                     .hover(hover_style::row(selected, p))
@@ -169,7 +168,7 @@ impl Viewer {
                     .child(div().flex_1().min_w_0().child(name))
                     .child(caps)
                     .child(if bound {
-                        scroll_button(clear, &panel.scroll).into_any_element()
+                        self.scroll_button(clear, &panel.scroll).into_any_element()
                     } else {
                         clear.into_any_element()
                     }),

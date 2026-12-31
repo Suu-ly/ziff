@@ -11,9 +11,12 @@ mod hover;
 mod loading;
 pub(crate) use loading::ReviewCounts;
 mod notes;
+mod occurrences;
+pub(crate) use occurrences::Mark as Occurrence;
 mod progress;
 mod recovery;
 mod refresh;
+mod resume;
 mod revisions;
 mod server_notices;
 mod workspace;
@@ -185,7 +188,7 @@ struct DraftReveal {
 
 #[derive(Default)]
 pub struct MatchGeometry {
-    pub source_range: Option<std::ops::Range<usize>>,
+    pub jump: Option<(Side, std::ops::Range<usize>)>,
     pub row: usize,
     pub start: Cell<Option<Point<Pixels>>>,
     pub bottom: Cell<Option<Pixels>>,
@@ -194,6 +197,7 @@ pub struct MatchGeometry {
 }
 
 pub struct Viewer {
+    workspaces: resume::Workspaces,
     pub state: State,
     pub review: Review,
     pub files: crate::snapshot::Workspace,
@@ -322,6 +326,8 @@ pub struct Viewer {
     #[cfg(test)]
     pub(crate) listing_gate: Option<async_channel::Receiver<()>>,
     #[cfg(test)]
+    pub(crate) remote_check_gate: Option<async_channel::Receiver<()>>,
+    #[cfg(test)]
     pub(crate) picker_gate: Option<async_channel::Receiver<()>>,
     #[cfg(test)]
     pub(crate) discovery_gate: Option<async_channel::Receiver<()>>,
@@ -377,6 +383,7 @@ pub(crate) struct Startup {
     profile_root: Option<PathBuf>,
     loaded: crate::store::Profile,
     checkout: Option<PathBuf>,
+    pub(crate) wait_for_cli: bool,
     integration: Option<Integration>,
 }
 
@@ -404,6 +411,7 @@ impl Startup {
             data_dir,
             profile_root: Some(root),
             loaded,
+            wait_for_cli: false,
             checkout,
             integration,
         }
@@ -420,6 +428,7 @@ impl Startup {
             profile_root: None,
             data_dir,
             checkout: None,
+            wait_for_cli: false,
             integration,
         }
     }
@@ -437,6 +446,7 @@ impl Viewer {
             loaded,
             checkout,
             mut integration,
+            wait_for_cli,
         } = startup;
         let crate::store::Profile {
             mut state,
@@ -638,15 +648,20 @@ impl Viewer {
             })
             .collect();
         subscriptions.push(Self::observe_keyboard(window, cx));
+        subscriptions.push(cx.on_release(|v: &mut Self, _| {
+            v.flush_workspace();
+        }));
         subscriptions.push(cx.on_app_quit(|v: &mut Self, _| {
             if v.filter_save.take().is_some() {
                 v.save();
             }
+            v.flush_workspace();
             v.storage.finish();
             v.hover.sessions.shutdown();
             async {}
         }));
         let mut this = Self {
+            workspaces: Default::default(),
             server_notices: Default::default(),
             toasts: Default::default(),
             launcher: crate::launcher::Launcher::installed(),
@@ -787,6 +802,8 @@ impl Viewer {
             #[cfg(test)]
             listing_gate: None,
             #[cfg(test)]
+            remote_check_gate: None,
+            #[cfg(test)]
             picker_gate: None,
             #[cfg(test)]
             discovery_gate: None,
@@ -846,8 +863,8 @@ impl Viewer {
         }
         this.set_theme(window, cx);
         window.focus(&this.focus);
-        if !this.state.repo.as_os_str().is_empty() {
-            this.load_repository(String::new(), String::new(), ToastOrigin::Background, cx);
+        if !wait_for_cli && !this.state.repo.as_os_str().is_empty() {
+            this.resume_repository(this.state.repo.clone(), ToastOrigin::Background, cx);
         }
         this
     }
@@ -1123,6 +1140,10 @@ impl Viewer {
         if self.pending.is_some() || self.review_load.is_some() {
             return;
         }
+        if self.review.head.is_empty() && self.restore_failed() {
+            self.retry_workspace(cx);
+            return;
+        }
         // Invalidate pending clicks even if the refresh keeps the same commits.
         self.note_revision += 1;
         self.branch_cache.invalidate();
@@ -1169,6 +1190,7 @@ impl Viewer {
     }
     pub fn startup_elapsed(&self) -> Option<Duration> {
         (self.is_loading(LoadTrigger::Repository)
+            || (self.review_load.is_some() && self.review.head.is_empty())
             || (self.files.enabled && self.files.opening_repository())
             || (self.pending.is_some()
                 && (self.incoming.is_some()
@@ -1176,6 +1198,7 @@ impl Viewer {
         .then(|| self.opened_at.elapsed())
     }
     fn begin_comparison(&mut self, refresh: bool) {
+        self.cancel_update_check();
         self.invalidate_document();
         self.file_destination = None;
         self.review_load = None;
@@ -1192,6 +1215,7 @@ impl Viewer {
         self.incoming = None;
         self.syntax.pause();
         self.hover.deprecations.pause();
+        self.hover.occurrences.clear();
         if !refresh {
             self.hover.cancel_preparation();
         }
@@ -1333,6 +1357,7 @@ impl Viewer {
                             this.review.refs = review.refs;
                             this.review.remote = review.remote;
                             this.review.pins = review.pins;
+                            this.workspace_changed(cx);
                             this.review.default_branch = review.default_branch;
                             this.review.source_worktree = review.source_worktree;
                             this.review.source_checkout = review.source_checkout;
@@ -1384,6 +1409,13 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Pending tab paths follow the same checkout as already-open tabs.
+        // The listing generation guards against results from an older revision.
+        if self.review.root != review.root {
+            self.workspaces.tabs = None;
+        }
+        self.workspaces.failed = None;
+        self.toasts.clear_restore_error();
         self.branch_cache.set_repo(&review.root);
         self.workspace.reset(self.mode());
         let same_branches = self.same_branches(&review);
@@ -1468,7 +1500,7 @@ impl Viewer {
             self.scroll.scroll_to(ListOffset::default());
             self.active_file = self.shown.first().copied();
         }
-        // Switching revisions in the same repository changes no stored preference.
+        self.workspace_changed(cx);
         if groups_changed {
             self.save_review(crate::store::Change::ReconciledGroups);
         }
@@ -1712,30 +1744,32 @@ impl Viewer {
             None => self.review.files[file].compact.as_ref(),
         }
     }
-    fn matches_diff_source(&self, file: usize, line: usize) -> impl Fn(&Row) -> bool {
+    fn matches_diff_line(&self, pos: Pos) -> impl Fn(&Row) -> bool {
         // Only raw unified rows store the source in the first slot. Whitespace
         // alignment can reuse that ID on the base side of a different row.
+        let Pos {
+            file, line, side, ..
+        } = pos;
         let raw_unified = self.projection(file).is_none()
             && (!self.state.split || self.review.files[file].whole());
         move |&row| match row {
             Row::Code(f, left, right) if f == file => {
-                let source = if raw_unified { left } else { right };
-                source == Some(line)
+                let cell = if raw_unified || side == Side::Base {
+                    left
+                } else {
+                    right
+                };
+                cell == Some(line)
             }
             _ => false,
         }
     }
 
-    pub(crate) fn is_source_cell(&self, row: usize, pos: Pos) -> bool {
-        if pos.side != Side::Source {
-            return false;
-        }
+    pub(crate) fn is_jump_cell(&self, row: usize, pos: Pos) -> bool {
         if self.files.enabled {
             row == pos.line
         } else {
-            self.rows
-                .get(row)
-                .is_some_and(self.matches_diff_source(pos.file, pos.line))
+            self.rows.get(row).is_some_and(self.matches_diff_line(pos))
         }
     }
 
@@ -2046,6 +2080,7 @@ impl Viewer {
             self.warn("This file is hidden by the active filters.", cx);
             return;
         }
+        self.hover.occurrences.clear();
         self.active_file = Some(fi);
         match origin {
             SelectionOrigin::Navigation => self.reveal_in_tree(fi),
@@ -2476,18 +2511,17 @@ impl Viewer {
         {
             return;
         }
-        if self.draft.is_some() {
+        if self.draft.is_some() || self.group_dialog.is_some() {
             self.warn(
-                "Save or cancel the current note before changing checkouts.",
+                "Save or cancel the current note or group edit before changing checkouts.",
                 cx,
             );
             return;
         }
-        self.state.repo = path;
         self.panel_slide
             .set_animated(false, self.state.animations.side);
         self.page = Page::Review;
-        self.reload(String::new(), String::new(), cx);
+        self.resume_repository(path, ToastOrigin::UserAction, cx);
     }
     pub fn pick_repo(&mut self, cx: &mut Context<Self>) {
         let pick = cx.prompt_for_paths(PathPromptOptions {

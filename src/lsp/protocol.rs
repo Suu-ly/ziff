@@ -21,6 +21,7 @@ pub struct LspClient {
     shutdown: mpsc::Receiver<()>,
     pub hover: bool,
     pub definition: bool,
+    pub references: bool,
     pub diagnostics: bool,
     #[cfg(test)]
     hover_requests: Arc<std::sync::atomic::AtomicUsize>,
@@ -106,12 +107,17 @@ impl LspClient {
             shutdown,
             hover: false,
             definition: false,
+            references: false,
             diagnostics: false,
             #[cfg(test)]
             hover_requests: tools.hover_requests.clone(),
         };
         let settings = adapter.settings();
-        let mut document_caps = json!({"hover":{"contentFormat":["markdown","plaintext"]},"definition":{"linkSupport":true}});
+        let mut document_caps = json!({
+            "references": {},
+            "hover": {"contentFormat":["markdown","plaintext"]},
+            "definition": {"linkSupport":true},
+        });
         if adapter == LanguageAdapter::TypeScript {
             document_caps["diagnostic"] = json!({"dynamicRegistration":false,"relatedDocumentSupport":false,"tagSupport":{"valueSet":[1,2]}});
         }
@@ -149,11 +155,12 @@ impl LspClient {
         let supported = |key: &str| caps[key] == true || caps[key].is_object();
         client.hover = supported("hoverProvider");
         client.definition = supported("definitionProvider");
+        client.references = supported("referencesProvider");
         client.diagnostics =
             adapter == LanguageAdapter::TypeScript && supported("diagnosticProvider");
         ensure!(
-            client.hover || client.definition,
-            "Server provides neither hover nor definitions"
+            client.hover || client.definition || client.references,
+            "Server provides no supported symbol queries"
         );
         client.notify("initialized", json!({}))?;
         if matches!(adapter, LanguageAdapter::Go | LanguageAdapter::Rust) {

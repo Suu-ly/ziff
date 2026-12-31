@@ -1,8 +1,8 @@
 use super::*;
 use crate::image_preview::Blob;
-use crate::interface::file_tabs::{TabAction, TabEvent};
+use crate::interface::file_tabs::{TabAction, TabEvent, TabScroll};
 use crate::shortcuts::FileTabCommand;
-use crate::snapshot::{Document, OpenMode, Selection, TabDirection};
+use crate::snapshot::{Document, Listing, OpenMode, Selection, TabDirection};
 use std::path::Path;
 
 pub(crate) struct FileDestination {
@@ -178,10 +178,12 @@ impl Viewer {
             self.close_panel(w, cx);
         }
         self.hover.reset();
+        self.hover.occurrences.clear();
         self.cancel_definition();
         self.groups.finish_cycle();
         self.files.finish_cycle();
         self.files.enabled = files;
+        self.workspace_changed(cx);
         self.workspace_activation += 1;
         self.file_tabs.update(cx, |strip, cx| {
             strip.set_activation(self.workspace_activation, cx);
@@ -262,14 +264,7 @@ impl Viewer {
                 }
                 match result {
                     Ok(listing) => {
-                        let changes = v.files.accept(listing);
-                        // A rename preserves both the tab ID and the listing generation.
-                        if v.files.enabled && changes.active_renamed {
-                            v.invalidate_document();
-                        }
-                        if changes.headers_changed {
-                            v.sync_tab_headers(cx);
-                        }
+                        v.accept_snapshot_listing(listing, cx);
                         if v.files.enabled {
                             if let Some(destination) = v.file_destination.take() {
                                 v.open_destination(destination, cx);
@@ -292,6 +287,25 @@ impl Viewer {
         })
         .detach();
     }
+
+    // A definition jump and File view can finish the same listing. Restore
+    // saved tabs before either path activates the user's new destination.
+    pub(super) fn accept_snapshot_listing(
+        &mut self,
+        listing: Arc<Listing>,
+        cx: &mut Context<Self>,
+    ) {
+        let changes = self.files.accept(listing);
+        // A rename preserves both the tab ID and the listing generation.
+        if self.files.enabled && changes.active_renamed {
+            self.invalidate_document();
+        }
+        let restored = self.restore_tabs(cx);
+        if restored || changes.headers_changed {
+            self.sync_tab_headers(cx);
+        }
+    }
+
     pub(super) fn refresh_file_picker(&mut self, cx: &mut Context<Self>) {
         if let Some(picker) = self.picker.as_mut().filter(|p| p.kind == PickerKind::Files) {
             // The underlying file set changed. Existing row indices may now be invalid.
@@ -442,9 +456,14 @@ impl Viewer {
         }
     }
 
-    pub(super) fn sync_tab_headers(&self, cx: &mut Context<Self>) {
+    pub(super) fn sync_tab_headers(&mut self, cx: &mut Context<Self>) {
+        self.update_tab_headers(TabScroll::RevealActive, cx);
+    }
+
+    fn update_tab_headers(&mut self, scroll: TabScroll, cx: &mut Context<Self>) {
+        self.workspace_changed(cx);
         self.file_tabs
-            .update(cx, |strip, cx| strip.set_tabs(&self.files, cx));
+            .update(cx, |strip, cx| strip.set_tabs(&self.files, scroll, cx));
     }
 
     pub(super) fn reveal_active_tab(&self, cx: &mut Context<Self>) {
@@ -532,15 +551,15 @@ impl Viewer {
             && let Some(row) = destination.line.and_then(|n| n.checked_sub(1))
             && tab.text().is_some_and(|file| row < file.lines.len())
         {
-            self.center_source_range(row, 0..0);
+            self.center_code_range(row, (Side::Source, 0..0));
         }
     }
 
-    pub(super) fn center_source_range(&mut self, row: usize, bytes: std::ops::Range<usize>) {
+    pub(super) fn center_code_range(&mut self, row: usize, jump: (Side, std::ops::Range<usize>)) {
         self.center_match = Some(Rc::new(MatchGeometry {
             row,
             last_row: row,
-            source_range: Some(bytes),
+            jump: Some(jump),
             ..Default::default()
         }));
     }
@@ -671,7 +690,12 @@ impl Viewer {
         }
         self.previews.forget_tab(self.files.tabs[index].id);
         self.files.close(index);
-        self.sync_tab_headers(cx);
+        let scroll = if active {
+            TabScroll::RevealActive
+        } else {
+            TabScroll::Preserve
+        };
+        self.update_tab_headers(scroll, cx);
         if focus_tab || self.files.tabs.is_empty() {
             w.focus(self.files.tab().map_or(&self.focus, |t| &t.focus));
         }
@@ -681,11 +705,13 @@ impl Viewer {
         cx.notify();
     }
     fn active_tab_changed(&mut self, origin: SelectionOrigin, cx: &mut Context<Self>) {
+        self.workspace_changed(cx);
         self.invalidate_document();
         self.file_destination = None;
         self.diff_menu = None;
         self.cancel_definition();
         self.hover.reset();
+        self.hover.occurrences.clear();
         self.restore_selection();
         self.blame_cache.reset_view();
         self.blame = None;
@@ -700,7 +726,7 @@ impl Viewer {
             SelectionOrigin::TreeClick => self.files.tree.follow(None),
         }
     }
-    fn load_active_tab(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_active_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(blob) = self.files.tab().and_then(|t| t.preview())
             && blob.svg()
             && self.previews.failed(blob)

@@ -170,6 +170,10 @@ impl Palette {
         self.deletion().ink
     }
 
+    pub(crate) fn symbol_highlight(&self) -> u32 {
+        mix(self.bg, self.accent, if self.dark { 30 } else { 19 })
+    }
+
     pub(crate) fn inactive_match(&self) -> u32 {
         mix(self.bg, self.find, 50)
     }

@@ -150,7 +150,7 @@ impl Viewer {
             .layout_slide
             .moving_at(now)
             .then(|| self.layout_slide.value_at(now) as f32);
-        let bind = self.layout_focus.bind(w, &self.settings_scroll);
+        let bind = self.layout_focus.bind(w, self);
         let group = button_typography(row(), cx)
             .gap_1()
             .bg(rgb(p.panel))
@@ -311,8 +311,11 @@ fn reveal(
 
 #[cfg(test)]
 mod tests {
-    use super::{LAYOUT, SlidingIndicator, WORKSPACE, indicator_bounds, pill_masks};
-    use gpui::{AvailableSpace, Bounds, Styled, point, px, relative, size};
+    use super::{
+        LAYOUT, SlidingIndicator, Typography, TypographyExt, WORKSPACE, indicator_bounds,
+        pill_masks,
+    };
+    use gpui::{AvailableSpace, Bounds, point, px, size};
     use std::{cell::Cell, rc::Rc};
 
     #[gpui::test]
@@ -326,10 +329,9 @@ mod tests {
                     let label = Rc::new(Cell::new(Bounds::default()));
                     let resting = label.clone();
                     let content = |moving| {
-                        selector
-                            .segment_content(index, 0, moving)
-                            .text_size(px(font_size))
-                            .line_height(relative(1.35))
+                        selector.segment_content(index, 0, moving).typography_px(
+                            Typography::LabelMedium.at_rem(px(font_size * 16. / 12.)),
+                        )
                     };
                     cx.draw(point(px(8.), px(3.)), space, |_, _| {
                         content(None).on_children_prepainted(move |children, _, _| {
@@ -341,7 +343,7 @@ mod tests {
                     });
                     let moving = indicator.contents[index].get();
                     assert_eq!(moving.label, label.get());
-                    assert_eq!(moving.line_height, px(font_size * 1.35));
+                    assert!((moving.line_height - px(font_size * 16. / 12.)).abs() < px(0.001));
                 }
             }
         }

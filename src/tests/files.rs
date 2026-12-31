@@ -1287,7 +1287,7 @@ fn check_empty_file_layout(cx: &mut VisualTestContext) {
     let art = cx.debug_bounds("File state illustration").unwrap();
     let label = cx.debug_bounds("No files open").unwrap();
     assert_eq!(art.size, size(px(130.), px(96.)));
-    assert_eq!(label.size.height, px(18.));
+    assert_eq!(label.size.height, px(20.));
     assert_eq!(label.top() - art.bottom(), px(4.));
     assert!((pane.center().x - art.center().x).abs() <= px(1.));
     assert!((art.center().x - label.center().x).abs() <= px(1.));
@@ -2016,7 +2016,7 @@ fn definition_choice_respects_the_file_view_setting(cx: &mut gpui::TestAppContex
 }
 
 #[gpui::test]
-fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
+fn command_click_opens_reviewed_source_tabs_from_either_side(cx: &mut gpui::TestAppContext) {
     use crate::lsp::{LanguageAdapter, install::Status};
     use std::time::{Duration, Instant};
     let repo = tempfile::tempdir().unwrap();
@@ -2075,22 +2075,9 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
         cx.run_until_parked();
     };
     right_click(cx, base);
-    assert!(cx.debug_bounds("Context Go to Definition").is_none());
+    assert!(cx.debug_bounds("Context Go to Definition").is_some());
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    cx.simulate_mouse_move(base, None, command);
-    cx.simulate_click(base, command);
-    cx.run_until_parked();
-    cx.update(|_, cx| {
-        let v = view.read(cx);
-        assert!(v.definition_underline(0, 1, Side::Base).is_none());
-        assert!(!v.files.enabled && v.selection.is_none() && v.blame.is_none());
-    });
-    assert!(
-        !fs::read_to_string(&log)
-            .unwrap_or_default()
-            .contains("textDocument/definition")
-    );
     let source = point(cx, "code-0-1-source");
     right_click(cx, source);
     assert!(cx.debug_bounds("Context Go to Definition").is_some());
@@ -2163,11 +2150,14 @@ fn command_click_uses_only_the_reviewed_source(cx: &mut gpui::TestAppContext) {
     });
     cx.run_until_parked();
     let deleted = point(cx, "code-0-2-base");
+    cx.simulate_mouse_move(deleted, None, command);
+    let until = Instant::now() + Duration::from_secs(5);
+    while cx.update(|_, cx| view.read(cx).definition_underline(0, 2, Side::Base)) != Some(0..5) {
+        assert!(Instant::now() < until, "No target definition preview");
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+    }
     cx.simulate_click(deleted, command);
-    cx.run_until_parked();
-    assert!(!cx.update(|_, cx| view.read(cx).files.enabled));
-    let added = point(cx, "code-0-3-source");
-    cx.simulate_click(added, command);
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         cx.run_until_parked();
@@ -2557,5 +2547,210 @@ fn large_source_loads_the_page_at_the_scrolled_position(cx: &mut gpui::TestAppCo
     cx.update(|_, cx| {
         let v = view.read(cx);
         assert!(!v.syntax.file_tokens(&v.files, 4200).is_empty());
+    });
+}
+
+#[gpui::test]
+fn symbol_clicks_are_debounced_and_scoped_to_the_clicked_side(cx: &mut gpui::TestAppContext) {
+    use crate::lsp::{LanguageAdapter::TypeScript, install::Status, tests::mock_server};
+    use std::time::{Duration, Instant};
+    let repo = repository();
+    let root = repo.path();
+    fs::write(root.join("main.ts"), "answer;\nanswer;\nshadow;\nslow;\n").unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "topic"]);
+    fs::write(
+        root.join("main.ts"),
+        "answer;\nanswer;\nshadow;\nslow;\nother;\n",
+    )
+    .unwrap();
+    commit(root, "source");
+    let (data, view, cx) = open_view(&repo, cx);
+    let tools = mock_server(data.path());
+    let calls = || {
+        fs::read_to_string(data.path().join("mock-server.log"))
+            .unwrap_or_default()
+            .matches("textDocument/references")
+            .count()
+    };
+    cx.update(|_, cx| {
+        view.read(cx).language_servers[&TypeScript]
+            .clone()
+            .update(cx, |s, cx| {
+                s.status = Status::Ready(tools);
+                cx.notify();
+            });
+    });
+    cx.run_until_parked();
+    let hit = |cx: &mut VisualTestContext, id| {
+        let b = cx.debug_bounds(id).unwrap();
+        cx.simulate_click(
+            gpui::point(b.left() + px(4.), b.center().y),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+    };
+    let marks = |cx: &mut VisualTestContext, side, line| {
+        cx.update(|_, cx| {
+            view.read(cx)
+                .occurrences_on_line(
+                    Pos {
+                        file: 0,
+                        line,
+                        byte: 0,
+                        side,
+                    },
+                    Some(side),
+                )
+                .iter()
+                .map(|m| m.bytes.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let wait_for_marks = |cx: &mut VisualTestContext, side, line| {
+        let until = Instant::now() + Duration::from_secs(5);
+        while marks(cx, side, line).is_empty() {
+            assert!(
+                Instant::now() < until,
+                "missing marks, {} requests",
+                calls()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+    };
+    hit(cx, "code-0-1-source");
+    advance_animation(cx, 40);
+    hit(cx, "code-0-1-base");
+    advance_animation(cx, 74);
+    assert_eq!(calls(), 0);
+    advance_animation(cx, 1);
+    wait_for_marks(cx, Side::Base, 1);
+    assert_eq!(marks(cx, Side::Base, 2), std::slice::from_ref(&(0..6)));
+    assert!(marks(cx, Side::Source, 1).is_empty());
+    assert!(marks(cx, Side::Base, 3).is_empty());
+    assert_eq!(calls(), 1);
+    hit(cx, "code-0-1-base");
+    advance_animation(cx, 100);
+    assert_eq!(calls(), 1);
+    hit(cx, "code-0-4-source");
+    assert!(marks(cx, Side::Base, 1).is_empty());
+    advance_animation(cx, 100);
+    let until = Instant::now() + Duration::from_secs(5);
+    while calls() < 2 {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+    hit(cx, "code-0-1-source");
+    advance_animation(cx, 100);
+    wait_for_marks(cx, Side::Source, 1);
+    assert!(marks(cx, Side::Base, 1).is_empty());
+    assert_eq!(calls(), 3);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.switch_layout(false, cx)));
+    cx.run_until_parked();
+    assert_eq!(marks(cx, Side::Source, 2).len(), 1);
+    assert_eq!(calls(), 3);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.switch_view(true, w, cx);
+            v.open_snapshot_file(Path::new("main.ts"), OpenMode::Permanent, cx);
+        })
+    });
+    advance_animation(cx, WORKSPACE_MS);
+    assert!(marks(cx, Side::Source, 1).is_empty());
+    hit(cx, "code-0-0-source");
+    advance_animation(cx, 100);
+    wait_for_marks(cx, Side::Source, 0);
+    hit(cx, "code-0-2-source");
+    advance_animation(cx, 100);
+    assert!(marks(cx, Side::Source, 0).is_empty());
+}
+
+#[gpui::test]
+fn target_definitions_use_original_lines_and_only_open_surviving_source_locations(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::lsp::{Definition, Position};
+    let repo = repository();
+    let root = repo.path();
+    let body = (0..80)
+        .map(|i| format!("value_{i}();\n"))
+        .collect::<String>();
+    let old = format!("answer();\n{body}const answer = 1;\n{body}");
+    fs::write(root.join("a.ts"), &old).unwrap();
+    fs::write(root.join("gone.ts"), "const answer = 2;").unwrap();
+    fs::write(root.join("changed.ts"), "const answer = 3;").unwrap();
+    fs::write(root.join("old.ts"), format!("const answer = 4;\n{body}")).unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "topic"]);
+    fs::write(
+        root.join("a.ts"),
+        old.replacen("answer();", "new_call();", 1),
+    )
+    .unwrap();
+    fs::remove_file(root.join("gone.ts")).unwrap();
+    fs::write(root.join("changed.ts"), "const other = 3;").unwrap();
+    fs::remove_file(root.join("old.ts")).unwrap();
+    fs::write(
+        root.join("renamed.ts"),
+        format!("// added\nconst answer = 4;\n{body}"),
+    )
+    .unwrap();
+    commit(root, "source");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let jump = |cx: &mut VisualTestContext, path: &str, line| {
+        let b = cx.debug_bounds("code-0-1-base").unwrap();
+        cx.simulate_mouse_move(
+            gpui::point(b.left() + px(3.), b.center().y),
+            None,
+            Default::default(),
+        );
+        let target = Definition {
+            path: path.into(),
+            range: Position { line, utf16: 6 }..Position { line, utf16: 12 },
+        };
+        cx.update(|w, cx| view.update(cx, |v, cx| v.open_definition(target, w, cx)));
+        cx.run_until_parked();
+    };
+    for path in ["gone.ts", "changed.ts"] {
+        jump(cx, path, 0);
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(!v.files.enabled && v.files.tabs.is_empty());
+            assert!(v.toasts.definition().is_some());
+        });
+    }
+    cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.state.always_open_definitions_in_file_view = true
+        })
+    });
+    jump(cx, "a.ts", 0);
+    cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            assert!(!v.files.enabled && v.files.tabs.is_empty());
+            v.state.always_open_definitions_in_file_view = false;
+        })
+    });
+    jump(cx, "a.ts", 81);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(!v.files.enabled);
+            let start = v.selection.unwrap().0;
+            assert!(start.side == Side::Base);
+            assert_eq!(v.review.files[0].lines[start.line].old, Some(82));
+            assert_eq!(v.selected_code().as_deref(), Some("answer"));
+            v.jump(0, None, cx);
+        })
+    });
+    cx.run_until_parked();
+    jump(cx, "old.ts", 0);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.files.enabled);
+        assert_eq!(v.files.tab().unwrap().path, Path::new("renamed.ts"));
+        assert_eq!(v.selection.unwrap().0.line, 1);
+        assert_eq!(v.selected_code().as_deref(), Some("answer"));
     });
 }

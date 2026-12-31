@@ -3,7 +3,7 @@ use crate::{agent::Intent, viewer::Viewer};
 use gpui::{Entity, MouseButton, VisualTestContext, point, px, size};
 use serde_json::{Value, json};
 
-fn click(cx: &mut VisualTestContext, id: &'static str) {
+pub(super) fn click(cx: &mut VisualTestContext, id: &'static str) {
     let at = cx
         .debug_bounds(id)
         .unwrap_or_else(|| panic!("Missing {id}"))
@@ -12,7 +12,7 @@ fn click(cx: &mut VisualTestContext, id: &'static str) {
     cx.run_until_parked();
 }
 
-fn menu(cx: &mut VisualTestContext, id: &'static str) {
+pub(super) fn menu(cx: &mut VisualTestContext, id: &'static str) {
     let at = cx
         .debug_bounds(id)
         .unwrap_or_else(|| panic!("Missing {id}"))
@@ -34,7 +34,7 @@ fn add_to(cx: &mut VisualTestContext, choice: &'static str) {
     advance_animation(cx, 200);
 }
 
-fn create(cx: &mut VisualTestContext, name: &str) {
+pub(super) fn create(cx: &mut VisualTestContext, name: &str) {
     add_to(cx, "Group choice New group");
     cx.simulate_input(name);
     cx.simulate_keystrokes("enter");
@@ -1114,6 +1114,43 @@ fn close_group_keeps_tab_focus_inside_the_dialog(cx: &mut gpui::TestAppContext) 
             assert_eq!(v.sidebar_slide.is_open(), sidebar);
         });
     }
+}
+
+#[gpui::test]
+fn group_tabs_stay_put_during_clicks_and_inactive_closes(cx: &mut gpui::TestAppContext) {
+    use super::keyboard::{click_in_strip, press};
+    let repo = panels::comparison(14);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let send =
+        |cx: &mut VisualTestContext, intent| automation::request(cx, &view, repo.path(), intent);
+    let review = send(cx, Intent::Status);
+    let page = send(cx, list(&review));
+    let groups = (0..14)
+        .map(|i| json!({"name":format!("Group {i}"),"files":[i]}))
+        .collect();
+    assert_eq!(
+        send(cx, apply(&page, Value::Array(groups)))["status"],
+        "saved"
+    );
+    press(cx, "cmd-9");
+    let strip = cx.update(|_, cx| view.read(cx).group_tabs.read(cx).scroll.clone());
+    let active = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).groups.active());
+    let last = active(cx);
+    let offset = point(px(-40.), px(0.));
+    assert!(strip.offset().x < offset.x);
+    strip.set_offset(offset);
+    for key in ["escape", "enter"] {
+        click_in_strip(cx, &strip, "close-Group 1");
+        assert!(cx.update(|_, cx| view.read(cx).group_dialog.is_some()));
+        assert_eq!(strip.offset(), offset);
+        press(cx, key);
+        assert_eq!(strip.offset(), offset);
+        assert_eq!(active(cx), last);
+        assert_eq!(owners(cx, &view)[1] == 0, key == "enter");
+    }
+    // Confirming the close inserts Unassigned before the remaining groups.
+    click_in_strip(cx, &strip, "tab-Group 0");
+    assert_eq!(active(cx), owners(cx, &view)[0]);
 }
 
 #[gpui::test]

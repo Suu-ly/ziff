@@ -8,7 +8,9 @@ const USAGE: &str = "Usage: ziff [-C DIR] [PATH | TARGET[..[.]SOURCE] | TARGET S
 
 -C DIR sets the checkout. Use ./PATH for a directory and -- before a revision
 named like a command. TARGET..SOURCE and TARGET SOURCE compare snapshots.
-TARGET...SOURCE uses the merge base. An omitted side means HEAD.";
+TARGET...SOURCE uses the merge base. An omitted side means HEAD.
+ziff and ziff compare resume the checkout. Use ziff compare --source HEAD
+for a fresh comparison against the default branch.";
 
 fn workflow() -> String {
     let [compare, status, list, apply, note] =
@@ -44,7 +46,10 @@ pub(super) struct Guide {
 pub(super) const COMPARE: Guide = Guide {
     starts_viewer: true,
     requires: "A Git checkout. Starts Ziff if needed. Save or cancel any draft before switching.",
-    guidance: "Auto uses the merge base unless a commit or target revision is pinned.
+    guidance: "Without comparison options, resume this checkout or use its default comparison on first visit.
+Saved Git comparisons open locally. If a remote tip changed, choose Update to fetch it.
+Use ziff compare --source HEAD for a fresh comparison against the default branch.
+Auto uses the merge base unless a commit or target revision is pinned.
 Use --mode direct for the target tip or --source-rev worktree for local edits.
 On ready, save review for notes and groups. Changing comparisons invalidates it.",
     example: "ziff compare --source topic --target main --json",

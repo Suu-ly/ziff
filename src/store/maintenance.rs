@@ -73,7 +73,9 @@ struct Activity {
     active: Option<String>,
     loading: usize,
 }
+type SaveReply = async_channel::Sender<Result<()>>;
 enum Job {
+    SaveWorkspace(PathBuf, Arc<workspace::Workspace>, SaveReply),
     Discovery(PathBuf, VerifiedHeads),
     Quit,
 }
@@ -83,6 +85,7 @@ struct Shared {
     id: String,
     session: fs::File,
     activity: Arc<Mutex<Activity>>,
+    pending: Mutex<BTreeMap<PathBuf, Arc<workspace::Workspace>>>,
     dirty: AtomicBool,
     stopping: AtomicBool,
 }
@@ -115,6 +118,7 @@ impl Worker {
             id,
             session,
             activity: Default::default(),
+            pending: Default::default(),
             dirty: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
         });
@@ -149,6 +153,32 @@ impl Worker {
         sweep(&self.shared, remote)
     }
 
+    // A quick A → B → A switch can outrun the writer.
+    pub fn pending_workspace(&self, root: &Path) -> Option<workspace::Workspace> {
+        self.shared
+            .pending
+            .lock()
+            .unwrap()
+            .get(root)
+            .map(|w| (**w).clone())
+    }
+
+    pub fn save_workspace(
+        &self,
+        root: PathBuf,
+        workspace: workspace::Workspace,
+    ) -> async_channel::Receiver<Result<()>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let value = Arc::new(workspace);
+        self.shared
+            .pending
+            .lock()
+            .unwrap()
+            .insert(root.clone(), value.clone());
+        let _ = self.tx.send(Job::SaveWorkspace(root, value, tx));
+        rx
+    }
+
     pub fn changed(&self) {
         self.shared.dirty.store(true, Ordering::Release);
     }
@@ -177,6 +207,21 @@ fn run(shared: Arc<Shared>, rx: mpsc::Receiver<Job>) {
         let wait = scan.min(backup).saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait) {
             Ok(Job::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Job::SaveWorkspace(root, workspace, reply)) => {
+                let result = write_workspace(&shared, &root, &workspace);
+                let mut pending = shared.pending.lock().unwrap();
+                if pending
+                    .get(&root)
+                    .is_some_and(|v| Arc::ptr_eq(v, &workspace))
+                {
+                    pending.remove(&root);
+                }
+                drop(pending);
+                if let Err(e) = &result {
+                    eprintln!("Could not save workspace: {e:#}");
+                }
+                let _ = reply.try_send(result);
+            }
             Ok(Job::Discovery(root, remotes)) => {
                 let _ = sweep(&shared, Some((root, remotes)));
             }
@@ -192,6 +237,14 @@ fn run(shared: Arc<Shared>, rx: mpsc::Receiver<Job>) {
         }
     }
     rotate(&shared);
+}
+
+fn write_workspace(shared: &Shared, root: &Path, value: &workspace::Workspace) -> Result<()> {
+    let mut conn = database::connect(&shared.dir.join(database::FILE), false)?;
+    if value.save(root, &mut conn, &shared.id)? {
+        shared.dirty.store(true, Ordering::Release);
+    }
+    Ok(())
 }
 
 fn rotate(shared: &Shared) {

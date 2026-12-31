@@ -222,10 +222,10 @@ impl Viewer {
     // Don't scroll past the file that owns the selection into the next diff card.
     fn scroll_selection(&self, file: usize, y: Pixels, viewport: Bounds<Pixels>) -> bool {
         let cells = self.code_surface.cells.borrow();
-        let line_height = cells
-            .iter()
-            .find(|c| c.file == file)
-            .map_or(self.state.zoom.px(18.), |c| c.layout.line_height());
+        let line_height = cells.iter().find(|c| c.file == file).map_or_else(
+            || code_line_height(self.state.zoom),
+            |c| c.layout.line_height(),
+        );
         let delta = drag_scroll(viewport, y, line_height);
         if delta == px(0.) {
             return false;
@@ -359,15 +359,23 @@ struct InputLayout {
     cap: Pixels,
 }
 
-pub(super) fn note_input_inset() -> Pixels {
+fn note_input_inset() -> Pixels {
     gpui_component::Size::Medium.input_py() + px(1.)
+}
+
+pub(super) fn minimum_note_height(zoom: crate::zoom::Zoom) -> Pixels {
+    // GPUI's input uses Window::line_height(), rounded to whole pixels.
+    Typography::BodyMedium.resolve(zoom).line_height.round() + note_input_inset() * 2.
 }
 
 impl ScrollableInput {
     fn layout(&self, w: &Window, cx: &App) -> InputLayout {
         match self.frame {
             InputFrame::Find { min_width, padding } => {
-                let line_height = dp(18.).to_pixels(w.rem_size());
+                let line_height = Typography::BodySmall
+                    .at_rem(w.rem_size())
+                    .line_height
+                    .round();
                 InputLayout {
                     name: "Find text input",
                     track: TrackStyle::Flush,
@@ -377,7 +385,7 @@ impl ScrollableInput {
                         .bg(transparent_black())
                         .px(padding)
                         .py_0()
-                        .min_h(dp(18.))
+                        .min_h(line_height)
                         .max_h_auto()
                         .into_any_element(),
                     line_height,
@@ -393,7 +401,10 @@ impl ScrollableInput {
             } => {
                 let theme = Theme::global(cx);
                 let inset = note_input_inset();
-                let line_height = dp(NOTE_LINE_HEIGHT).to_pixels(w.rem_size());
+                let line_height = Typography::BodyMedium
+                    .at_rem(w.rem_size())
+                    .line_height
+                    .round();
                 let minimum = if inline { px(1.) } else { line_height };
                 let cap = (available - inset * 2.).clamp(minimum, line_height * 6.);
                 let focused = !disabled && self.field.read(cx).focus_handle(cx).is_focused(w);
@@ -427,6 +438,7 @@ impl ScrollableInput {
                         workspace_ui::outgoing_note(&self.field).into_any_element()
                     } else {
                         Input::new(&self.field)
+                            .typography(Typography::BodyMedium)
                             .disabled(disabled)
                             .appearance(false)
                             .py_0()

@@ -50,7 +50,7 @@ impl ChoiceFocus {
     pub(super) fn bind<'a>(
         &'a self,
         w: &Window,
-        scroll: &'a ScrollHandle,
+        viewer: &'a Viewer,
     ) -> impl Fn(Stateful<Div>, usize, bool) -> Stateful<Div> + 'a {
         let focused = self.handles.iter().position(|h| h.is_focused(w));
         move |row, i, selected| {
@@ -60,7 +60,7 @@ impl ChoiceFocus {
             let next = self.handles.get(i + 1).cloned();
             let axis = self.axis;
             row.track_focus(&handle)
-                .child(reveal_focus(&handle, scroll))
+                .child(viewer.reveal_focus(&handle, &viewer.settings_scroll))
                 .on_key_down(move |e, w, cx| {
                     if e.keystroke.modifiers != Modifiers::default() {
                         return;
@@ -80,16 +80,47 @@ impl ChoiceFocus {
     }
 }
 
-// Nested controls are not direct children of their ScrollHandle. Measure
-// their actual bounds once on focus entry, leaving manual scrolling alone.
-pub(super) fn reveal_focus(
-    handle: &FocusHandle,
-    scroll: &ScrollHandle,
-) -> impl IntoElement + use<> {
-    focus_marker(handle, Some(scroll.clone()))
+impl Viewer {
+    pub(super) fn reveal_focus(
+        &self,
+        handle: &FocusHandle,
+        scroll: &ScrollHandle,
+    ) -> impl IntoElement + use<> {
+        focus_marker(handle, Some(scroll.clone()), self.colors.show_focus)
+    }
+
+    pub(crate) fn scroll_button(
+        &self,
+        button: Stateful<Div>,
+        scroll: &ScrollHandle,
+    ) -> ScrollButton {
+        ScrollButton {
+            button,
+            scroll: Some(scroll.clone()),
+            show_focus: self.colors.show_focus,
+        }
+    }
+
+    pub(super) fn list_button(&self, button: Stateful<Div>) -> AnyElement {
+        if self.files.enabled {
+            return button.tab_stop(false).into_any_element();
+        }
+        ScrollButton {
+            button,
+            scroll: None,
+            show_focus: self.colors.show_focus,
+        }
+        .into_any_element()
+    }
 }
 
-fn focus_marker(handle: &FocusHandle, scroll: Option<ScrollHandle>) -> impl IntoElement + use<> {
+// Nested controls are not direct children of their ScrollHandle. Measure
+// their actual bounds once on focus entry, leaving manual scrolling alone.
+fn focus_marker(
+    handle: &FocusHandle,
+    scroll: Option<ScrollHandle>,
+    show_focus: bool,
+) -> impl IntoElement + use<> {
     let focus = handle.clone();
     canvas(
         move |bounds, w, cx| {
@@ -99,7 +130,9 @@ fn focus_marker(handle: &FocusHandle, scroll: Option<ScrollHandle>) -> impl Into
                     (focused && last != Some(true), focused)
                 })
             });
-            if !entered {
+            // Record mouse focus too, but never move a partially visible
+            // control between mouse-down and the click on release.
+            if !entered || !show_focus {
                 return;
             }
             // The absolutely positioned canvas sits inside the control's focus border.
@@ -125,25 +158,7 @@ fn focus_marker(handle: &FocusHandle, scroll: Option<ScrollHandle>) -> impl Into
 pub(crate) struct ScrollButton {
     button: Stateful<Div>,
     scroll: Option<ScrollHandle>,
-}
-
-pub(crate) fn scroll_button(button: Stateful<Div>, scroll: &ScrollHandle) -> ScrollButton {
-    ScrollButton {
-        button,
-        scroll: Some(scroll.clone()),
-    }
-}
-
-pub(super) fn list_button(button: Stateful<Div>, active: bool) -> AnyElement {
-    if active {
-        ScrollButton {
-            button,
-            scroll: None,
-        }
-        .into_any_element()
-    } else {
-        button.tab_stop(false).into_any_element()
-    }
+    show_focus: bool,
 }
 
 impl RenderOnce for ScrollButton {
@@ -157,6 +172,6 @@ impl RenderOnce for ScrollButton {
         });
         self.button
             .track_focus(&focus)
-            .child(focus_marker(&focus, self.scroll))
+            .child(focus_marker(&focus, self.scroll, self.show_focus))
     }
 }

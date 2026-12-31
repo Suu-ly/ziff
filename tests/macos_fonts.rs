@@ -113,6 +113,19 @@ fn main() {
                 assert_ne!(ids[1], ids[2], "{} medium and semibold", face.label());
                 assert_ne!(ids[0], ids[2], "Google Sans regular and semibold");
             }
+            // Exercise the two UI weights at the compact file tree size
+            // against the real macOS font backend.
+            for id in [ids[0], ids[1]] {
+                for ch in ['A', 'g', '…'] {
+                    let bounds = text.typographic_bounds(id, gpui::px(12.), ch).unwrap();
+                    assert!(
+                        bounds.size.height <= gpui::px(16.),
+                        "{} {ch}: {bounds:?}",
+                        face.label()
+                    );
+                    assert!(text.advance(id, gpui::px(12.), ch).unwrap().width > gpui::px(0.));
+                }
+            }
             for id in ids {
                 let cap = text.cap_height(id, gpui::px(13.));
                 assert!(

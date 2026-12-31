@@ -176,9 +176,7 @@ impl Viewer {
                     cx.stop_propagation();
                     view.check_launcher(window.window_handle(), Check::Request, cx);
                 }))
-                .map(|button| {
-                    crate::interface::keyboard::scroll_button(button, &self.settings_scroll)
-                }),
+                .map(|button| self.scroll_button(button, &self.settings_scroll)),
             ),
             State::Installing => row.child(spinner(p.dim, 16)),
             _ => row,

@@ -298,10 +298,15 @@ impl WhitespaceDiff {
             a.is_some_and(|i| original.contains(&i)) || b.is_some_and(|i| original.contains(&i))
         })
     }
-    // A whitespace-only replacement can pair a whole run of earlier base IDs
-    // with source IDs. Only the source cells count toward definition context.
-    pub fn source_positions(&self, original: Range<usize>) -> Range<usize> {
-        self.matching_positions(|(_, b)| b.is_some_and(|i| original.contains(&i)))
+    // The same raw line can be aligned with different rows on the two sides.
+    pub fn side_positions(&self, original: Range<usize>, side: Side) -> Range<usize> {
+        self.matching_positions(|(a, b)| {
+            let cell = match side {
+                Side::Base => a,
+                Side::Source => b,
+            };
+            cell.is_some_and(|i| original.contains(&i))
+        })
     }
     fn matching_positions(&self, include: impl Fn(Cells) -> bool) -> Range<usize> {
         let mut found = self

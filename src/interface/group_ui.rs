@@ -47,8 +47,7 @@ impl Viewer {
             .min_h(dp(48.))
             .max_h(dp(48.))
             .pr(dp(56.))
-            .text_size(zoom.px(INPUT_TEXT_SIZE))
-            .line_height(zoom.px(18.))
+            .typography_px(Typography::BodySmall.resolve(zoom))
             .bg(rgb(p.surface(Surface::Dialog)))
             .rounded_t(dp(24.))
             .rounded_b(dp(if error.is_some() { 0. } else { 24. }));
@@ -95,8 +94,7 @@ impl Viewer {
                 label("Close group?", p.text)
                     .debug_selector(|| "Close group title".into())
                     .mb(dp(16.))
-                    .text_size(dp(15.))
-                    .font_weight(FontWeight::SEMIBOLD),
+                    .typography(Typography::TitleMedium),
             )
             .child(
                 label("All files in this group will return to Unassigned.", p.dim)

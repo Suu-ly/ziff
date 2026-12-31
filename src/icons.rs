@@ -85,6 +85,7 @@ tabler_icons! {
     Disclosure => ("chevron-right", 12),
     Check => ("check", 16),
     Cloud => ("cloud", 16),
+    CloudDownload => ("cloud-download", 12),
     Eraser => ("eraser", 16),
     Branch => ("git-branch", 16),
     UncommittedChanges => ("git-pull-request-draft", 16),

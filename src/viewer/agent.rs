@@ -9,6 +9,21 @@ use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 use std::path::Path;
 
+use crate::store::workspace::{Comparison, View, Workspace};
+type Reply = std::sync::mpsc::Sender<Value>;
+
+enum Open {
+    Command(Intent),
+    Saved(Comparison),
+}
+
+struct Load {
+    directory: PathBuf,
+    open: Open,
+    view: Option<View>,
+    reply: Option<Reply>,
+}
+
 enum Prepared {
     Local(Box<Review>, Arc<Index>, revisions::FetchedTips),
     External(external::Step, SessionChange),
@@ -21,21 +36,73 @@ struct Preparation<'a> {
     clock: &'a BackgroundExecutor,
 }
 
-fn prepare(request: Intent, context: Preparation<'_>) -> Result<Prepared> {
+impl Preparation<'_> {
+    fn compare(
+        &self,
+        comparison: git::Comparison<'_>,
+        tips: Vec<git::VerifiedTip>,
+    ) -> Result<Prepared> {
+        let fetched = revisions::FetchedTips {
+            tips,
+            at: self.clock.now(),
+        };
+        let op = self.op;
+        op.begin_comparison()?;
+        let mut review = git::compare_in(op, comparison, || op.current(), |_, _| {})?;
+        op.report("Indexing changes…");
+        let index =
+            Index::prepare(&mut review.files, || op.current()).context("Comparison timed out")?;
+        Ok(Prepared::Local(Box::new(review), Arc::new(index), fetched))
+    }
+}
+
+fn prepare(request: Open, context: Preparation<'_>) -> Result<Prepared> {
     let Preparation {
         directory,
         provider,
         op,
-        clock,
+        ..
     } = context;
     match request {
-        Intent::Compare {
+        Open::Saved(Comparison::Git {
+            source,
+            target,
+            pins,
+            remote,
+        }) => {
+            remote.validate_saved()?;
+            context.compare(
+                git::Comparison {
+                    direct: false,
+                    root: directory,
+                    source: &source,
+                    target: &target,
+                    pins,
+                    remote: *remote,
+                    loaded: None,
+                },
+                Vec::new(),
+            )
+        }
+        Open::Saved(Comparison::MergeRequest {
+            provider: id,
+            target,
+        }) => {
+            let provider = provider
+                .filter(|p| p.id() == id)
+                .context("Review extension unavailable")?;
+            op.report("Checking your account…");
+            let session = provider.authenticate(op)?;
+            let step = external::prepare_saved_review(provider, op, directory.to_owned(), target)?;
+            Ok(Prepared::External(step, session))
+        }
+        Open::Command(Intent::Compare {
             direct,
             source,
             target,
             source_rev,
             target_rev,
-        } => {
+        }) => {
             let tips = if source_rev.is_none() || target_rev.is_none() {
                 let (refs, default) = git::branches(op, directory)?;
                 let target = if target.is_empty() {
@@ -51,13 +118,7 @@ fn prepare(request: Intent, context: Preparation<'_>) -> Result<Prepared> {
             } else {
                 Vec::new()
             };
-            let fetched = revisions::FetchedTips {
-                tips,
-                at: clock.now(),
-            };
-            op.begin_comparison()?;
-            let mut review = git::compare_in(
-                op,
+            context.compare(
                 git::Comparison {
                     direct,
                     root: directory,
@@ -70,15 +131,10 @@ fn prepare(request: Intent, context: Preparation<'_>) -> Result<Prepared> {
                     remote: Default::default(),
                     loaded: None,
                 },
-                || op.current(),
-                |_, _| {},
-            )?;
-            op.report("Indexing changes…");
-            let index = Index::prepare(&mut review.files, || op.current())
-                .context("Comparison timed out")?;
-            Ok(Prepared::Local(Box::new(review), Arc::new(index), fetched))
+                tips,
+            )
         }
-        Intent::OpenReview { link, selection } => {
+        Open::Command(Intent::OpenReview { link, selection }) => {
             let provider = provider.context("Review extension unavailable")?;
             provider.validate(&link).map_err(anyhow::Error::msg)?;
             op.report("Checking your account…");
@@ -285,7 +341,7 @@ impl Viewer {
     pub(crate) fn agent_request(
         &mut self,
         request: Request,
-        _w: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Request {
@@ -325,79 +381,171 @@ impl Viewer {
                 let _ = reply.send(status);
             }
             open => {
+                self.cancel_startup_restore();
                 if let Some(conflict) = self.switch_conflict() {
                     let _ = reply.send(conflict);
                     return;
                 }
-                let generation = self.generation;
-                let provider = self.integration.as_ref().map(|i| i.provider.clone());
-                let window = self.window;
-                let token = Arc::downgrade(self.review_load.insert(Arc::new(())));
-                let api_budget =
-                    matches!(open, Intent::OpenReview { .. }).then_some(external::LOAD_TIMEOUT);
-                let mut op = Operation::cli(token.clone(), api_budget);
-                self.track_progress(&mut op, token.clone(), cx);
-                cx.notify();
-                let worker = op.clone();
-                let clock = cx.background_executor().clone();
-                let task = cx.background_spawn(async move {
-                    prepare(
-                        open,
-                        Preparation {
-                            directory: &directory,
-                            provider: provider.as_deref(),
-                            op: &worker,
-                            clock: &clock,
-                        },
-                    )
-                });
-                let loading = self.storage.loading();
-                cx.spawn(async move |this, cx| {
-                    let _loading = loading;
-                    let result = task.await;
-                    let _ = window.update(cx, |_, w, cx| {
-                        let _ = this.update(cx, |v, cx| {
-                            if generation != v.generation {
-                                let _ = reply.send(error(
-                                    "superseded",
-                                    "The comparison changed during loading",
-                                ));
-                                return;
-                            }
-                            if token.strong_count() == 0 {
-                                let _ = reply.send(error("cancelled", "Loading cancelled"));
-                                return;
-                            }
-                            v.review_load = None;
-                            v.clear_progress();
-                            cx.notify();
-                            let response = if let Some(conflict) = v.switch_conflict() {
-                                conflict
-                            } else if op.remaining().is_zero() {
-                                error("timeout", op.timeout_message())
-                            } else {
-                                match result {
-                                    Ok(prepared) => v.install_agent_review(prepared, w, cx),
-                                    Err(e) => error("load_failed", format!("{e:#}")),
-                                }
-                            };
-                            let _ = reply.send(response);
-                        });
-                    });
-                })
-                .detach();
+                if matches!(open, Intent::Resume) {
+                    let root = resume::checkout_root(&directory);
+                    if self.review.root == root && !self.review.head.is_empty() {
+                        w.activate_window();
+                        cx.activate(true);
+                        let _ = reply.send(self.agent_status());
+                        return;
+                    }
+                    match self.storage.workspace(&root) {
+                        Ok(Some(saved)) => return self.open_saved(root, saved, Some(reply), cx),
+                        Err(e) => {
+                            self.restore_error(root, &format!("{e:#}"), cx);
+                            let _ = reply.send(error("load_failed", e));
+                            return;
+                        }
+                        Ok(None) => {}
+                    }
+                }
+                let command = match open {
+                    Intent::Resume => Intent::Compare {
+                        direct: false,
+                        source: String::new(),
+                        target: String::new(),
+                        source_rev: None,
+                        target_rev: None,
+                    },
+                    command => command,
+                };
+                self.start_open(
+                    Load {
+                        directory,
+                        open: Open::Command(command),
+                        view: None,
+                        reply: Some(reply),
+                    },
+                    cx,
+                );
             }
         }
+    }
+
+    pub(super) fn open_saved(
+        &mut self,
+        directory: PathBuf,
+        saved: Workspace,
+        reply: Option<Reply>,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_open(
+            Load {
+                directory,
+                open: Open::Saved(saved.comparison),
+                view: Some(saved.view),
+                reply,
+            },
+            cx,
+        );
+    }
+
+    fn start_open(&mut self, load: Load, cx: &mut Context<Self>) {
+        let Load {
+            directory,
+            open,
+            view,
+            reply,
+        } = load;
+        // A late launch request takes precedence over the initial default comparison.
+        if self.pending.is_some() {
+            self.begin_comparison(false);
+            self.pending = None;
+        }
+        self.cancel_update_check();
+        let restoring = reply.is_none();
+        let send = move |response| {
+            if let Some(reply) = &reply {
+                let _ = reply.send(response);
+            }
+        };
+        let generation = self.generation;
+        let provider = self.integration.as_ref().map(|i| i.provider.clone());
+        let window = self.window;
+        let token = Arc::downgrade(self.review_load.insert(Arc::new(())));
+        if restoring {
+            self.workspaces.restoring = token.clone();
+        }
+        let api_budget = matches!(
+            open,
+            Open::Command(Intent::OpenReview { .. }) | Open::Saved(Comparison::MergeRequest { .. })
+        )
+        .then_some(external::LOAD_TIMEOUT);
+        let mut op = Operation::cli(token.clone(), api_budget);
+        self.track_progress(&mut op, token.clone(), cx);
+        cx.notify();
+        let worker = op.clone();
+        let clock = cx.background_executor().clone();
+        let root = directory.clone();
+        let task = cx.background_spawn(async move {
+            prepare(
+                open,
+                Preparation {
+                    directory: &directory,
+                    provider: provider.as_deref(),
+                    op: &worker,
+                    clock: &clock,
+                },
+            )
+        });
+        let loading = self.storage.loading();
+        cx.spawn(async move |this, cx| {
+            let _loading = loading;
+            let result = task.await;
+            let _ = window.update(cx, |_, w, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    if generation != v.generation {
+                        send(error("superseded", "The comparison changed during loading"));
+                        return;
+                    }
+                    if token.strong_count() == 0 {
+                        send(error("cancelled", "Loading cancelled"));
+                        return;
+                    }
+                    v.review_load = None;
+                    v.clear_progress();
+                    cx.notify();
+                    if let Some(conflict) = v.switch_conflict() {
+                        send(conflict);
+                        return;
+                    }
+                    let (code, message) = if op.remaining().is_zero() {
+                        ("timeout", op.timeout_message().to_owned())
+                    } else {
+                        match result {
+                            Ok(prepared) => {
+                                send(v.install_agent_review(prepared, view, w, cx));
+                                return;
+                            }
+                            Err(e) => ("load_failed", format!("{e:#}")),
+                        }
+                    };
+                    if view.is_some() {
+                        v.restore_error(root, &message, cx);
+                    }
+                    send(error(code, message));
+                });
+            });
+        })
+        .detach();
     }
 
     fn install_agent_review(
         &mut self,
         prepared: Prepared,
+        view: Option<View>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Value {
+        self.error.clear();
         match prepared {
             Prepared::Local(review, index, fetched) => {
+                self.save_workspace_now(cx);
                 self.dismiss_picker(w, cx);
                 self.switch_view(false, w, cx);
                 if self.page != Page::Review {
@@ -434,6 +582,9 @@ impl Viewer {
                     }
                 }
             }
+        }
+        if let Some(view) = view {
+            self.restore_view(view, w, cx);
         }
         w.focus(&self.focus);
         w.activate_window();

@@ -52,6 +52,9 @@ pub fn run(config: AppConfig) {
     if let Some(first) = args.peek() {
         // LaunchServices may supply Finder or Cocoa arguments when starting the GUI.
         let flag = first.to_string_lossy();
+        if flag == "--wait-for-cli" {
+            return run_gui(config);
+        }
         if !["-psn_", "-NS", "-Apple"]
             .iter()
             .any(|prefix| flag.starts_with(prefix))
@@ -70,6 +73,9 @@ pub fn run(config: AppConfig) {
 /// Starts the viewer directly, preserving process arguments for integration startup hooks.
 pub fn run_gui(config: AppConfig) {
     let registry = agent::Registry::new(config.integration.as_ref().map(|i| i.provider.as_ref()));
+    let wait_for_cli = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--wait-for-cli");
     let app = Application::new().with_assets(icons::TablerAssets);
     let (send, requests) = async_channel::unbounded();
     app.on_open_urls(move |urls| {
@@ -116,8 +122,9 @@ pub fn run_gui(config: AppConfig) {
                 |w, cx| {
                     w.set_window_title("Ziff");
                     let checkout = requests.try_recv().ok();
-                    let view =
-                        mount_viewer(Startup::profile(store::support(), checkout, config), w, cx);
+                    let mut startup = Startup::profile(store::support(), checkout, config);
+                    startup.wait_for_cli = wait_for_cli;
+                    let view = mount_viewer(startup, w, cx);
                     owner = Some(view.clone());
                     cx.new(|cx| Root::new(view, w, cx))
                 },

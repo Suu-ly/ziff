@@ -1,5 +1,11 @@
 # Ziff changelog
 
+## Unreleased
+
+- Reopen the last comparison, selected group and file tabs for each checkout, including merge requests in integrated builds. Run `ziff compare` to resume or `ziff compare --source HEAD` to start fresh.
+- Resume remote comparisons from local commits. When a branch set to **Latest** has changed, choose **Update** to fetch and refresh.
+- Toasts with a button below the message now leave 12 px above the button at 100% zoom.
+
 ## 3.1.0 — 2026-12-30
 
 - Command-click a symbol on the source side of a diff to jump to its definition in place when it’s in the same file. Ziff reveals hidden context and keeps earlier reveals open.

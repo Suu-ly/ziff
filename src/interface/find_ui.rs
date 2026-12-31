@@ -67,11 +67,13 @@ impl Viewer {
         } else {
             format!("{0}/{0}", self.hits.len())
         };
+        let style = Typography::BodyCompact.resolve(zoom);
         let mut run = w.text_style().to_run(count.len());
+        run.font.weight = style.weight;
         run.font.family = self.state.interface_font.family().into();
         let counter = w
             .text_system()
-            .shape_line(count.into(), zoom.px(12.), &[run], None)
+            .shape_line(count.into(), style.size, &[run], None)
             .width
             .ceil();
         let controls = OPTIONS_WIDTH + OPTION_SIZE + 2. * (GAP + PANEL_PADDING);

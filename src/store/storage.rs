@@ -298,6 +298,24 @@ impl Storage {
         Ok(())
     }
 
+    pub(crate) fn workspace(&self, root: &Path) -> Result<Option<workspace::Workspace>> {
+        let Some(reviews) = &self.reviews else {
+            return Ok(None);
+        };
+        if let Some(value) = reviews.worker.pending_workspace(root) {
+            return Ok(Some(value));
+        }
+        workspace::Workspace::read(&reviews.db.conn, root)
+    }
+
+    pub(crate) fn save_workspace(
+        &self,
+        root: PathBuf,
+        value: workspace::Workspace,
+    ) -> Option<async_channel::Receiver<Result<()>>> {
+        Some(self.reviews.as_ref()?.worker.save_workspace(root, value))
+    }
+
     pub fn preview(&self, review: &Review) -> Option<State> {
         self.reviews.as_ref()?.db.preview(review, now()).ok()
     }

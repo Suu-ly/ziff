@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-pub(crate) use tracking::{TrackingRef, VerifiedTip};
+pub(crate) use tracking::{TrackingRef, VerifiedTip, remote_tips};
 pub(crate) use working::{Snapshot, WORKTREE, WORKTREE_LABEL};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +144,7 @@ impl File {
             .unwrap_or("File")
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RevisionPins {
     pub source: Option<String>,
     pub target: Option<String>,
@@ -155,7 +155,7 @@ impl RevisionPins {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct DefaultBranch {
     pub tip: String,
     pub name: String,
@@ -176,7 +176,7 @@ pub struct Branch {
     pub fetch: Option<RemoteBranch>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RemoteBranch {
     remote: String,
     branch: String,
@@ -492,6 +492,14 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
 }
 
 impl Operation {
+    pub(crate) fn checkout_root(&self, directory: &Path) -> Result<PathBuf> {
+        let mut path = self.git(directory, &["rev-parse", "--show-toplevel"])?;
+        if path.last() == Some(&b'\n') {
+            path.pop();
+        }
+        Ok(PathBuf::from(OsString::from_vec(path)))
+    }
+
     fn git_output(&self, root: &Path, args: &[&str]) -> Result<std::process::Output> {
         self.output(
             Command::new("git")
@@ -619,11 +627,7 @@ pub fn compare_in(
         Ok(())
     };
     check()?;
-    let mut path = op.git(root, &["rev-parse", "--show-toplevel"])?;
-    if path.last() == Some(&b'\n') {
-        path.pop();
-    }
-    let root = PathBuf::from(OsString::from_vec(path));
+    let root = op.checkout_root(root)?;
     check()?;
     let (refs, default_branch) = branches(op, &root)?;
     let current_branch = || {

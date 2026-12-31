@@ -30,31 +30,41 @@ impl CardText<'_> {
         let rem = self.window.rem_size();
         let p = self.palette;
         let family = &self.theme.font_family;
-        let (family, size, color, limit) = match field {
-            Field::Subject => (family, 14., p.text, Some(self.content_width)),
-            Field::Message => (family, 12., p.dim, Some(self.content_width)),
-            Field::Detail(width) => (family, 12., p.dim, Some(width)),
-            Field::Sha => (&self.theme.mono_font_family, 12., p.dim, None),
+        let (family, role, color, limit) = match field {
+            Field::Subject => (
+                family,
+                Typography::BodyMedium,
+                p.text,
+                Some(self.content_width),
+            ),
+            Field::Message => (
+                family,
+                Typography::BodySmall,
+                p.dim,
+                Some(self.content_width),
+            ),
+            Field::Detail(width) => (family, Typography::BodySmall, p.dim, Some(width)),
+            Field::Sha => (&self.theme.mono_font_family, Typography::Code, p.dim, None),
         };
+        let metrics = role.at_rem(rem);
         let style = TextStyle {
             font_family: family.clone(),
-            font_weight: FontWeight::NORMAL,
+            font_weight: metrics.weight,
             color: rgb(color).into(),
             ..TextStyle::default()
         };
-        let size = dp(size).to_pixels(rem);
         let lines = self
             .window
             .text_system()
             .shape_text(
                 value.to_owned().into(),
-                size,
+                metrics.size,
                 &[style.to_run(value.len())],
                 limit,
                 None,
             )
             .unwrap_or_default();
-        WrappedText::new(lines.into_vec(), size * 1.5)
+        WrappedText::new(lines.into_vec(), metrics.line_height)
     }
 
     fn label(&self, text: WrappedText) -> Div {

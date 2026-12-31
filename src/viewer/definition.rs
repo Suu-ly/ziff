@@ -1,7 +1,7 @@
 use super::*;
 use crate::lsp::byte_at_utf16;
 use crate::{
-    lsp::{Definition, DefinitionProgress, DefinitionService, install::Status},
+    lsp::{Definition, DefinitionProgress, DefinitionService, Position, install::Status},
     snapshot::{self, Document, Listing},
 };
 use std::ops::Range;
@@ -52,7 +52,36 @@ impl Jump {
     }
 }
 
+enum Route {
+    Diff { origin: Pos, target: Definition },
+    Source(Definition),
+}
+
+fn map_definition_range(
+    mut range: Range<Position>,
+    map_line: impl Fn(usize) -> Option<usize>,
+) -> Option<Range<Position>> {
+    let first = range.start.line;
+    let span = range.end.line.checked_sub(first)?;
+    let mapped = map_line(first)?;
+    // The end position is exclusive. A line starting there need not survive.
+    let last = if range.end.utf16 == 0 {
+        span.saturating_sub(1)
+    } else {
+        span
+    };
+    for offset in 1..=last {
+        if map_line(first + offset)? != mapped + offset {
+            return None;
+        }
+    }
+    range.start.line = mapped;
+    range.end.line = mapped + span;
+    Some(range)
+}
+
 struct Destination {
+    side: Side,
     file: usize,
     line: usize,
     row: usize,
@@ -66,6 +95,7 @@ impl Destination {
         };
         let line = target.range.start.line;
         Some(Self {
+            side: Side::Source,
             file: 0,
             line,
             row: line,
@@ -144,8 +174,7 @@ impl Viewer {
         side: Side,
     ) -> Option<Range<usize>> {
         let key = self.hover.key?;
-        if side != Side::Source
-            || key.side != side
+        if key.side != side
             || key.file != file
             || key.line != line
             || self.hover.link.targets.as_ref()?.is_empty()
@@ -182,9 +211,7 @@ impl Viewer {
         }
     }
     pub(super) fn preview_definition(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.hover.link.request.is_some()
-            || !self.hover.key.is_some_and(|k| k.side == Side::Source)
-        {
+        if self.hover.link.request.is_some() || self.hover.key.is_none() {
             return;
         }
         let Some(symbol) = self.hover.symbol.clone() else {
@@ -390,9 +417,9 @@ impl Viewer {
     }
 
     fn prefetch_definition(&mut self, target: Definition, cx: &Context<Self>) {
-        if self.definition_diff_file(&target).is_some() {
+        let Some(Route::Source(target)) = self.definition_route(target) else {
             return;
-        }
+        };
         let revision = (
             self.review.source_root().to_owned(),
             self.review.head.clone(),
@@ -407,38 +434,93 @@ impl Viewer {
         self.hover.link.prefetch = self.prepare_definition(target, revision, cx);
     }
 
-    fn definition_diff_file(&self, target: &Definition) -> Option<usize> {
-        let origin = self.hover.key?;
-        (!self.files.enabled
-            && !self.state.always_open_definitions_in_file_view
-            && origin.side == Side::Source
+    fn definition_route(&self, target: Definition) -> Option<Route> {
+        let Some(origin) = self.hover.key.filter(|_| !self.files.enabled) else {
+            return Some(Route::Source(target));
+        };
+        let file = self.review.files.get(origin.file)?;
+        let path = match origin.side {
+            Side::Base => &file.before,
+            Side::Source => &file.path,
+        };
+        if !self.state.always_open_definitions_in_file_view
             && self.displays_diff_file(origin.file)
-            && self.review.files.get(origin.file)?.path == target.path)
-            .then_some(origin.file)
+            && *path == target.path
+        {
+            return Some(Route::Diff { origin, target });
+        }
+        match origin.side {
+            Side::Source => Some(Route::Source(target)),
+            Side::Base => self.source_definition(target).map(Route::Source),
+        }
     }
 
-    fn definition_line(&self, file: usize, number: usize) -> Option<(usize, Range<usize>)> {
-        const CONTEXT: usize = 10;
-        // Source numbers, patch line IDs, and rendered rows can all differ.
-        // The index maps source lines without counting deletions or headers.
-        let source = self.search_index.0.get(file)?[Side::Source as usize].first()?;
-        let line = source.rows.get(number)?.1;
-        if self.review.files[file].lines.get(line)?.new != Some(number + 1) {
+    // File tabs always show the reviewed source. Git's full-context patch
+    // supplies an exact mapping only for lines shared by both revisions.
+    fn source_definition(&self, mut target: Definition) -> Option<Definition> {
+        let Some((file, change)) = self
+            .review
+            .files
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.before == target.path && f.status != 'A')
+        else {
+            // An unchanged file is absent from the patch. The source listing
+            // and document are still checked before switching workspaces.
+            return Some(target);
+        };
+        if change.is_deleted() || change.binary {
             return None;
         }
-        let first = source.rows[number.saturating_sub(CONTEXT)].1;
-        let last = source.rows[(number + CONTEXT).min(source.rows.len() - 1)].1;
+        let block = self.search_index.0.get(file)?[Side::Base as usize].first()?;
+        target.range = map_definition_range(target.range, |row| {
+            let line = change.lines.get(block.rows.get(row)?.1)?;
+            if line.old != Some(row + 1) {
+                return None;
+            }
+            line.new?.checked_sub(1)
+        })?;
+        target.path.clone_from(&change.path);
+        Some(target)
+    }
+
+    fn definition_line(&self, origin: Pos, number: usize) -> Option<(usize, Range<usize>)> {
+        const CONTEXT: usize = 10;
+        let Pos { file, side, .. } = origin;
+        let block = self.search_index.0.get(file)?[side as usize].first()?;
+        let line = block.rows.get(number)?.1;
+        if side.number(self.review.files[file].lines.get(line)?) != Some(number + 1) {
+            return None;
+        }
+        let first = block.rows[number.saturating_sub(CONTEXT)].1;
+        let last = block.rows[(number + CONTEXT).min(block.rows.len() - 1)].1;
         Some((line, first..last + 1))
     }
 
-    fn diff_destination(&mut self, target: &Definition) -> Option<Destination> {
-        let file = self.definition_diff_file(target)?;
-        let (line, context) = self.definition_line(file, target.range.start.line)?;
+    fn diff_destination(&mut self, origin: Pos, target: &Definition) -> Option<Destination> {
+        let Pos { file, side, .. } = origin;
+        let (line, context) = self.definition_line(origin, target.range.start.line)?;
         let bytes = Destination::symbol_bytes(target, &self.review.files[file].lines[line].text)?;
-        let find_row = |v: &Self| v.rows.iter().position(v.matches_diff_source(file, line));
+        // A unified whitespace-filtered row can show source text at different
+        // columns. Expose the original base line before selecting its bytes.
+        if side == Side::Base
+            && !self.state.split
+            && self.projection(file).is_some_and(|diff| {
+                diff.original_range_needed(line..line + 1, side, &self.review.files[file].lines)
+            })
+            && self.reveal_search_projection(file, side, line..line + 1)
+        {
+            self.rebuild();
+        }
+        let pos = Pos {
+            line,
+            byte: bytes.start,
+            ..origin
+        };
+        let find_row = |v: &Self| v.rows.iter().position(v.matches_diff_line(pos));
         let row = find_row(self).or_else(|| {
             let window = match self.projection(file) {
-                Some(diff) => diff.source_positions(context),
+                Some(diff) => diff.side_positions(context, side),
                 None => context,
             };
             git::reveal_window(self.gaps_mut(file), window);
@@ -447,6 +529,7 @@ impl Viewer {
         })?;
         Some(Destination {
             file,
+            side,
             line,
             row,
             bytes,
@@ -460,15 +543,35 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         self.definition_jump = None;
-        if let Some(dest) = self.diff_destination(&target) {
-            self.hover.reset();
-            self.pending_reveal = None;
-            if self.sync_active_file(dest.file, cx) {
-                self.reveal_in_tree(dest.file);
+        match self.definition_route(target) {
+            Some(Route::Source(target)) => self.open_source_definition(target, w, cx),
+            Some(Route::Diff { origin, target }) => {
+                self.hover.reset();
+                if let Some(dest) = self.diff_destination(origin, &target) {
+                    self.pending_reveal = None;
+                    if self.sync_active_file(dest.file, cx) {
+                        self.reveal_in_tree(dest.file);
+                    }
+                    self.select_definition(dest, w, cx);
+                } else if origin.side == Side::Source {
+                    self.open_source_definition(target, w, cx);
+                } else {
+                    self.show_definition_notice(cx);
+                }
             }
-            self.select_definition(dest, w, cx);
-            return;
+            None => {
+                self.hover.reset();
+                self.show_definition_notice(cx);
+            }
         }
+    }
+
+    fn open_source_definition(
+        &mut self,
+        target: Definition,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let revision = (
             self.review.source_root().to_owned(),
             self.review.head.clone(),
@@ -530,8 +633,7 @@ impl Viewer {
                             cx.background_spawn(async move { drop(previous) }).detach();
                         }
                         v.files.tree.set_zoom(v.state.zoom);
-                        v.files.accept(listing);
-                        v.sync_tab_headers(cx);
+                        v.accept_snapshot_listing(listing, cx);
                     }
                     v.show_prepared_file(&job.target.path, Some(document.clone()), w, cx);
                     v.select_definition(dest, w, cx);
@@ -583,6 +685,7 @@ impl Viewer {
     fn select_definition(&mut self, dest: Destination, w: &mut Window, cx: &mut Context<Self>) {
         self.toasts.clear_definition();
         let Destination {
+            side,
             file,
             line,
             row,
@@ -591,7 +694,7 @@ impl Viewer {
         let pos = Pos {
             file,
             line,
-            side: Side::Source,
+            side,
             byte: bytes.start,
         };
         self.selected_diff = None;
@@ -602,17 +705,33 @@ impl Viewer {
                 ..pos
             },
         ));
-        self.center_source_range(row, bytes);
+        self.center_code_range(row, (side, bytes));
         w.focus(&self.focus);
         cx.notify();
     }
 }
 #[cfg(test)]
 mod tests {
-    use super::{Definition, State, Viewer, byte_at_utf16};
+    use super::{Definition, State, Viewer, byte_at_utf16, map_definition_range};
     use crate::lsp::{Position, tests::fixture};
     use gpui::Task;
     use std::sync::Arc;
+
+    #[test]
+    fn definition_range_only_requires_covered_lines_to_survive() {
+        let pos = |line, utf16| Position { line, utf16 };
+        let map = |line| (line != 3).then_some(line + 2);
+        assert_eq!(
+            map_definition_range(pos(1, 6)..pos(3, 0), map),
+            Some(pos(3, 6)..pos(5, 0))
+        );
+        assert_eq!(map_definition_range(pos(1, 6)..pos(3, 1), map), None);
+        assert_eq!(map_definition_range(pos(1, 6)..pos(4, 0), map), None);
+        assert_eq!(
+            map_definition_range(pos(1, 0)..pos(1, 0), map),
+            Some(pos(3, 0)..pos(3, 0))
+        );
+    }
 
     impl Viewer {
         pub(crate) fn show_test_choices(&mut self) {

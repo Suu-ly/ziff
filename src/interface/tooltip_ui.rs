@@ -356,10 +356,11 @@ struct HoverTooltip {
 impl HoverTooltip {
     fn measure(&self, w: &Window, theme: &Theme) -> WrappedText {
         let rem = w.rem_size();
+        let metrics = Typography::BodyMedium.at_rem(rem);
         let style = TextStyle {
             font_family: theme.font_family.clone(),
             color: theme.popover_foreground,
-            font_size: dp(14.).into(),
+            font_weight: metrics.weight,
             ..w.text_style()
         };
         let max_width = dp(MAX_TEXT_WIDTH)
@@ -370,16 +371,13 @@ impl HoverTooltip {
             .text_system()
             .shape_text(
                 self.text.clone(),
-                style.font_size.to_pixels(rem),
+                metrics.size,
                 &[style.to_run(self.text.len())],
                 Some(max_width),
                 None,
             )
             .unwrap_or_default();
-        WrappedText::new(
-            lines.into_vec(),
-            style.line_height.to_pixels(style.font_size, rem),
-        )
+        WrappedText::new(lines.into_vec(), metrics.line_height)
     }
 }
 

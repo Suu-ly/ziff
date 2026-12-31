@@ -26,7 +26,7 @@ impl Viewer {
                 v.set_svg_mode(file, to_preview, cx);
             })
             .debug_selector(move || format!("svg-{name}-{file}"));
-        list_button(button, !self.files.enabled)
+        self.list_button(button)
     }
 
     pub(super) fn file_svg_toggle(
@@ -73,7 +73,7 @@ impl Viewer {
                 }
             })
             .map(|button| match location {
-                Location::Diff(_) => list_button(button, !self.files.enabled),
+                Location::Diff(_) => self.list_button(button),
                 Location::Tab(_) => button.tab_stop(self.files.enabled).into_any_element(),
             }),
         )

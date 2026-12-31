@@ -45,17 +45,20 @@ pub(crate) enum ToastKind {
     LoadProgress,
     Filter,
     Indentation,
+    RemoteUpdate,
+    RestoreError,
 }
 
 impl ToastKind {
     fn duration(self) -> Option<Duration> {
         match self {
             Self::Error
+            | Self::RestoreError
             | Self::Filter
             | Self::Indentation
             | Self::DefinitionProgress
             | Self::LoadProgress => None,
-            Self::Warning => Some(DISPLAY_TIME),
+            Self::Warning | Self::RemoteUpdate => Some(DISPLAY_TIME),
             Self::Success => Some(Duration::from_secs(4)),
             Self::Definition => Some(Duration::from_secs(3)),
         }
@@ -424,6 +427,27 @@ impl Toasts {
         } else {
             self.insert(kind, message);
         }
+    }
+
+    pub(super) fn clear_remote_update(&mut self) {
+        self.messages
+            .retain(|_, t| t.kind != ToastKind::RemoteUpdate);
+    }
+
+    pub(super) fn clear_restore_error(&mut self) {
+        self.messages
+            .retain(|_, t| t.kind != ToastKind::RestoreError);
+    }
+
+    pub(super) fn restore_error(&mut self, message: String) {
+        self.clear_restore_error();
+        self.insert(ToastKind::RestoreError, message.into());
+    }
+
+    pub(crate) fn showing(&self, id: usize, kind: ToastKind) -> bool {
+        self.messages
+            .get(&id)
+            .is_some_and(|t| t.kind == kind && t.clock.phase == Phase::Showing)
     }
 
     pub(super) fn clear_definition(&mut self) {

@@ -8,7 +8,9 @@ pub(super) fn outgoing_filter(value: SharedString, hint: &'static str, p: Palett
     } else {
         label(value, p.text)
     };
-    div().overflow_hidden().child(text.text_size(dp(13.)))
+    div()
+        .overflow_hidden()
+        .child(text.typography(Typography::BodySmall))
 }
 
 // Paint the same text inside the shared note viewport without registering
@@ -17,8 +19,7 @@ pub(super) fn outgoing_note(note: &Entity<InputState>) -> Div {
     let size = Size::Medium;
     row()
         .w_full()
-        .line_height(rems(1.25))
-        .input_text_size(size)
+        .typography(Typography::BodyMedium)
         .input_px(size)
         .child(
             column()

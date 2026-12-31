@@ -92,6 +92,22 @@ pub(super) fn prepare_agent_review(
     .prepare(provider, op, None)
 }
 
+pub(super) fn prepare_saved_review(
+    provider: &dyn ReviewProvider,
+    op: &Operation,
+    checkout: PathBuf,
+    target: Target,
+) -> Result<Step> {
+    Load {
+        link: Link::Request(target),
+        checkout,
+        chosen: true,
+        reason: LoadReason::Agent,
+        budget: LOAD_TIMEOUT,
+    }
+    .prepare(provider, op, None)
+}
+
 pub(super) fn choice_id(target: &Target) -> String {
     format!("{}!{}", target.repo, target.number)
 }
@@ -488,6 +504,7 @@ impl Viewer {
             && self.review.base == review.base
             && self.same_branches(&review);
         if !refresh {
+            self.save_workspace_now(cx);
             self.switch_view(false, w, cx);
             if self.page != Page::Review {
                 self.close_panel(w, cx);

@@ -147,7 +147,7 @@ impl Viewer {
             ..Default::default()
         }));
     }
-    fn reveal_search_projection(
+    pub(super) fn reveal_search_projection(
         &mut self,
         file: usize,
         side: Side,

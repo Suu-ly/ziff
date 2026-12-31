@@ -196,6 +196,13 @@ enum FetchReport {
     Advertised(String),
 }
 
+fn advertised_tip<'a>(listing: &'a str, source: &str) -> Option<&'a str> {
+    listing.lines().find_map(|line| {
+        let (tip, name) = line.split_once('\t')?;
+        (name == source).then_some(tip)
+    })
+}
+
 impl FetchReport {
     fn tip(&self, update: &Update) -> Option<&str> {
         match self {
@@ -210,10 +217,7 @@ impl FetchReport {
                 let (tip, destination) = rest.split_once(' ')?;
                 (destination == update.destination).then_some(tip)
             }),
-            Self::Advertised(listing) => listing.lines().find_map(|line| {
-                let (tip, source) = line.split_once('\t')?;
-                (source == update.source).then_some(tip)
-            }),
+            Self::Advertised(listing) => advertised_tip(listing, &update.source),
         }
     }
 }
@@ -337,4 +341,95 @@ fn failed_names(updates: &[Update], error: &str) -> String {
         .map(Update::name)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+pub(crate) enum RemoteTip {
+    Tracking { destination: String, tip: String },
+    Review { branch: RemoteBranch, tip: String },
+}
+
+// A target tip can move without changing the merge base. Compare both actual
+// branch tips, not the displayed patch endpoints or temporary worktree IDs.
+pub(crate) fn remote_tips(review: &super::Review) -> Vec<RemoteTip> {
+    [
+        (
+            &review.source,
+            &review.pins.source,
+            &review.source_commit,
+            &review.remote.source,
+        ),
+        (
+            &review.target,
+            &review.pins.target,
+            &review.target_tip,
+            &review.remote.target,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, pin, tip, head)| {
+        if pin.is_some() {
+            return None;
+        }
+        if let Some(head) = head {
+            return Some(RemoteTip::Review {
+                branch: head.branch.clone()?,
+                tip: tip.clone(),
+            });
+        }
+        let TrackingRef::Existing(full) = Branch::tracking_ref(&review.refs, name)? else {
+            return None;
+        };
+        Some(RemoteTip::Tracking {
+            destination: full.to_owned(),
+            tip: tip.clone(),
+        })
+    })
+    .collect()
+}
+
+type ExpectedHeads<'a> = BTreeMap<&'a str, Vec<(String, &'a str)>>;
+
+impl<'a> FetchMappings<'a> {
+    fn expected_heads(&self, tips: &'a [RemoteTip]) -> Result<ExpectedHeads<'a>> {
+        let mut groups = ExpectedHeads::new();
+        for tip in tips {
+            let (remote, source, tip) = match tip {
+                RemoteTip::Tracking { destination, tip } => {
+                    let (remote, update) = self.resolve(TrackingRef::Existing(destination))?;
+                    (remote, update.source, tip)
+                }
+                // Review heads are fetched directly, independent of local refspecs.
+                RemoteTip::Review { branch, tip } => {
+                    if !self.remotes.contains_key(branch.remote.as_str()) {
+                        continue;
+                    }
+                    (branch.remote.as_str(), branch.head_ref(), tip)
+                }
+            };
+            groups.entry(remote).or_default().push((source, tip));
+        }
+        Ok(groups)
+    }
+}
+
+impl Operation {
+    pub(crate) fn remote_changed(&self, root: &Path, tips: &[RemoteTip]) -> Result<bool> {
+        let names = self.value(root, &["remote"])?;
+        let config = self.fetch_config(root)?;
+        let mappings = FetchMappings::parse(&names, &config)?;
+        for (remote, expected) in mappings.expected_heads(tips)? {
+            let mut args = vec!["ls-remote", "--refs", "--", remote];
+            args.extend(expected.iter().map(|(source, _)| source.as_str()));
+            // An unavailable remote cannot invalidate an already usable local diff.
+            let Ok(listing) = self.value(root, &args) else {
+                continue;
+            };
+            if expected.iter().any(|(source, tip)| {
+                advertised_tip(&listing, source).is_some_and(|sha| sha != *tip)
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }

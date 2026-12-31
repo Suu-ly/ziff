@@ -204,12 +204,7 @@ impl Viewer {
                 s.focus(move |s| s.border_color(rgb(p.strong_outline())))
             })
             .child(Symbol::AddNote.icon(p.on_accent))
-            .child(
-                div()
-                    .text_size(dp(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Add note"),
-            )
+            .child(div().typography(Typography::LabelMedium).child("Add note"))
             .on_click(cx.listener(move |v, _, w, cx| {
                 cx.stop_propagation();
                 if v.can_edit_notes()
@@ -277,7 +272,7 @@ impl Viewer {
                 label(self.state.notes[i].attributed_comment(), p.text)
                     .id(("inline-note", i))
                     .debug_selector(|| format!("inline-note-{i}"))
-                    .text_size(dp(13.))
+                    .typography(Typography::BodyMedium)
                     .whitespace_normal(),
             )
             .child(self.note_actions(self.live_note(i), None, cx))
@@ -375,9 +370,10 @@ impl Viewer {
                                 },
                             );
                             if inline {
-                                list_button(button, !self.files.enabled)
+                                self.list_button(button)
                             } else {
-                                scroll_button(button, &self.notes_scroll).into_any_element()
+                                self.scroll_button(button, &self.notes_scroll)
+                                    .into_any_element()
                             }
                         } else if interactive {
                             row()
@@ -405,7 +401,7 @@ impl Viewer {
         let height = self.notes_scroll.bounds().size.height;
         let available = height - zoom.px(NOTE_ACTION_GAP + BUTTON_HEIGHT);
         // At high zoom, even one line may not fit above the action row.
-        let line = zoom.px(NOTE_LINE_HEIGHT) + selection_scroll::note_input_inset() * 2.;
+        let line = selection_scroll::minimum_note_height(zoom);
         if available < line {
             (self.panel_edit_reveal(row(), cx), height)
         } else {
@@ -498,7 +494,11 @@ impl Viewer {
             .when(!can_copy, |r| {
                 r.map(disabled_style::filled(p))
                     .child(disabled_style::icon(Symbol::Copy, p))
-                    .child(div().text_size(dp(12.)).child("Copy open notes"))
+                    .child(
+                        div()
+                            .typography(Typography::LabelMedium)
+                            .child("Copy open notes"),
+                    )
             })
             .when(can_copy, |r| {
                 r.bg(rgb(p.tint))
@@ -519,6 +519,7 @@ impl Viewer {
                     )
                     .child(
                         label(if copied { "Copied" } else { "Copy open notes" }, p.accent)
+                            .typography(Typography::LabelMedium)
                             .group_hover(COPY_GROUP, hover_style::tint_ink(p)),
                     )
             });
@@ -573,7 +574,8 @@ impl Viewer {
         let count = open.len();
         let body = body
             .child(inset(if can_copy {
-                scroll_button(copy, &self.notes_scroll).into_any_element()
+                self.scroll_button(copy, &self.notes_scroll)
+                    .into_any_element()
             } else {
                 copy.into_any_element()
             }))
@@ -614,7 +616,11 @@ impl Viewer {
                     .text_color(detail)
                     .with_transformation(Transformation::rotate(percentage(progress * 0.25))),
             )
-            .child(heading("Resolved notes").text_size(dp(14.)))
+            .child(
+                div()
+                    .typography(Typography::LabelLarge)
+                    .child("Resolved notes"),
+            )
             .child(div().flex_1())
             .child(label(resolved_count.to_string(), p.dim).text_color(detail));
         let disclosure = div()
@@ -624,7 +630,8 @@ impl Viewer {
             .overflow_hidden()
             .h(dp(48. * section_progress))
             .child(div().absolute().bottom_0().w_full().child(if enabled {
-                scroll_button(toggle, &self.notes_scroll).into_any_element()
+                self.scroll_button(toggle, &self.notes_scroll)
+                    .into_any_element()
             } else {
                 toggle.into_any_element()
             }));
@@ -825,7 +832,7 @@ impl Viewer {
                             .debug_selector(|| name.to_owned())
                             .min_w_0()
                             .truncate()
-                            .font_weight(FontWeight::SEMIBOLD),
+                            .typography(Typography::LabelMedium),
                     )
                     .when_some(badge, |r, badge| {
                         r.child(
@@ -851,14 +858,16 @@ impl Viewer {
             ))
             .when(editing, |card| card.child(self.note_editor(None, cx)))
             .when(!editing, |card| {
-                card.child(n.attributed_comment()).child(self.note_actions(
-                    item,
-                    Some(resolved),
-                    cx,
-                ))
+                card.child(
+                    div()
+                        .typography(Typography::BodyMedium)
+                        .child(n.attributed_comment()),
+                )
+                .child(self.note_actions(item, Some(resolved), cx))
             });
         if navigable {
-            scroll_button(card, &self.notes_scroll).into_any_element()
+            self.scroll_button(card, &self.notes_scroll)
+                .into_any_element()
         } else {
             card.into_any_element()
         }

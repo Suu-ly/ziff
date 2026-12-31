@@ -258,7 +258,15 @@ while True:
         print('progress sent',file=log)
     if method=='initialize':
         assert args['capabilities']['window']['workDoneProgress']
-        send(id=msg['id'],result={'capabilities':{'hoverProvider':True,'definitionProvider':True,'diagnosticProvider':{'interFileDependencies':True,'workspaceDiagnostics':False}}})
+        send(id=msg['id'],result={'capabilities':{'hoverProvider':True,'definitionProvider':True,'referencesProvider':True,'diagnosticProvider':{'interFileDependencies':True,'workspaceDiagnostics':False}}})
+    elif method=='textDocument/references':
+        assert args['context']['includeDeclaration']
+        uri=args['textDocument']['uri']
+        line=args['position']['line']
+        if line==3: continue
+        def hit(row, path=uri):
+            return {'uri':path,'range':{'start':{'line':row,'character':0},'end':{'line':row,'character':6}}}
+        send(id=msg['id'],result=[hit(1),hit(0),hit(0),hit(2,uri+'x')] if line<2 else [])
     elif method=='textDocument/diagnostic':
         assert 'position' not in args
         uri=args['textDocument']['uri']
@@ -1115,4 +1123,98 @@ fn real_typescript_deprecation_imports_and_shadowing() {
     );
     assert_eq!(marks.line(1)[0].bytes, 12..17);
     assert!(marks.line(2).is_empty());
+}
+
+#[test]
+fn references_do_not_share_hover_or_include_other_documents() {
+    let data = tempfile::tempdir().unwrap();
+    let tools = mock_server(data.path());
+    let log = data.path().join("mock-server.log");
+    let (_dir, rev) = fixture(&[("main.ts", "answer;\nanswer;\nother;\nslow;")]);
+    let mut sessions = ServerRegistry::default();
+    let item = symbol(&rev, "main.ts", 0, 1);
+    let hover = sessions.hover(&tools, item.clone());
+    let refs = sessions.references(&tools, item);
+    assert!(!hover.recv_blocking().unwrap().unwrap().is_empty());
+    let reply = refs.recv_blocking().unwrap().unwrap();
+    assert_eq!(
+        reply
+            .ranges
+            .iter()
+            .map(|r| r.start.line)
+            .collect::<Vec<_>>(),
+        [1, 0, 0]
+    );
+    let slow = symbol(&rev, "main.ts", 3, 0);
+    let pending = sessions.references(&tools, slow.clone());
+    let hovering = sessions.hover(&tools, slow);
+    let until = Instant::now() + Duration::from_secs(4);
+    loop {
+        let requests = fs::read_to_string(&log).unwrap();
+        if requests.matches("textDocument/references").count() == 2
+            && requests.matches("textDocument/hover").count() == 2
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "{requests}");
+        thread::sleep(Duration::from_millis(2));
+    }
+    drop(pending);
+    wait_for(&log, "$/cancelRequest");
+    assert!(hovering.is_empty());
+}
+
+#[test]
+#[ignore = "requires tsgo or a local tsgo archive"]
+fn real_typescript_references_exclude_shadowed_variables() {
+    let data = tempfile::tempdir().unwrap();
+    let packages = std::env::var_os("DIFFUSE_TEST_LSP_PACKAGES").map(PathBuf::from);
+    let tools = test_tools(Adapter::TypeScript, &data, packages.as_ref());
+    let code = "export const answer = 42;\nconsole.log('🦀', answer);\nfunction f(answer: string) { return answer; }\n// answer\n";
+    let modules: Vec<_> = (0..300)
+        .map(|n| {
+            (
+                format!("file{n}.ts"),
+                format!(
+                    "import {{answer}} from './main';\n{}",
+                    "console.log(answer);\n".repeat(100)
+                ),
+            )
+        })
+        .collect();
+    let mut files = vec![("main.ts", code), ("tsconfig.json", "{}")];
+    files.extend(
+        modules
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str())),
+    );
+    let (_dir, rev) = fixture(&files);
+    let mut sessions = ServerRegistry::default();
+    let item = symbol(&rev, "main.ts", 0, 14);
+    sessions
+        .warm(&tools, item.document.clone())
+        .recv_blocking()
+        .unwrap()
+        .unwrap();
+    for i in 0..7 {
+        let now = Instant::now();
+        let delay = if i % 2 == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(75)
+        };
+        thread::sleep(delay);
+        let reply = sessions
+            .references(&tools, item.clone())
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        eprintln!(
+            "references {i} including {delay:?} delay: {:?}",
+            now.elapsed()
+        );
+        let mut rows: Vec<_> = reply.ranges.iter().map(|r| r.start.line).collect();
+        rows.sort_unstable();
+        assert_eq!(rows, [0, 1]);
+    }
 }

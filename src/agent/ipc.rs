@@ -76,12 +76,17 @@ fn start_app() -> Result<()> {
         .filter(|p| p.extension().is_some_and(|e| e == "app"))
     {
         ensure!(
-            Command::new("/usr/bin/open").arg(app).status()?.success(),
+            Command::new("/usr/bin/open")
+                .arg(app)
+                .args(["--args", "--wait-for-cli"])
+                .status()?
+                .success(),
             "Could not open Ziff"
         );
     } else {
         use std::process::Stdio;
         Command::new(executable)
+            .arg("--wait-for-cli")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -134,7 +139,7 @@ fn handle(
     let intent = registry.resolve(&request)?;
     let timeout = reply_timeout(matches!(
         intent,
-        Intent::OpenReview { .. } | Intent::Compare { .. }
+        Intent::OpenReview { .. } | Intent::Compare { .. } | Intent::Resume
     ));
     let (reply, result) = mpsc::channel();
     if requests

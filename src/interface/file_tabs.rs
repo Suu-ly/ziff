@@ -18,6 +18,11 @@ pub(crate) enum TabAction {
     Close { id: TabId, keyboard: bool },
 }
 
+pub(crate) enum TabScroll {
+    Preserve,
+    RevealActive,
+}
+
 enum TabIcon {
     File {
         light: ImageSource,
@@ -98,7 +103,12 @@ impl FileTabStrip {
     }
 
     // Only structural changes need to reconcile headers. A switch just updates the active index.
-    pub(crate) fn set_tabs(&mut self, files: &Workspace, cx: &mut Context<Self>) {
+    pub(crate) fn set_tabs(
+        &mut self,
+        files: &Workspace,
+        scroll: TabScroll,
+        cx: &mut Context<Self>,
+    ) {
         let mut previous: std::collections::HashMap<_, _> = self
             .tabs
             .drain(..)
@@ -111,10 +121,15 @@ impl FileTabStrip {
                 .unwrap_or_else(|| TabHeader::new(tab))
         }));
         self.preview = files.preview_tab;
-        self.activate(files.active, cx);
+        self.set_active(files.active, scroll, cx);
     }
 
-    pub(crate) fn set_groups(&mut self, groups: &crate::viewer::GroupView, cx: &mut Context<Self>) {
+    pub(crate) fn set_groups(
+        &mut self,
+        groups: &crate::viewer::GroupView,
+        scroll: TabScroll,
+        cx: &mut Context<Self>,
+    ) {
         self.activation = groups.version;
         self.tabs.clear();
         if groups.visible() {
@@ -129,7 +144,7 @@ impl FileTabStrip {
                 },
             }));
         }
-        self.activate(groups.visible().then(|| groups.index()), cx);
+        self.set_active(groups.visible().then(|| groups.index()), scroll, cx);
     }
 
     pub(crate) fn active_focus(&self) -> Option<&FocusHandle> {
@@ -137,8 +152,12 @@ impl FileTabStrip {
     }
 
     pub(crate) fn activate(&mut self, active: Option<usize>, cx: &mut Context<Self>) {
+        self.set_active(active, TabScroll::RevealActive, cx);
+    }
+
+    fn set_active(&mut self, active: Option<usize>, scroll: TabScroll, cx: &mut Context<Self>) {
         self.active = active;
-        if let Some(index) = active {
+        if let (TabScroll::RevealActive, Some(index)) = (scroll, active) {
             self.scroll.scroll_to_item(index);
         }
         cx.notify();
@@ -153,10 +172,12 @@ impl Render for FileTabStrip {
         }
         self.colors.border_width = border_width(w);
         let handle = &self.scroll;
-        // Entry from either direction can follow a manual scroll away from the active tab.
+        // Mouse-down moves focus before the click selects a tab. Revealing the
+        // old selection here would move the pressed target out from under the pointer.
         let focused = w.focused(cx).filter(|h| self.focus.contains(h, w));
         if self.last_focus != focused {
-            if focused.is_some()
+            if self.colors.show_focus
+                && focused.is_some()
                 && let Some(index) = self.active
             {
                 handle.scroll_to_item(index);
@@ -240,9 +261,8 @@ impl FileTabStrip {
             .when(self.preview == Some(tab.id), |l| l.italic())
             .debug_selector(|| format!("tab-label-{}", tab.hint))
             .ml_1()
-            .line_height(dp(16.))
+            .typography(Typography::BodyCompact)
             .whitespace_nowrap()
-            .text_size(dp(12.))
     }
 
     #[cfg(test)]

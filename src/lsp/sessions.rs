@@ -29,10 +29,17 @@ const DEFINITION: u8 = 0;
 const WARM: u8 = 2;
 type SendResult<T> = async_channel::Sender<Result<T, String>>;
 
-type DeprecatedRanges = Arc<[Range<Position>]>;
+type DocumentRanges = Arc<[Range<Position>]>;
+
+#[derive(Clone)]
+pub(crate) struct References {
+    pub ranges: DocumentRanges,
+    pub session: std::sync::Weak<()>,
+}
 
 enum Query {
-    Deprecated(SendResult<DeprecatedRanges>),
+    Deprecated(SendResult<DocumentRanges>),
+    References(SendResult<References>),
     Definition(SendResult<Vec<Definition>>, DefinitionProgress),
     Hover(SendResult<HoverContent>),
     Warm(SendResult<()>),
@@ -42,6 +49,7 @@ impl Query {
         match self {
             Self::Definition(s, _) => s.is_closed(),
             Self::Hover(s) => s.is_closed(),
+            Self::References(s) => s.is_closed(),
             Self::Warm(s) => s.is_closed(),
             Self::Deprecated(s) => s.is_closed(),
         }
@@ -49,6 +57,9 @@ impl Query {
     fn fail(&self, err: &str) {
         match self {
             Self::Definition(s, _) => {
+                let _ = s.try_send(Err(err.into()));
+            }
+            Self::References(s) => {
                 let _ = s.try_send(Err(err.into()));
             }
             Self::Hover(s) => {
@@ -65,7 +76,7 @@ impl Query {
     fn priority(&self) -> u8 {
         match self {
             Self::Definition(..) => DEFINITION,
-            Self::Hover(_) => 1,
+            Self::Hover(_) | Self::References(_) => 1,
             Self::Warm(_) => WARM,
             Self::Deprecated(_) => 3,
         }
@@ -169,7 +180,13 @@ impl ServerRegistry {
         rx
     }
 
-    pub fn deprecated(&mut self, tools: &Tools, document: DocumentKey) -> Reply<DeprecatedRanges> {
+    pub fn references(&mut self, tools: &Tools, symbol: Symbol) -> Reply<References> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.submit(tools, symbol, Query::References(tx));
+        rx
+    }
+
+    pub fn deprecated(&mut self, tools: &Tools, document: DocumentKey) -> Reply<DocumentRanges> {
         let (tx, rx) = async_channel::bounded(1);
         self.submit_document(tools, document, Query::Deprecated(tx));
         rx
@@ -476,7 +493,7 @@ struct Pending {
 impl Pending {
     fn matches(&self, work: &Work) -> bool {
         self.path == work.document.path
-            && self.replies[0].priority() == work.query.priority()
+            && std::mem::discriminant(&self.replies[0]) == std::mem::discriminant(&work.query)
             && (self.position == work.position || self.range.contains(&work.position))
     }
     fn fail(&self, error: &str) {
@@ -648,6 +665,7 @@ impl Session {
             }
             Query::Deprecated(_) if self.client.diagnostics => "textDocument/diagnostic",
             Query::Definition(..) if self.client.definition => "textDocument/definition",
+            Query::References(_) if self.client.references => "textDocument/references",
             Query::Hover(_) if self.client.hover => "textDocument/hover",
             _ => {
                 work.query.fail("Unsupported language server operation");
@@ -677,6 +695,9 @@ impl Session {
         let mut params = json!({"textDocument":{"uri":uri}});
         if method != "textDocument/diagnostic" {
             params["position"] = json!({"line":pos.line,"character":pos.utf16});
+        }
+        if method == "textDocument/references" {
+            params["context"] = json!({"includeDeclaration":true});
         }
         self.client.request(id, method, params)
     }
@@ -810,6 +831,20 @@ impl Session {
                     }
                 }
             }
+            Query::References(_) => {
+                let Ok(uri) = self.workspace.uri(&pending.path) else {
+                    return;
+                };
+                let references = References {
+                    ranges: document_references(result, &uri),
+                    session: Arc::downgrade(&self.definitions.session),
+                };
+                for reply in pending.replies {
+                    if let Query::References(tx) = reply {
+                        let _ = tx.try_send(Ok(references.clone()));
+                    }
+                }
+            }
             Query::Deprecated(_) => {
                 let ranges = deprecated_ranges(result);
                 for reply in pending.replies {
@@ -822,7 +857,43 @@ impl Session {
         }
     }
 }
-fn deprecated_ranges(result: &Value) -> DeprecatedRanges {
+// Discard other files before parsing ranges. Avoid filesystem lookups per
+// project-wide result, including for differently escaped file URIs.
+fn document_references(result: &Value, document: &url::Url) -> DocumentRanges {
+    let path = document.to_file_path().ok();
+    let mut previous = None;
+    result
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|location| {
+            let uri = location["uri"].as_str()?;
+            // Servers often group thousands of locations by URI.
+            let same = match previous {
+                Some((last, matches)) if uri == last => matches,
+                _ => {
+                    let matches = uri == document.as_str()
+                        || path.as_ref().is_some_and(|p| {
+                            url::Url::parse(uri)
+                                .ok()
+                                .and_then(|u| u.to_file_path().ok())
+                                .as_ref()
+                                == Some(p)
+                        });
+                    previous = Some((uri, matches));
+                    matches
+                }
+            };
+            if !same {
+                return None;
+            }
+            let range = parse_range(&location["range"])?;
+            (range.start.line == range.end.line && range.start < range.end).then_some(range)
+        })
+        .collect()
+}
+
+fn deprecated_ranges(result: &Value) -> DocumentRanges {
     result["items"]
         .as_array()
         .into_iter()

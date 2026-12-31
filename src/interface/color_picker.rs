@@ -136,9 +136,7 @@ impl Viewer {
                             tab_focused: p.show_focus && focus.is_focused(w),
                         }
                         .render(&picker.hue_motion, cx)
-                        .when(p.show_focus, |row| {
-                            row.child(reveal_focus(focus, &picker.scroll))
-                        })
+                        .child(self.reveal_focus(focus, &picker.scroll))
                     }),
             );
         column()
@@ -197,8 +195,8 @@ impl Viewer {
 
 fn picker_label(text: &'static str, p: Palette) -> Div {
     row()
-        .h(dp(18.))
-        .text_size(dp(13.))
+        .h(dp(Typography::BodySmall.style().line_height))
+        .typography(Typography::BodySmall)
         .text_color(rgb(p.dim))
         .child(text)
 }
@@ -221,6 +219,7 @@ fn workspace_preview(p: Palette, code_font: &str) -> Div {
 fn preview_tree(p: Palette) -> Div {
     let name = "main.rs";
     let folder = row()
+        .typography(Typography::LabelMedium)
         .h(dp(22.))
         .gap(dp(4.))
         .text_color(rgb(p.dim))
@@ -247,7 +246,7 @@ fn preview_tree(p: Palette) -> Div {
         .pl(dp(8.))
         .rounded_l(dp(8.))
         .bg(rgb(p.panel))
-        .text_size(dp(12.))
+        .typography(Typography::BodyCompact)
         .child(folder)
         .child(file)
 }
@@ -262,12 +261,12 @@ fn preview_editor(p: Palette, code_font: &str) -> Div {
         .min_w_0()
         .overflow_hidden()
         .font_family(code_font.to_owned())
-        .text_size(dp(12.))
-        .line_height(dp(18.))
+        .typography(Typography::Code)
         .text_color(rgb(p.code_text))
         .whitespace_nowrap()
         .children(SAMPLE.iter().enumerate().map(|(index, line)| {
             let number = div()
+                .typography(Typography::LineNumber)
                 .w(dp(24.))
                 .text_right()
                 .text_color(rgb(p.code_dim))
@@ -330,9 +329,7 @@ fn sample_button(fill: u32, ink: u32) -> Div {
         .px(dp(14.))
         .py(dp(8.))
         .gap(dp(7.))
-        .text_size(dp(12.))
-        .line_height(dp(16.))
-        .font_weight(FontWeight::MEDIUM)
+        .typography(Typography::LabelMedium)
         .bg(rgb(fill))
         .text_color(rgb(ink))
 }

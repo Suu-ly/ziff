@@ -1,21 +1,26 @@
 use super::{DefaultBranch, Operation, RemoteBranch, RevisionPins};
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
 
 /// The remote backing a review stays attached to each side until the user
 /// explicitly picks another branch, even after leaving the review session.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReviewRemote {
     pub source: Option<ReviewHead>,
     pub target: Option<ReviewHead>,
     pub default: Option<DefaultBranch>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReviewHead {
     // A fork's source is a snapshot only. Never resolve it in the destination repo.
     pub branch: Option<RemoteBranch>,
     pub tip: Option<String>,
+}
+
+fn valid_commit_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl ReviewRemote {
@@ -34,6 +39,34 @@ impl ReviewRemote {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.source.is_none() && self.target.is_none()
+    }
+
+    pub fn validate_saved(&self) -> Result<()> {
+        for head in [&self.source, &self.target].into_iter().flatten() {
+            if let Some(branch) = &head.branch {
+                ensure!(
+                    !branch.remote.contains('\0')
+                        && git2::Remote::is_valid_name(&branch.remote)
+                        && git2::Branch::name_is_valid(&branch.branch).unwrap_or(false),
+                    "Invalid saved remote branch"
+                );
+            }
+            ensure!(
+                head.tip.as_deref().is_none_or(valid_commit_id),
+                "Invalid saved remote tip"
+            );
+        }
+        ensure!(
+            self.default
+                .as_ref()
+                .is_none_or(|d| valid_commit_id(&d.tip)),
+            "Invalid saved default branch tip"
+        );
+        Ok(())
+    }
+
     pub fn unpin_latest(&self, pins: &mut RevisionPins) {
         for (head, pin) in [
             (&self.source, &mut pins.source),
@@ -48,7 +81,7 @@ impl ReviewRemote {
     }
 
     pub fn refresh(&mut self, op: &Operation, root: &Path) {
-        if self.source.is_none() && self.target.is_none() {
+        if self.is_empty() {
             return;
         }
         op.report("Checking remote branches…");
@@ -105,12 +138,7 @@ impl RemoteListing {
         self.refs
             .lines()
             .filter_map(|line| line.split_once('\t'))
-            .find_map(|(sha, reference)| {
-                (reference == name
-                    && matches!(sha.len(), 40 | 64)
-                    && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-                .then_some(sha)
-            })
+            .find_map(|(sha, reference)| (reference == name && valid_commit_id(sha)).then_some(sha))
     }
 
     fn default_branch(&self) -> Option<DefaultBranch> {

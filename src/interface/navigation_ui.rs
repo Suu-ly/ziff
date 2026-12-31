@@ -357,46 +357,36 @@ impl Viewer {
     }
 
     pub(super) fn definition_label(&self, title: &str, scale: f32, color: u32, w: &Window) -> Div {
-        let style = TextStyle {
-            color: rgb(color).into(),
-            ..w.text_style()
-        };
-        self.measured_label(title, px(12.) * scale, style, Self::fit_definition, w)
+        let style = Typography::BodyCompact.at_rem(w.rem_size() * scale);
+        self.measured_label(title, style, color, Self::fit_definition, w)
     }
 
-    pub(super) fn fitted_label(&self, name: &str, size: Pixels, w: &Window) -> Div {
-        let style = TextStyle {
-            color: rgb(self.colors.text).into(),
-            ..w.text_style()
-        };
-        self.styled_fitted_label(name, size, style, w)
-    }
-
-    pub(super) fn styled_fitted_label(
-        &self,
-        name: &str,
-        size: Pixels,
-        style: TextStyle,
-        w: &Window,
-    ) -> Div {
-        self.measured_label(name, size, style, Self::fit_filename, w)
+    pub(super) fn fitted_label(&self, name: &str, role: Typography, color: u32, w: &Window) -> Div {
+        self.measured_label(
+            name,
+            role.at_rem(w.rem_size()),
+            color,
+            Self::fit_filename,
+            w,
+        )
     }
 
     fn measured_label(
         &self,
         name: &str,
-        size: Pixels,
-        style: TextStyle,
+        style: typography::Metrics<Pixels>,
+        color: u32,
         fit: fn(&ShapedLine, TextRun, Pixels, &Window) -> ShapedLine,
         w: &Window,
     ) -> Div {
-        let size = size * (w.rem_size() / px(16.));
         let name = SharedString::from(name.to_owned());
-        let mut run = style.to_run(name.len());
+        let mut run = w.text_style().to_run(name.len());
         run.font.family = self.state.interface_font.family().into();
+        run.font.weight = style.weight;
+        run.color = rgb(color).into();
         let full = w
             .text_system()
-            .shape_line(name, size, std::slice::from_ref(&run), None);
+            .shape_line(name, style.size, std::slice::from_ref(&run), None);
         div()
             .flex()
             .w(full.width.ceil())
@@ -406,8 +396,11 @@ impl Viewer {
             .child(
                 canvas(
                     move |bounds, w, _| fit(&full, run.clone(), bounds.size.width, w),
-                    |bounds, line, w, cx| {
-                        let _ = line.paint(bounds.origin, bounds.size.height, w, cx);
+                    move |bounds, line, w, cx| {
+                        // The label can have a taller slot than its line box.
+                        let origin =
+                            point(bounds.left(), bounds.center().y - style.line_height * 0.5);
+                        let _ = line.paint(origin, style.line_height, w, cx);
                     },
                 )
                 .h_full()
@@ -485,11 +478,6 @@ impl Viewer {
                 let folder = path.clone();
                 let was_expanded = *expanded;
                 let hint = path.to_string_lossy().into_owned();
-                let style = TextStyle {
-                    color: rgb(p.dim).into(),
-                    font_weight: FontWeight::MEDIUM,
-                    ..w.text_style()
-                };
                 base.id(SharedString::from(format!("dir-{}", path.display())))
                     .debug_selector(|| format!("folder-{}", path.display()))
                     .capture_any_mouse_down(self.folder_secondary_click(
@@ -513,7 +501,7 @@ impl Viewer {
                                     .icon(p.dim),
                                 )
                                 .child(
-                                    self.styled_fitted_label(directory, px(12.), style, w)
+                                    self.fitted_label(directory, Typography::LabelMedium, p.dim, w)
                                         .flex_1()
                                         .debug_selector(|| format!("folder-name-{ix}")),
                                 ),
@@ -542,13 +530,8 @@ impl Viewer {
             }
             Entry::File(fi) => {
                 let fi = *fi;
-                let filename = |name: &str| {
-                    let style = TextStyle {
-                        color: rgb(p.text).into(),
-                        ..w.text_style()
-                    };
-                    self.styled_fitted_label(name, px(13.), style, w)
-                };
+                let filename =
+                    |name: &str| self.fitted_label(name, Typography::BodyCompact, p.text, w);
                 if mode == WorkspaceMode::File {
                     let entry = &self.sidebar_snapshot().entries()[fi];
                     let target = TreeFile {
@@ -664,8 +647,12 @@ impl Viewer {
             text.prepare(text.label(value, color).fit(max), w).element()
         };
         let title = |value: String, max| {
-            text.prepare(text.label(value, p.text).medium().fit(max), w)
-                .element()
+            text.prepare(
+                text.styled_label(value, p.text, Typography::LabelMedium)
+                    .fit(max),
+                w,
+            )
+            .element()
         };
         let version = picker.version;
         let source = (picker.kind == PickerKind::Files).then(|| self.tree_source(self.mode()));
@@ -942,8 +929,7 @@ impl Viewer {
             .when(picker.show_discovery_spinner(), |s| {
                 s.pr(dp(INPUT_INSET + 24.))
             })
-            .text_size(zoom.px(INPUT_TEXT_SIZE))
-            .line_height(zoom.px(18.))
+            .typography_px(Typography::BodySmall.resolve(zoom))
             .w_full()
             .bg(transparent_black())
     }

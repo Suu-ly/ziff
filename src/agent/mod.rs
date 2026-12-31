@@ -51,6 +51,7 @@ pub struct Action {
 /// Extensions can map their own commands to viewer operations. Parsing runs
 /// before any UI state is touched and must have no side effects.
 pub enum Intent {
+    Resume,
     Status,
     Compare {
         direct: bool,
@@ -146,7 +147,7 @@ impl Action {
 const CORE: &[Command] = &[
     Action {
         name: "compare",
-        description: "Open a branch or revision comparison",
+        description: "Resume the checkout workspace or open an explicit comparison",
         inputs: &[
             Input::optional("source", "branch or revision, defaults to HEAD"),
             Input::optional(

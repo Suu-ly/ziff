@@ -1755,7 +1755,7 @@ fn upper_warning_exits_within_its_slot_while_lower_one_is_paused(cx: &mut gpui::
 #[gpui::test]
 fn simultaneous_exits_keep_only_the_last_toast_moving_offscreen(cx: &mut gpui::TestAppContext) {
     let repo = comparison(1);
-    let (_, view, cx) = open_view(&repo, cx);
+    let (_data, view, cx) = open_view(&repo, cx);
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.warn("First", cx);
@@ -1781,7 +1781,7 @@ fn simultaneous_exits_keep_only_the_last_toast_moving_offscreen(cx: &mut gpui::T
 #[gpui::test]
 fn duplicate_warning_refreshes_pauses_and_reverses(cx: &mut gpui::TestAppContext) {
     let repo = comparison(1);
-    let (_, view, cx) = open_view(&repo, cx);
+    let (_data, view, cx) = open_view(&repo, cx);
     let show = |cx: &mut gpui::VisualTestContext| {
         cx.update(|_, cx| view.update(cx, |v, cx| v.warn("Retry", cx)));
         cx.run_until_parked();

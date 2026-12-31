@@ -230,6 +230,13 @@ fn validate_note(row: &rusqlite::Row<'_>) -> Result<()> {
 // A SQLite integrity check accepts syntactically valid JSON with missing fields.
 // Stream the snapshot one record at a time, off the normal profile opening path.
 pub(super) fn validate_records(conn: &Connection) -> Result<()> {
+    if conn.table_exists(None, "workspaces")? {
+        check_rows(conn, "SELECT version,body FROM workspaces", |row| {
+            ensure!(row.get::<_, i64>("version")? == 1, Corrupt);
+            decode::<workspace::Workspace>(row, "body")?;
+            Ok(())
+        })?;
+    }
     check_rows(
         conn,
         "SELECT id,refs,active,revision,missing,shared,pinned FROM comparisons",

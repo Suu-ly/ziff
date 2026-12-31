@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     groups::{Assignment, Groups, Removal, Scope, Subject, UNASSIGNED, UNASSIGNED_NAME},
-    interface::file_tabs::{TabAction, TabEvent},
+    interface::file_tabs::{TabAction, TabEvent, TabScroll},
     shortcuts::FileTabCommand,
 };
 use anyhow::{Result, ensure};
@@ -188,13 +188,13 @@ impl Viewer {
         }
         let filter = self.groups.load_filter(&scope, &data, &self.review);
         self.groups.install(scope, data, filter);
-        self.sync_group_tabs(cx);
+        self.sync_group_tabs(TabScroll::RevealActive, cx);
         changed
     }
 
-    fn sync_group_tabs(&mut self, cx: &mut Context<Self>) {
+    fn sync_group_tabs(&mut self, scroll: TabScroll, cx: &mut Context<Self>) {
         self.group_tabs
-            .update(cx, |tabs, cx| tabs.set_groups(&self.groups, cx));
+            .update(cx, |tabs, cx| tabs.set_groups(&self.groups, scroll, cx));
     }
 
     fn save_groups(&mut self, next: Groups, cx: &mut Context<Self>) -> Result<()> {
@@ -229,8 +229,14 @@ impl Viewer {
         }
         let mut filter = self.groups.load_filter(&scope, &next, &self.review);
         let navigation = self.prepare_group_navigation(&mut filter);
+        // A close can insert Unassigned, changing the index of the same group.
+        let scroll = match (&navigation, self.group_dialog.as_deref()) {
+            (GroupNavigation::Stay, Some(GroupDialog::Close { .. })) => TabScroll::Preserve,
+            _ => TabScroll::RevealActive,
+        };
         self.groups.install(scope, next, filter);
-        self.sync_group_tabs(cx);
+        self.workspace_changed(cx);
+        self.sync_group_tabs(scroll, cx);
         self.refresh_group(navigation, cx);
         Ok(())
     }
@@ -398,7 +404,15 @@ impl Viewer {
         }
     }
 
+    pub(super) fn restore_group(&mut self, id: usize, cx: &mut Context<Self>) {
+        if self.groups.tabs().any(|(key, _)| key == id) {
+            self.groups.visit(id);
+            self.select_group(id, cx);
+        }
+    }
+
     fn activate_group(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.workspace_changed(cx);
         self.groups.filter.active = id;
         self.group_tabs
             .update(cx, |tabs, cx| tabs.activate(Some(self.groups.index()), cx));

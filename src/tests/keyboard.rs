@@ -1,6 +1,9 @@
 use super::*;
 use crate::viewer::{Page, Viewer};
-use gpui::{Entity, FocusHandle, KeyUpEvent, Keystroke, VisualTestContext, px, size};
+use gpui::{
+    Bounds, Entity, FocusHandle, KeyUpEvent, Keystroke, MouseButton, Pixels, Point, ScrollHandle,
+    VisualTestContext, point, px, size,
+};
 
 pub(super) fn press(cx: &mut VisualTestContext, key: &str) {
     cx.simulate_keystrokes(key);
@@ -119,10 +122,7 @@ fn file_tree_navigation_and_tab_order(cx: &mut gpui::TestAppContext) {
     assert_eq!(row(cx), Some(2));
 }
 
-#[gpui::test]
-fn tab_and_close_focus_reveal_a_manually_hidden_tab(cx: &mut gpui::TestAppContext) {
-    let repo = panels::comparison(14);
-    let (_data, view, cx) = open_view(&repo, cx);
+fn open_overflowing_tabs(view: &Entity<Viewer>, cx: &mut VisualTestContext) -> ScrollHandle {
     press(cx, "cmd-d");
     advance_animation(cx, WORKSPACE_MS);
     let scroll = cx.update(|_, cx| {
@@ -138,6 +138,74 @@ fn tab_and_close_focus_reveal_a_manually_hidden_tab(cx: &mut gpui::TestAppContex
         })
     });
     cx.run_until_parked();
+    scroll
+}
+
+fn press_mouse(cx: &mut VisualTestContext, at: Point<Pixels>) {
+    cx.simulate_mouse_move(at, None, Default::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
+    cx.run_until_parked();
+}
+
+fn release_mouse(cx: &mut VisualTestContext, at: Point<Pixels>) {
+    cx.simulate_mouse_up(at, MouseButton::Left, Default::default());
+    cx.run_until_parked();
+}
+
+pub(super) fn click_in_strip(
+    cx: &mut VisualTestContext,
+    strip: &ScrollHandle,
+    target: &'static str,
+) {
+    // Refresh the cached strip to populate GPUI's debug selectors.
+    advance_animation(cx, 16);
+    let at = cx.debug_bounds(target).expect(target).center();
+    assert!(strip.bounds().contains(&at));
+    let before = strip.offset();
+    press_mouse(cx, at);
+    assert_eq!(strip.offset(), before, "{target} moved during the press");
+    release_mouse(cx, at);
+}
+
+#[gpui::test]
+fn file_tabs_stay_put_during_clicks_and_inactive_closes(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(14);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let strip = open_overflowing_tabs(&view, cx);
+    let last = active_tab(&view, cx);
+    let offset = point(px(-40.), px(0.));
+    assert!(strip.offset().x < offset.x);
+    strip.set_offset(offset);
+    for target in ["close-file01.txt", "close-file02.txt"] {
+        click_in_strip(cx, &strip, target);
+        assert_eq!(strip.offset(), offset);
+        assert_eq!(active_tab(&view, cx), last);
+    }
+    assert_eq!(cx.update(|_, cx| view.read(cx).files.tabs.len()), 12);
+
+    // The first tab is partially clipped. Reveal it only after release.
+    click_in_strip(cx, &strip, "tab-file00.txt");
+    assert_eq!(cx.update(|_, cx| view.read(cx).files.active), Some(0));
+    assert_eq!(strip.offset().x, px(0.));
+
+    strip.set_offset(point(-strip.max_offset().width, px(0.)));
+    click_in_strip(cx, &strip, "close-file13.txt");
+    assert!(strip.max_offset().width > px(0.));
+    assert_eq!(strip.offset().x, -strip.max_offset().width);
+    assert_eq!(cx.update(|_, cx| view.read(cx).files.tabs.len()), 11);
+
+    // Closing the active tab must still show its replacement.
+    press(cx, "cmd-w");
+    assert_eq!(strip.offset().x, px(0.));
+    assert_eq!(cx.update(|_, cx| view.read(cx).files.tabs.len()), 10);
+}
+
+#[gpui::test]
+fn tab_and_close_focus_reveal_a_manually_hidden_tab(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(14);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let scroll = open_overflowing_tabs(&view, cx);
     let last = active_tab(&view, cx);
     focus(cx, &last);
     press(cx, "shift-tab");
@@ -449,6 +517,123 @@ fn find_field_relinquishes_focus_to_its_navigation_buttons(cx: &mut gpui::TestAp
     assert!(!focused(cx, &field));
     click(cx, "Find query field");
     assert!(focused(cx, &field));
+}
+
+fn clip_top(
+    cx: &mut VisualTestContext,
+    scroll: &ScrollHandle,
+    target: &'static str,
+) -> Bounds<Pixels> {
+    let button = cx.debug_bounds(target).expect(target);
+    let top = scroll.bounds().top();
+    scroll.set_offset(scroll.offset() + point(px(0.), top - button.center().y));
+    advance_animation(cx, 16);
+    let clipped = cx.debug_bounds(target).expect(target);
+    assert!(
+        clipped.top() < top && clipped.bottom() > top,
+        "{target}: {clipped:?} at {top:?}"
+    );
+    clipped
+}
+
+fn click_across_frames(cx: &mut VisualTestContext, at: Point<Pixels>) {
+    press_mouse(cx, at);
+    release_mouse(cx, at);
+}
+
+#[gpui::test]
+fn clipped_clear_button_clears_instead_of_recording(cx: &mut gpui::TestAppContext) {
+    use crate::shortcuts::Command;
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(1220.), px(440.)));
+    let scroll = cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.open_shortcuts(w, cx);
+            v.shortcut_panel.as_ref().unwrap().scroll.clone()
+        })
+    });
+    advance_animation(cx, 300);
+    let button = clip_top(cx, &scroll, "Clear Toggle Review Notes");
+    click_across_frames(cx, point(button.center().x, scroll.bounds().top() + px(1.)));
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.shortcut_panel.as_ref().unwrap().capture, None);
+        assert!(v.state.shortcuts.hint(Command::Notes).is_empty());
+    });
+}
+
+#[gpui::test]
+fn clipped_filter_switch_toggles_on_release(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(1220.), px(400.)));
+    click(cx, "Filters");
+    finish_transition(cx, crate::motion::FILTER_DURATION);
+    let scroll = cx.update(|_, cx| view.read(cx).filter_scroll.clone());
+    let row = clip_top(cx, &scroll, "Reviewed files");
+    click_across_frames(cx, point(row.center().x, scroll.bounds().top() + px(0.5)));
+    assert!(!cx.update(|_, cx| view.read(cx).state.show_reviewed));
+}
+
+#[gpui::test]
+fn clipped_settings_switch_toggles_on_release(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(1220.), px(400.)));
+    cx.update(|w, cx| view.update(cx, |v, cx| v.open_panel(Page::Settings, w, cx)));
+    finish_transition(cx, crate::motion::PANEL_DURATION);
+    let scroll = cx.update(|_, cx| view.read(cx).settings_scroll.clone());
+    let before = cx.update(|_, cx| view.read(cx).state.show_line_signs);
+    let row = clip_top(cx, &scroll, "Show line signs");
+    click_across_frames(cx, point(row.center().x, scroll.bounds().top() + px(0.5)));
+    assert_ne!(
+        cx.update(|_, cx| view.read(cx).state.show_line_signs),
+        before
+    );
+}
+
+#[gpui::test]
+fn clipped_note_edit_button_opens_the_editor(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    notes::show_notes(&view, cx, &["comment"; 12]);
+    let scroll = cx.update(|_, cx| view.read(cx).notes_scroll.clone());
+    let row = clip_top(cx, &scroll, "panel-note-actions-1");
+    click_across_frames(
+        cx,
+        point(row.left() + px(16.), scroll.bounds().top() + px(0.5)),
+    );
+    assert!(cx.debug_bounds("Note editor fields").is_some());
+}
+
+#[gpui::test]
+fn clipped_diff_checkbox_marks_the_file_reviewed(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let (list, header) = cx.update(|_, cx| {
+        let v = view.read(cx);
+        (
+            v.scroll.clone(),
+            v.rows.partition_point(|row| row.file() == 0),
+        )
+    });
+    // Clip the second header at the bottom, away from the pinned header.
+    list.scroll_to(gpui::ListOffset {
+        item_ix: header - 18,
+        offset_in_item: px(0.),
+    });
+    advance_animation(cx, 16);
+    let button = cx.debug_bounds("review-file-1").unwrap();
+    let window = cx.update(|w, _| w.viewport_size());
+    let cut = list.viewport_bounds().bottom() - button.center().y;
+    cx.simulate_resize(size(window.width, window.height - cut));
+    advance_animation(cx, 16);
+    let at = point(button.center().x, list.viewport_bounds().bottom() - px(0.5));
+    let current = cx.debug_bounds("review-file-1").unwrap();
+    assert!(current.contains(&at) && current.bottom() > list.viewport_bounds().bottom());
+    click_across_frames(cx, at);
+    assert!(cx.update(|_, cx| view.read(cx).reviewed.contains(&1)));
 }
 
 #[gpui::test]

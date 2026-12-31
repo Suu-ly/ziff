@@ -8,8 +8,7 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 pub(super) struct LabelKey {
     text: SharedString,
     family: &'static str,
-    size: Pixels,
-    weight: FontWeight,
+    style: typography::Metrics<Pixels>,
     color: u32,
     limit: Option<Pixels>,
 }
@@ -47,6 +46,15 @@ impl PickerText {
     }
 
     pub fn label(&self, value: impl Into<SharedString>, color: u32) -> LabelKey {
+        self.styled_label(value, color, Typography::BodyCompact)
+    }
+
+    pub fn styled_label(
+        &self,
+        value: impl Into<SharedString>,
+        color: u32,
+        role: Typography,
+    ) -> LabelKey {
         let text = value.into();
         LabelKey {
             text: if text.contains(['\n', '\r']) {
@@ -55,8 +63,7 @@ impl PickerText {
                 text
             },
             family: self.family,
-            size: self.zoom.px(12.),
-            weight: FontWeight::NORMAL,
+            style: role.resolve(self.zoom),
             color,
             limit: None,
         }
@@ -68,17 +75,17 @@ impl PickerText {
         if cache.len() >= 128 && !cache.contains_key(&key) {
             cache.clear();
         }
-        let height = key.size * 1.35;
+        let height = key.style.line_height;
         let line = cache
             .entry(key)
             .or_insert_with_key(|key| {
                 let mut run = w.text_style().to_run(key.text.len());
                 run.font = font(key.family);
-                run.font.weight = key.weight;
+                run.font.weight = key.style.weight;
                 run.color = rgb(key.color).into();
                 let full = w.text_system().shape_line(
                     key.text.clone(),
-                    key.size,
+                    key.style.size,
                     std::slice::from_ref(&run),
                     None,
                 );
@@ -137,12 +144,12 @@ impl PickerText {
     }
 
     pub fn placeholder(&self, hint: &'static str, color: u32, width: Pixels, w: &Window) -> Div {
-        let mut key = self
-            .label(hint, color)
+        let key = self
+            .styled_label(hint, color, Typography::BodySmall)
             .fit(width - self.zoom.px(2. * INPUT_INSET));
-        key.size = self.zoom.px(INPUT_TEXT_SIZE);
+        let placeholder = self.prepare(key, w);
         row().absolute().inset_0().px(dp(INPUT_INSET)).child(
-            self.prepare(key, w)
+            placeholder
                 .element()
                 .debug_selector(|| "Picker placeholder".into()),
         )
@@ -156,8 +163,10 @@ impl PickerText {
         p: Palette,
         w: &Window,
     ) -> (Div, Pixels) {
+        let style = Typography::BodySmall.resolve(self.zoom);
         let mut run = w.text_style().to_run(message.len());
         run.font = font(self.family);
+        run.font.weight = style.weight;
         run.color = rgb(severity.map_or(p.dim, |level| level.color(p))).into();
         let inset = self.zoom.px(2. * INPUT_INSET
             + if severity.is_some() {
@@ -169,17 +178,17 @@ impl PickerText {
             .text_system()
             .shape_text(
                 message.to_owned().into(),
-                self.zoom.px(12.),
+                style.size,
                 &[run],
                 Some((width - inset).max(px(1.))),
                 None,
             )
             .unwrap_or_default();
-        let text = popup_ui::WrappedText::new(lines.into_vec(), self.zoom.px(18.));
+        let text = popup_ui::WrappedText::new(lines.into_vec(), style.line_height);
         let total = text.size.height;
         let body = text.element(self.scale);
         let body = match severity {
-            Some(level) => notice_body(level, body, p, None),
+            Some(level) => notice_body(level, body, Typography::BodySmall, p, None),
             None => body.debug_selector(|| "Picker message".into()),
         };
         const BOTTOM_PADDING: f32 = 8.;
@@ -195,11 +204,6 @@ impl PickerText {
 }
 
 impl LabelKey {
-    pub fn medium(mut self) -> Self {
-        self.weight = FontWeight::MEDIUM;
-        self
-    }
-
     pub fn fit(mut self, width: Pixels) -> Self {
         self.limit = Some(width.max(px(0.)));
         self
@@ -243,7 +247,7 @@ impl Label {
 
 #[cfg(test)]
 mod tests {
-    use super::{InterfaceFont, PickerText, Rc, TestAppContext, Zoom, popup_ui, px};
+    use super::{InterfaceFont, PickerText, Rc, TestAppContext, Typography, Zoom, popup_ui, px};
     use std::time::Duration;
 
     #[gpui::test]
@@ -262,9 +266,22 @@ mod tests {
                 "origin/feature/prepare-animated-picker-content",
                 "9ac4541 · Fixes an exceptionally long commit subject",
             ] {
-                let key = || text.label(title, 0xffffff).medium().fit(px(137.));
+                let key = || {
+                    text.styled_label(title, 0xffffff, Typography::LabelMedium)
+                        .fit(px(137.))
+                };
                 let original = text.prepare(key(), w);
+                assert_eq!(original.line.font_size, text.zoom.px(12.));
+                assert_eq!(original.height, text.zoom.px(16.));
                 assert!(original.line.text.ends_with('…'));
+                let regular = text.prepare(text.label(title, 0xffffff).fit(px(137.)), w);
+                assert!(!Rc::ptr_eq(&original.line, &regular.line));
+                let placeholder = text.prepare(
+                    text.styled_label(title, 0xffffff, Typography::BodySmall)
+                        .fit(px(137.)),
+                    w,
+                );
+                assert_eq!(placeholder.height, text.zoom.px(18.));
                 for ms in [0, 75, 149, 150, 200] {
                     let scale =
                         0.97 + 0.03 * crate::motion::entrance_progress(Duration::from_millis(ms));
@@ -283,10 +300,18 @@ mod tests {
                         }
                     }
                 }
-                let wide = text.prepare(text.label(title, 0xffffff).medium().fit(px(950.)), w);
+                let wide = text.prepare(
+                    text.styled_label(title, 0xffffff, Typography::LabelMedium)
+                        .fit(px(950.)),
+                    w,
+                );
                 assert_eq!(wide.line.text.as_str(), title);
                 text.zoom = text.zoom.stepped(1);
-                let resized = text.prepare(text.label(title, 0xffffff).medium().fit(px(137.)), w);
+                let resized = text.prepare(
+                    text.styled_label(title, 0xffffff, Typography::LabelMedium)
+                        .fit(px(137.)),
+                    w,
+                );
                 assert_ne!(resized.line.font_size, original.line.font_size);
             }
         })

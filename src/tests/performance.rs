@@ -164,7 +164,7 @@ fn empty_checkout_offers_a_chooser(cx: &mut gpui::TestAppContext) {
         assert!((art.size.width - zoom.px(130.)).abs() <= px(1.));
         assert!((art.size.height - zoom.px(96.)).abs() <= px(1.));
         assert!((label.top() - art.bottom() - zoom.px(4.)).abs() <= px(1.));
-        assert!((label.size.height - zoom.px(18.)).abs() <= px(1.));
+        assert!((label.size.height - zoom.px(20.)).abs() <= px(1.));
         assert!((chooser.top() - label.bottom() - zoom.px(8.)).abs() <= px(1.));
         for item in [art, label, chooser] {
             assert!((item.center().x - pane.center().x).abs() <= px(1.));

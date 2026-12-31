@@ -12,9 +12,9 @@ pub(super) const HOVER_DELAY: Duration = Duration::from_millis(75);
 #[derive(Clone, Copy)]
 pub(crate) struct CodeWord {
     document: DocumentTarget,
-    key: Pos,
+    pub(super) key: Pos,
     byte: usize,
-    adapter: LanguageAdapter,
+    pub(super) adapter: LanguageAdapter,
 }
 
 pub(crate) struct CodePointer {
@@ -33,6 +33,7 @@ struct Warmup {
 
 #[derive(Default)]
 pub(crate) struct HoverState {
+    pub(super) occurrences: super::occurrences::Occurrences,
     pub(super) deprecations: super::deprecations::Deprecations,
     first_diff_frame: bool,
     warmup: Option<Warmup>,
@@ -70,6 +71,7 @@ impl HoverState {
 
     pub fn accept_revision(&mut self, review: &Review) {
         self.reset();
+        self.occurrences.clear();
         self.deprecations.accept_revision(review);
         self.first_diff_frame = true;
         self.warmup = None;
@@ -99,6 +101,7 @@ impl Viewer {
             self.language_servers[&adapter].read(cx).status,
             Status::Missing | Status::Removed | Status::Failed(_)
         ) {
+            self.hover.occurrences.remove_server(adapter);
             self.hover.sessions.remove(adapter);
             if adapter == LanguageAdapter::TypeScript {
                 self.hover.deprecations = Default::default();
@@ -337,16 +340,14 @@ impl Viewer {
             if !self.track_word(word, point, anchor) {
                 return;
             }
-            if (!command || pos.side != Side::Source)
-                && let Some(symbol) = self.hover.symbol.clone()
-            {
+            if !command && let Some(symbol) = self.hover.symbol.clone() {
                 self.schedule_hover(word.adapter, symbol, cx);
             }
             cx.notify();
         } else {
             self.hover.track_pointer(point);
         }
-        if command && pos.side == Side::Source {
+        if command {
             if click
                 && matches!(
                     self.language_servers[&word.adapter].read(cx).status,
@@ -407,11 +408,10 @@ impl Viewer {
     }
 
     pub(crate) fn can_define(&self, word: CodeWord, cx: &App) -> bool {
-        word.key.side == Side::Source
-            && !matches!(
-                self.language_servers[&word.adapter].read(cx).status,
-                Status::Missing | Status::Removed | Status::Failed(_)
-            )
+        !matches!(
+            self.language_servers[&word.adapter].read(cx).status,
+            Status::Missing | Status::Removed | Status::Failed(_)
+        )
     }
 
     pub(crate) fn go_to_word(
@@ -422,12 +422,13 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         if self.track_word(word, point, point) {
+            self.clear_occurrences(cx);
             self.preview_definition(w, cx);
             self.follow_definition(w, cx);
         }
     }
 
-    fn symbol_for_word(&self, word: CodeWord) -> Option<(Symbol, usize)> {
+    pub(super) fn symbol_for_word(&self, word: CodeWord) -> Option<(Symbol, usize)> {
         let pos = word.key;
         let start = pos.byte;
         let f = word.document.file(self, pos.file)?;

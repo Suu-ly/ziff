@@ -48,14 +48,16 @@ impl DiffLocation {
             };
             let word = layout
                 .as_ref()
-                .filter(|_| self.side == Side::Source)
                 .and_then(|layout| {
                     viewer.code_word_at(
                         self.document,
                         Pos {
                             file: self.file,
                             side: self.side,
-                            line: self.cells.1?,
+                            line: match self.side {
+                                Side::Base => self.cells.0?,
+                                Side::Source => self.cells.1?,
+                            },
                             byte: 0,
                         },
                         layout,
