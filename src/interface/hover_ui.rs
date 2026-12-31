@@ -703,29 +703,28 @@ impl Viewer {
         let install = self.language_servers[&adapter].read(cx);
         let swift = adapter == crate::lsp::LanguageAdapter::Swift;
         let (detail, action) = match &install.status {
-            Status::Available if adapter == crate::lsp::LanguageAdapter::Swift => {
-                ("Uses the Swift toolchain".into(), "Detect")
-            }
-            Status::Missing if swift => ("Swift toolchain unavailable".into(), "Detect"),
+            Status::Available | Status::Checking if swift => ("Checking…".into(), None),
+            Status::Missing if swift => ("Swift toolchain unavailable".into(), None),
+            Status::Removed if swift => ("Disabled".into(), Some("Enable")),
             Status::Missing if install.installed_before => {
-                ("Server unavailable".into(), "Reinstall")
+                ("Server unavailable".into(), Some("Reinstall"))
             }
-            Status::Missing => ("No installed server found".into(), "Install"),
+            Status::Missing => ("No installed server found".into(), Some("Install")),
             Status::Available if install.installed_before => {
-                ("Checks on first use".into(), "Reinstall")
+                ("Checks on first use".into(), Some("Reinstall"))
             }
             Status::Available if adapter == crate::lsp::LanguageAdapter::Go => {
-                ("Installs on first use with Go".into(), "Install")
+                ("Installs on first use with Go".into(), Some("Install"))
             }
-            Status::Available => ("Installs on first use".into(), "Install"),
+            Status::Available => ("Installs on first use".into(), Some("Install")),
             Status::Ready(tools) if !tools.managed => {
-                (format!("System · {}", tools.version), "Disable")
+                (format!("System · {}", tools.version), Some("Disable"))
             }
-            Status::Ready(tools) => (format!("Version {}", tools.version), "Remove"),
-            Status::Checking => ("Checking…".into(), "Remove"),
-            Status::Installing(stage) => (format!("{stage}…"), "Remove"),
-            Status::Removed => ("Disabled".into(), "Reinstall"),
-            Status::Failed(_) => ("Installation failed".into(), "Retry"),
+            Status::Ready(tools) => (format!("Version {}", tools.version), Some("Remove")),
+            Status::Checking => ("Checking…".into(), Some("Remove")),
+            Status::Installing(stage) => (format!("{stage}…"), Some("Remove")),
+            Status::Removed => ("Disabled".into(), Some("Reinstall")),
+            Status::Failed(_) => ("Installation failed".into(), Some("Retry")),
         };
         let selector = move |s: &str| {
             if adapter == crate::lsp::LanguageAdapter::TypeScript {
@@ -755,28 +754,34 @@ impl Viewer {
             install.status,
             Status::Ready(_) | Status::Checking | Status::Installing(_)
         );
-        let header = row().w_full().gap_2().child(details).child(
-            button(
-                ("manage-server", adapter as usize),
-                action,
-                false,
-                p,
-                cx,
-                move |v, _, cx| {
-                    v.server_notices.dismiss(adapter, cx);
-                    v.language_servers[&adapter].update(cx, |s, cx| {
-                        if removing {
-                            s.remove(cx)
-                        } else {
-                            s.install(cx)
-                        }
-                    });
-                },
-            )
-            .when(removing, |b| b.text_color(rgb(p.error())))
-            .debug_selector(|| selector("Language server action"))
-            .map(|button| self.scroll_button(button, &self.settings_scroll)),
-        );
+        let header = row()
+            .w_full()
+            .gap_2()
+            .child(details)
+            .when_some(action, |row, action| {
+                row.child(
+                    button(
+                        ("manage-server", adapter as usize),
+                        action,
+                        false,
+                        p,
+                        cx,
+                        move |v, _, cx| {
+                            v.server_notices.dismiss(adapter, cx);
+                            v.language_servers[&adapter].update(cx, |s, cx| {
+                                if removing {
+                                    s.remove(cx)
+                                } else {
+                                    s.install(cx)
+                                }
+                            });
+                        },
+                    )
+                    .when(removing, |b| b.text_color(rgb(p.error())))
+                    .debug_selector(|| selector("Language server action"))
+                    .map(|button| self.scroll_button(button, &self.settings_scroll)),
+                )
+            });
         let error = if let Status::Failed(e) = &install.status {
             Some(e)
         } else {

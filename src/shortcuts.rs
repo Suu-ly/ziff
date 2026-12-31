@@ -429,6 +429,8 @@ impl Viewer {
         // Restore the menu's anchor before traversing the window's tab stops.
         if self.diff_menu.is_some() {
             self.dismiss_diff_menu(w, cx);
+        } else if self.settings_menu.is_some() {
+            self.dismiss_settings_menu(w, cx);
         } else if self
             .picker
             .as_ref()
@@ -451,6 +453,7 @@ impl Viewer {
 
     pub fn open_shortcuts(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_diff_menu(w, cx);
+        self.dismiss_settings_menu(w, cx);
         if let Some(panel) = &self.shortcut_panel {
             if !panel.focus.contains_focused(w, cx) {
                 w.focus(&panel.rows[0]);

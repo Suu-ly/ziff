@@ -23,6 +23,51 @@ pub(super) fn click_count(
 }
 
 #[gpui::test]
+fn titlebar_drags_only_from_the_header_background(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let requests =
+        |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).titlebar.drag_requests);
+    for width in [1220., 650., 380.] {
+        cx.simulate_resize(size(px(width), px(700.)));
+        cx.run_until_parked();
+        let source = cx.debug_bounds("Source").unwrap();
+        let refresh = cx.debug_bounds("Refresh").unwrap();
+        let settings = cx.debug_bounds("Settings").unwrap();
+        let counts = cx.debug_bounds("Line counts").unwrap();
+        for at in [
+            point(source.center().x, source.top() - px(2.)),
+            point(source.left() - px(4.), source.center().y),
+            point(refresh.right() + px(16.), refresh.center().y),
+            point(settings.right() + px(4.), settings.center().y),
+            point(counts.right() + px(4.), counts.center().y),
+        ] {
+            let before = requests(cx);
+            cx.simulate_click(at, Default::default());
+            assert_eq!(requests(cx), before + 1, "width {width}, point {at:?}");
+        }
+        for control in [
+            "Hide file sidebar (⌘B)",
+            "Source",
+            "Source commit",
+            "Target",
+            "Target commit",
+            "Refresh",
+            "Line counts",
+            "Notes",
+            "Settings",
+        ] {
+            let at = cx.debug_bounds(control).expect(control).center();
+            let before = requests(cx);
+            cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
+            assert_eq!(requests(cx), before, "width {width}, control {control}");
+            // Release outside the control to avoid opening its panel or picker.
+            cx.simulate_mouse_up(point(px(2.), px(2.)), MouseButton::Left, Default::default());
+        }
+    }
+}
+
+#[gpui::test]
 fn preview_tabs_promote_in_place_and_close_to_empty_file_view(cx: &mut gpui::TestAppContext) {
     let repo = panels::comparison(4);
     let (_data, view, cx) = open_view(&repo, cx);

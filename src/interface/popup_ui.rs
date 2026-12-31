@@ -369,6 +369,25 @@ impl PanelMask {
     }
 }
 
+// A scrolling highlight can pass through the curved ends of its rectangular clip.
+pub(super) fn paint_panel_highlight(quad: PaintQuad, corners: Corners<Pixels>, w: &mut Window) {
+    let panel = w.content_mask().bounds;
+    if !panel.intersects(&quad.bounds) {
+        return;
+    }
+    if quad.bounds.top() >= panel.top() + corners.top_left.max(corners.top_right)
+        && quad.bounds.bottom() <= panel.bottom() - corners.bottom_left.max(corners.bottom_right)
+    {
+        w.paint_quad(quad);
+        return;
+    }
+    for bounds in PanelMask::new(panel, corners, w.scale_factor()).rows {
+        if bounds.intersects(&quad.bounds) {
+            w.with_content_mask(Some(ContentMask { bounds }), |w| w.paint_quad(quad.clone()));
+        }
+    }
+}
+
 // GPUI multiplies each draw's alpha separately. Paint the scrim and shadow
 // outside the translucent panel, using the same geometry as its background.
 struct Backdrop {

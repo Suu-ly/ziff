@@ -58,6 +58,7 @@ impl Viewer {
         let info_color = if self.counts_open { p.accent } else { p.dim };
         let anchor = self.counts_anchor.clone();
         let button = control("line-counts", self.counts_open, p)
+            .occlude()
             .track_focus(&self.counts_focus)
             .debug_selector(|| "Line counts".into())
             .h(dp(ICON_BUTTON_SIZE))

@@ -21,6 +21,8 @@ mod revisions;
 mod server_notices;
 mod workspace;
 use crate::integration::{Integration, ReviewHost, ReviewSession};
+use crate::interface::LineNumberWidths;
+use crate::interface::settings_menu::{SettingTrigger, SettingsMenu};
 use crate::search::{Index, Options, Results};
 use crate::{
     annotations::{Anchor, NoteIndex},
@@ -221,6 +223,9 @@ pub struct Viewer {
     pub(crate) server_notices: server_notices::ServerNotices,
     pub(crate) toasts: server_notices::Toasts,
     pub(crate) launcher: crate::launcher::Launcher,
+    pub(crate) editors: Vec<crate::editor::Editor>,
+    pub(crate) discover_editors: fn() -> Vec<crate::editor::Editor>,
+    editor_scan: usize,
     pub(crate) editor_warning: Option<(PathBuf, usize)>,
     pub(crate) editor_confirm_focus: FocusHandle,
     pub(crate) editor_cancel_focus: FocusHandle,
@@ -269,12 +274,10 @@ pub struct Viewer {
     pub panel_slide: Slide,
     pub panel_content: Page,
     pub code_fonts: Vec<&'static str>,
-    pub(crate) font_focus: ChoiceFocus,
-    pub(crate) face_focus: ChoiceFocus,
-    pub(crate) theme_focus: ChoiceFocus,
-    pub(crate) editor_focus: ChoiceFocus,
+    pub(crate) line_number_widths: LineNumberWidths,
+    pub(crate) setting_triggers: [SettingTrigger; 4],
+    pub(crate) settings_menu: Option<SettingsMenu>,
     pub(crate) layout_focus: ChoiceFocus,
-    pub hovered_font: Option<&'static str>,
     pub filter_content_height: Option<Pixels>,
     pub settings_scroll: ScrollHandle,
     pub sidebar_scroll: VirtualListScrollHandle,
@@ -592,6 +595,7 @@ impl Viewer {
             if v.picker.is_none()
                 && v.shortcut_panel.is_none()
                 && v.diff_menu.is_none()
+                && v.settings_menu.is_none()
                 && v.group_dialog.is_none()
             {
                 w.focus(&v.focus);
@@ -601,8 +605,11 @@ impl Viewer {
             if !w.is_window_active() {
                 v.selection_drag = None;
                 v.finish_tab_cycle(cx);
-            } else if v.page == Page::Settings {
-                v.check_launcher(w.window_handle(), crate::launcher::Check::Refresh, cx);
+            } else {
+                v.refresh_editors(cx);
+                if v.page == Page::Settings {
+                    v.check_launcher(w.window_handle(), crate::launcher::Check::Refresh, cx);
+                }
             }
             cx.notify();
         }));
@@ -620,7 +627,6 @@ impl Viewer {
                 }
             }),
         );
-        let font_focus = ChoiceFocus::vertical(code_fonts.len(), cx);
         let system_dark = ThemeMode::from(window.appearance()).is_dark();
         let colors = Palette::with_colors(&state.theme, system_dark, state.interface_colors);
         let group_tabs = cx.new(|cx| FileTabStrip::new(colors, cx));
@@ -665,6 +671,9 @@ impl Viewer {
             server_notices: Default::default(),
             toasts: Default::default(),
             launcher: crate::launcher::Launcher::installed(),
+            editors: Vec::new(),
+            discover_editors: crate::editor::discover,
+            editor_scan: 0,
             editor_warning: None,
             editor_confirm_focus: cx.focus_handle().tab_stop(true),
             editor_cancel_focus: cx.focus_handle().tab_stop(true),
@@ -674,6 +683,7 @@ impl Viewer {
             preparing_file: Default::default(),
             previews: Default::default(),
             layout_slide: Slide::panel(state.split),
+            line_number_widths: LineNumberWidths::new(&state.code_font, cx.text_system()),
             state,
             review: Review::default(),
             files: Default::default(),
@@ -739,15 +749,12 @@ impl Viewer {
             panel_slide: Slide::panel(false),
             panel_content: Page::Notes,
             code_fonts,
-            font_focus,
-            face_focus: ChoiceFocus::vertical(crate::fonts::InterfaceFont::ALL.len(), cx),
-            theme_focus: ChoiceFocus::vertical(crate::theme::THEMES.len(), cx),
-            editor_focus: ChoiceFocus::vertical(crate::interface::EDITORS.len(), cx),
+            setting_triggers: std::array::from_fn(|_| SettingTrigger::new(cx)),
+            settings_menu: None,
             layout_focus: ChoiceFocus::new(
                 vec![cx.focus_handle(), cx.focus_handle()],
                 Axis::Horizontal,
             ),
-            hovered_font: None,
             filter_content_height: None,
             settings_scroll: ScrollHandle::new(),
             sidebar_scroll: VirtualListScrollHandle::new(),
@@ -861,6 +868,7 @@ impl Viewer {
                 this.toasts.background_error(&warning);
             }
         }
+        this.refresh_editors(cx);
         this.set_theme(window, cx);
         window.focus(&this.focus);
         if !wait_for_cli && !this.state.repo.as_os_str().is_empty() {
@@ -1684,6 +1692,7 @@ impl Viewer {
         }
         self.cancel_definition();
         self.dismiss_diff_menu(w, cx);
+        self.dismiss_settings_menu(w, cx);
         self.commit_swatches();
         if self
             .picker
@@ -2300,11 +2309,6 @@ impl Viewer {
         font: crate::fonts::InterfaceFont,
         cx: &mut Context<Self>,
     ) {
-        self.choices.select_at(
-            self.state.interface_font.label(),
-            font.label(),
-            cx.background_executor().now(),
-        );
         self.state.interface_font = font;
         Theme::global_mut(cx).font_family = font.family().into();
         self.reveal_active_tab(cx);
@@ -2313,9 +2317,8 @@ impl Viewer {
         cx.notify();
     }
     pub fn select_font(&mut self, name: &'static str, cx: &mut Context<Self>) {
-        self.choices
-            .select_at(&self.state.code_font, name, cx.background_executor().now());
         self.state.code_font = name.into();
+        self.line_number_widths = LineNumberWidths::new(name, cx.text_system());
         gpui_component::Theme::global_mut(cx).mono_font_family = name.into();
         self.reveal_active_tab(cx);
         self.rebuild();
@@ -2373,9 +2376,12 @@ impl Viewer {
         if !matches!(self.page, Page::Settings | Page::Notes) {
             self.return_focus = w.focused(cx);
         }
-        self.hovered_font = None;
+        self.clear_settings_menu(cx);
         self.server_notices.reveal = None;
         if page == Page::Settings {
+            self.refresh_editors(cx);
+            self.language_servers[&crate::lsp::LanguageAdapter::Swift]
+                .update(cx, |s, cx| s.on_settings_open(cx));
             self.check_launcher(w.window_handle(), crate::launcher::Check::Refresh, cx);
         }
         if page == Page::Settings
@@ -2395,7 +2401,7 @@ impl Viewer {
         cx.notify();
     }
     pub fn close_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.hovered_font = None;
+        self.clear_settings_menu(cx);
         self.server_notices.reveal = None;
         self.page = Page::Review;
         self.commit_swatches();
@@ -2787,6 +2793,9 @@ impl Viewer {
         target: crate::editor::EditorTarget,
         cx: &mut Context<Self>,
     ) {
+        if self.editors.is_empty() {
+            return;
+        }
         self.editor_request += 1;
         self.editor_warning = None;
         let id = self.editor_request;
@@ -2795,7 +2804,7 @@ impl Viewer {
         cx.spawn(async move |this, cx| {
             let result = pending.await;
             let _ = this.update(cx, |v, cx| {
-                if id != v.editor_request {
+                if id != v.editor_request || v.editors.is_empty() {
                     return;
                 }
                 match result {
@@ -2819,24 +2828,60 @@ impl Viewer {
         }
     }
 
+    pub(crate) fn active_editor(&self) -> Option<&crate::editor::Editor> {
+        crate::editor::preferred(&self.editors, &self.state.editor)
+    }
+
+    fn refresh_editors(&mut self, cx: &mut Context<Self>) {
+        self.scan_editors(None, cx);
+    }
+
     fn open_path(&mut self, path: PathBuf, line: usize, cx: &mut Context<Self>) {
-        let label = self.state.editor.clone();
+        self.scan_editors(Some((path, line)), cx);
+    }
+
+    fn scan_editors(&mut self, target: Option<(PathBuf, usize)>, cx: &mut Context<Self>) {
+        self.editor_scan += 1;
+        let scan = self.editor_scan;
         let request = self.editor_request;
-        let file = crate::editor::OpenFile {
-            editor: label.clone(),
-            path: path.clone(),
-            line,
-        };
-        let pending = cx.background_spawn(async move { crate::editor::open(file) });
+        let saved = self.state.editor.clone();
+        let window = self.window;
+        let discover = self.discover_editors;
+        let work = cx.background_spawn(async move {
+            let editors = discover();
+            let opened = target.map(|(path, line)| {
+                let editor = crate::editor::preferred(&editors, &saved)
+                    .ok_or_else(|| anyhow::anyhow!("No supported editors found"))?;
+                editor.open(&path, line)?;
+                Ok::<_, anyhow::Error>((editor.name, path))
+            });
+            (editors, opened)
+        });
         cx.spawn(async move |this, cx| {
-            let result = pending.await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    _ if request != this.editor_request => return,
-                    Ok(()) => this.path_success(format!("Opened in {label}"), path, cx),
-                    Err(e) => this.action_error(format!("Open in {label}: {e:#}"), cx),
-                }
-                cx.notify();
+            let (editors, opened) = work.await;
+            let _ = window.update(cx, |_, w, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    if scan == v.editor_scan && v.editors != editors {
+                        v.editors = editors;
+                        v.dismiss_diff_menu(w, cx);
+                        v.dismiss_editor_choices(w, cx);
+                        if v.editors.is_empty() {
+                            v.editor_warning = None;
+                        }
+                        cx.notify();
+                    }
+                    if request == v.editor_request
+                        && let Some(result) = opened
+                    {
+                        match result {
+                            Ok((label, path)) => {
+                                v.path_success(format!("Opened in {label}"), path, cx)
+                            }
+                            Err(e) => v.action_error(format!("{e:#}"), cx),
+                        }
+                        cx.notify();
+                    }
+                });
             });
         })
         .detach();

@@ -1,5 +1,5 @@
 //! The transparent AppKit title bar overlaps GPUI's header controls. Opt in to
-//! native dragging only after GPUI hit-tests a press on the empty spacer.
+//! native dragging only after GPUI hit-tests a press on the header background.
 use block2::RcBlock;
 use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventType, NSView, NSWindowButton};
@@ -70,10 +70,16 @@ pub(crate) fn align_buttons(w: &gpui::Window, center_y: gpui::Pixels) {
 #[derive(Default)]
 pub struct Titlebar {
     monitor: Option<Retained<AnyObject>>,
+    #[cfg(test)]
+    pub(crate) drag_requests: usize,
 }
 
 impl Titlebar {
-    pub fn drag_spacer(&mut self) {
+    pub fn start_drag(&mut self) {
+        #[cfg(test)]
+        {
+            self.drag_requests += 1;
+        }
         let Some(main) = MainThreadMarker::new() else {
             return;
         };

@@ -3,6 +3,7 @@ use crate::git::{self, File, Review};
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::OsString,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -13,10 +14,91 @@ pub enum Destination {
     ConfirmLocal(PathBuf),
 }
 
-pub struct OpenFile {
-    pub editor: String,
-    pub path: PathBuf,
-    pub line: usize,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Editor {
+    pub name: &'static str,
+    pub icon: &'static str,
+    launcher: PathBuf,
+}
+
+struct Application {
+    name: &'static str,
+    icon: &'static str,
+    bundle: &'static str,
+    commands: &'static [&'static str],
+}
+
+const SUPPORTED: &[Application] = &[
+    Application {
+        name: "Cursor",
+        icon: "editors/cursor.svg",
+        bundle: "Cursor",
+        commands: &["cursor"],
+    },
+    Application {
+        name: "VS Code",
+        icon: "editors/vscode.svg",
+        bundle: "Visual Studio Code",
+        commands: &["code"],
+    },
+    Application {
+        name: "Antigravity",
+        icon: "editors/antigravity.svg",
+        bundle: "Antigravity IDE",
+        commands: &["antigravity-ide", "antigravity", "agy"],
+    },
+];
+
+pub(crate) fn discover() -> Vec<Editor> {
+    if cfg!(test) {
+        // Simulated windows must never launch applications on the test machine.
+        return SUPPORTED
+            .iter()
+            .map(|app| Editor {
+                name: app.name,
+                icon: app.icon,
+                launcher: Path::new("/dev/null").join(app.commands[0]),
+            })
+            .collect();
+    }
+    let mut roots = vec![PathBuf::from("/Applications")];
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join("Applications"));
+    }
+    let path = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default();
+    find_editors(&roots, &path)
+}
+
+fn find_editors(roots: &[PathBuf], path: &[PathBuf]) -> Vec<Editor> {
+    SUPPORTED
+        .iter()
+        .filter_map(|app| {
+            let bundled = roots
+                .iter()
+                .map(|root| root.join(format!("{}.app/Contents/Resources/app/bin", app.bundle)));
+            let launcher = bundled
+                .chain(path.iter().cloned())
+                .flat_map(|dir| app.commands.iter().map(move |bin| dir.join(bin)))
+                .find(|file| {
+                    file.metadata()
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                })?;
+            Some(Editor {
+                name: app.name,
+                icon: app.icon,
+                launcher,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn preferred<'a>(available: &'a [Editor], saved: &str) -> Option<&'a Editor> {
+    available
+        .iter()
+        .find(|e| e.name == saved)
+        .or_else(|| available.first())
 }
 
 pub struct EditorTarget {
@@ -128,38 +210,17 @@ impl EditorTarget {
         Ok(loc)
     }
 }
-pub fn open(file: OpenFile) -> Result<()> {
-    ensure!(
-        file.path.is_file(),
-        "Couldn’t open {}. No local copy was found.",
-        file.path.display()
-    );
-    let editor = file.editor.as_str();
-    let (app, binaries): (&str, &[&str]) = match editor {
-        "Cursor" => ("Cursor", &["cursor"]),
-        "VS Code" => ("Visual Studio Code", &["code"]),
-        "Antigravity" => (
-            "Antigravity IDE",
-            &["antigravity-ide", "antigravity", "agy"],
-        ),
-        _ => anyhow::bail!("Unknown editor {editor}"),
-    };
-    let mut roots = vec![PathBuf::from("/Applications")];
-    if let Some(home) = std::env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join("Applications"));
+impl Editor {
+    pub fn open(&self, path: &Path, line: usize) -> Result<()> {
+        ensure!(
+            path.is_file(),
+            "Couldn’t open {}. No local copy was found.",
+            path.display()
+        );
+        let mut location = path.as_os_str().to_owned();
+        location.push(format!(":{line}"));
+        launch_at(&self.launcher, location).with_context(|| format!("Open with {}", self.name))
     }
-    let cmd = roots
-        .iter()
-        .flat_map(|root| {
-            binaries
-                .iter()
-                .map(move |bin| root.join(format!("{app}.app/Contents/Resources/app/bin/{bin}")))
-        })
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from(binaries[0]));
-    let mut location = file.path.into_os_string();
-    location.push(format!(":{}", file.line));
-    launch_at(&cmd, location).with_context(|| format!("Open with {editor}"))
 }
 
 #[cfg(test)]
@@ -180,4 +241,53 @@ fn launch_at(launcher: &Path, location: OsString) -> Result<()> {
         String::from_utf8_lossy(&out.stderr).trim()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn launcher(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn executable_launchers_follow_bundle_precedence_and_preserve_the_fallback_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = [
+            tmp.path().join("Applications"),
+            tmp.path().join("home/Applications"),
+        ];
+        let path = [tmp.path().join("bin")];
+        let bundle = roots[1].join("Visual Studio Code.app/Contents/Resources/app/bin/code");
+        let cursor = path[0].join("cursor");
+        fs::create_dir_all(path[0].join("agy")).unwrap();
+        fs::write(&cursor, "not executable").unwrap();
+        assert!(preferred(&find_editors(&roots, &path), "Cursor").is_none());
+        launcher(&bundle);
+        launcher(&path[0].join("code"));
+        launcher(&path[0].join("antigravity"));
+        let available = find_editors(&roots, &path);
+        assert_eq!(
+            available.iter().map(|e| e.name).collect::<Vec<_>>(),
+            ["VS Code", "Antigravity"]
+        );
+        let fallback = preferred(&available, "Cursor").unwrap();
+        assert_eq!(fallback.launcher, bundle);
+        assert!(!bundle.with_extension("args").exists());
+        let source = tmp.path().join("Review Page.tsx");
+        fs::write(&source, "text").unwrap();
+        fallback.open(&source, 17).unwrap();
+        assert_eq!(
+            fs::read_to_string(bundle.with_extension("args")).unwrap(),
+            format!("--reuse-window\n--goto\n{}:17\n", source.display())
+        );
+        launcher(&cursor);
+        let restored = find_editors(&roots, &path);
+        assert_eq!(preferred(&restored, "Cursor").unwrap().launcher, cursor);
+        assert_eq!(preferred(&restored, "VS Code").unwrap().launcher, bundle);
+    }
 }

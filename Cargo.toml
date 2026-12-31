@@ -1,6 +1,6 @@
 [package]
 name = "ziff"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2024"
 publish = false
 
@@ -10,6 +10,7 @@ test-support = ["gpui/test-support"]
 [dependencies]
 resvg = { version = "=0.45.1", default-features = false }
 image = { version = "=0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+itoa = "1"
 url = "2"
 sha2 = "0.10"
 async-channel = "2"

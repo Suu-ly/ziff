@@ -127,6 +127,7 @@ impl Document {
             paired: vec![],
             gaps: vec![],
             compact: None,
+            max_line_number: block.rows.len(),
             lines: (0..block.rows.len())
                 .map(|i| Line {
                     text: git::LineText::slice(block.text.clone(), block.range(i)),

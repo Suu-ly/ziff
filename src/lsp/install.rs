@@ -44,6 +44,7 @@ pub struct Installation {
     pub cleanup_error: Option<String>,
     pub(crate) installed_before: bool,
     fetch: fn(&str, &Path) -> Result<()>,
+    discover: fn(Adapter) -> Option<Tools>,
     generation: u64,
     missing_announced: bool,
     waiting: Vec<async_channel::Sender<Tools>>,
@@ -68,6 +69,11 @@ impl Installation {
             adapter,
             status,
             fetch: download,
+            discover: if cfg!(test) {
+                |_| None
+            } else {
+                packages::discover
+            },
             installed_before: history.as_ref().copied().unwrap_or(true),
             cleanup_error: history
                 .err()
@@ -96,17 +102,24 @@ impl Installation {
             self.install(cx);
             return;
         }
+        self.check_system(cx);
+    }
+
+    pub(crate) fn on_settings_open(&mut self, cx: &mut Context<Self>) {
+        if self.adapter == Adapter::Swift
+            && matches!(self.status, Status::Available | Status::Missing)
+        {
+            self.check_system(cx);
+        }
+    }
+
+    fn check_system(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
         let adapter = self.adapter;
         self.status = Status::Checking;
-        let check = cx.background_spawn(async move {
-            if cfg!(test) {
-                None
-            } else {
-                packages::discover(adapter)
-            }
-        });
+        let discover = self.discover;
+        let check = cx.background_spawn(async move { discover(adapter) });
         cx.spawn(async move |entity, cx| {
             let tools = check.await;
             let _ = entity.update(cx, |s, cx| {
@@ -159,6 +172,17 @@ impl Installation {
             self.status,
             Status::Ready(_) | Status::Checking | Status::Installing(_)
         ) {
+            return;
+        }
+        if self.adapter == Adapter::Swift {
+            self.cleanup_error = clear_disabled(&self.root, self.adapter)
+                .err()
+                .map(|e| e.to_string());
+            if self.cleanup_error.is_some() {
+                cx.notify();
+            } else {
+                self.check_system(cx);
+            }
             return;
         }
         self.generation += 1;
@@ -341,11 +365,16 @@ fn publish(stage: Prepared, root: &Path, adapter: Adapter) -> Result<Tools> {
             Tools::at(adapter, binary, adapter.version().into(), true)
         }
     };
+    clear_disabled(root, adapter)?;
+    Ok(tools)
+}
+
+fn clear_disabled(root: &Path, adapter: Adapter) -> Result<()> {
     match fs::remove_file(marker(root, adapter)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    Ok(tools)
+    Ok(())
 }
 #[cfg(not(test))]
 fn download(url: &str, archive: &Path) -> Result<()> {
@@ -545,6 +574,61 @@ mod tests {
             assert!(matches!(rust.read(cx).status, Status::Available));
         });
         assert_eq!(fs::read(server).unwrap(), b"system tool");
+    }
+
+    #[gpui::test]
+    fn settings_retries_missing_swift_and_respects_disable(cx: &mut gpui::TestAppContext) {
+        let data = tempfile::tempdir().unwrap();
+        let server = cx.update(|cx| Installation::shared(data.path(), Adapter::Swift, cx));
+        cx.update(|cx| {
+            server.update(cx, |s, cx| {
+                s.on_settings_open(cx);
+                s.on_settings_open(cx);
+                assert!(matches!(s.status, Status::Checking));
+                assert_eq!(s.generation, 1);
+            })
+        });
+        cx.run_until_parked();
+        let waiting = cx.update(|cx| {
+            server.update(cx, |s, cx| {
+                assert!(matches!(s.status, Status::Missing));
+                assert!(!s.root.exists());
+                s.discover = |adapter| {
+                    Some(Tools::at(
+                        adapter,
+                        "sourcekit-lsp".into(),
+                        "Swift".into(),
+                        false,
+                    ))
+                };
+                s.on_settings_open(cx);
+                s.ready(cx).unwrap()
+            })
+        });
+        cx.run_until_parked();
+        assert!(!waiting.try_recv().unwrap().managed);
+        cx.update(|cx| {
+            server.update(cx, |s, cx| {
+                assert!(matches!(s.status, Status::Ready(_)));
+                s.on_settings_open(cx);
+                assert_eq!(s.generation, 2);
+                assert!(!s.root.exists());
+                s.remove(cx);
+                s.on_settings_open(cx);
+                assert!(matches!(s.status, Status::Removed));
+                assert!(s.ready(cx).is_none());
+                assert!(marker(&s.root, s.adapter).exists());
+                s.install(cx);
+                assert!(matches!(s.status, Status::Checking));
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let s = server.read(cx);
+            assert!(matches!(s.status, Status::Ready(_)));
+            assert!(!marker(&s.root, s.adapter).exists());
+            assert!(!install_record(&s.root, s.adapter).exists());
+        });
     }
 
     #[gpui::test]

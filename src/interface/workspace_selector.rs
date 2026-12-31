@@ -21,8 +21,8 @@ const LAYOUT: Selector = Selector {
     height: BUTTON_HEIGHT,
 };
 
-// Only the moving frame needs a second pass. Measure the real controls so the
-// two inks share the same glyph origins at every zoom and interface font.
+// During a slide, measure the real controls but let the canvas paint both
+// inks. Painting accent over normal text would darken antialiased edges.
 #[derive(Default)]
 struct SlidingIndicator {
     progress: f32,
@@ -57,6 +57,7 @@ impl Selector {
         let indicator = indicator.clone();
         let layout = label.layout().clone();
         content
+            .invisible()
             .child(label)
             .on_children_prepainted(move |children, _, _| {
                 // Window::line_height rounds to whole pixels. The text element keeps
@@ -261,51 +262,97 @@ impl SlidingIndicator {
             } = content.get();
             // Allow for glyph overhang beyond the text's advance width.
             let text_bounds = label.dilate(px(1.));
-            if icon.intersects(&bounds) {
-                let path = symbol.path_at(selector.icon_size);
-                reveal(icon, &masks, w, |w| {
+            let path = symbol.path_at(selector.icon_size);
+            paint_regions(icon, &masks, |region, selected| {
+                let color = if selected { p.accent } else { p.dim };
+                w.with_content_mask(Some(ContentMask { bounds: region }), |w| {
                     let _ = w.paint_svg(
                         icon,
                         path.clone(),
                         Default::default(),
-                        rgb(p.accent).into(),
+                        rgb(color).into(),
                         cx,
                     );
                 });
-            }
-            if text_bounds.intersects(&bounds) {
-                let mut run = style.to_run(name.len());
-                run.color = rgb(ink).into();
-                let line = w
-                    .text_system()
-                    .shape_line(name.into(), font_size, &[run], None);
-                reveal(text_bounds, &masks, w, |w| {
+            });
+            let mut lines = [None, None];
+            paint_regions(text_bounds, &masks, |region, selected| {
+                let line = lines[usize::from(selected)].get_or_insert_with(|| {
+                    let mut run = style.to_run(name.len());
+                    run.color = rgb(if selected { ink } else { p.text }).into();
+                    w.text_system()
+                        .shape_line(name.into(), font_size, &[run], None)
+                });
+                w.with_content_mask(Some(ContentMask { bounds: region }), |w| {
                     let _ = line.paint(label.origin, line_height, w, cx);
                 });
-            }
+            });
         }
     }
 }
 
-fn reveal(
+// Partition content into disjoint rectangles. Only split a run into strips
+// when a curved edge crosses it. The gaps also cover any glyph overhang.
+fn paint_regions(
     content: Bounds<Pixels>,
     masks: &[Bounds<Pixels>],
-    w: &mut Window,
-    mut paint: impl FnMut(&mut Window),
+    mut paint: impl FnMut(Bounds<Pixels>, bool),
 ) {
-    // Only split a glyph run into strips while a curved edge crosses it.
-    let rows = masks
-        .iter()
-        .filter(|m| m.bottom() > content.top() && m.top() < content.bottom());
-    if rows
-        .clone()
-        .all(|m| m.left() <= content.left() && content.right() <= m.right())
+    let rows = masks.iter().filter(|m| m.intersects(&content));
+    let Some(first) = rows.clone().next() else {
+        paint(content, false);
+        return;
+    };
+    if first.top() <= content.top()
+        && rows
+            .clone()
+            .next_back()
+            .is_some_and(|last| last.bottom() >= content.bottom())
+        && rows
+            .clone()
+            .all(|m| m.left() <= content.left() && content.right() <= m.right())
     {
-        paint(w);
+        paint(content, true);
         return;
     }
-    for &bounds in rows.filter(|m| m.intersects(&content)) {
-        w.with_content_mask(Some(ContentMask { bounds }), &mut paint);
+    let mut top = content.top();
+    for mask in rows {
+        let inside = content.intersect(mask);
+        if top < inside.top() {
+            paint(
+                Bounds::from_corners(
+                    point(content.left(), top),
+                    point(content.right(), inside.top()),
+                ),
+                false,
+            );
+        }
+        if content.left() < inside.left() {
+            paint(
+                Bounds::from_corners(
+                    point(content.left(), inside.top()),
+                    point(inside.left(), inside.bottom()),
+                ),
+                false,
+            );
+        }
+        paint(inside, true);
+        if inside.right() < content.right() {
+            paint(
+                Bounds::from_corners(
+                    point(inside.right(), inside.top()),
+                    point(content.right(), inside.bottom()),
+                ),
+                false,
+            );
+        }
+        top = inside.bottom();
+    }
+    if top < content.bottom() {
+        paint(
+            Bounds::from_corners(point(content.left(), top), content.bottom_right()),
+            false,
+        );
     }
 }
 
@@ -313,7 +360,7 @@ fn reveal(
 mod tests {
     use super::{
         LAYOUT, SlidingIndicator, Typography, TypographyExt, WORKSPACE, indicator_bounds,
-        pill_masks,
+        paint_regions, pill_masks,
     };
     use gpui::{AvailableSpace, Bounds, point, px, size};
     use std::{cell::Cell, rc::Rc};
@@ -367,6 +414,11 @@ mod tests {
             for height in [18., 24., 33., 48.] {
                 let pill = Bounds::new(point(px(8.25), px(5.)), size(px(65.), px(height)));
                 let masks = pill_masks(pill, scale);
+                let mut regions = vec![];
+                let content = Bounds::new(point(px(0.), px(4.)), size(px(80.), px(height + 2.)));
+                paint_regions(content, &masks, |region, selected| {
+                    regions.push((region, selected))
+                });
                 let radius = pill.size.height / 2.;
                 for y in 0..(height * scale) as i32 {
                     for x in 0..(80. * scale) as i32 {
@@ -377,6 +429,9 @@ mod tests {
                         let center = sample.x.clamp(pill.left() + radius, pill.right() - radius);
                         let distance = f32::from(sample.x - center)
                             .hypot(f32::from(sample.y - pill.center().y));
+                        let mut painted = regions.iter().filter(|(rect, _)| rect.contains(&sample));
+                        assert_eq!(painted.next().unwrap().1, distance < f32::from(radius));
+                        assert!(painted.next().is_none());
                         let count = masks.iter().filter(|mask| mask.contains(&sample)).count();
                         assert_eq!(
                             count,

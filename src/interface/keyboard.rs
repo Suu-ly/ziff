@@ -40,13 +40,6 @@ impl ChoiceFocus {
         Self { handles, axis }
     }
 
-    pub(crate) fn vertical(count: usize, cx: &App) -> Self {
-        Self::new(
-            (0..count).map(|_| cx.focus_handle()).collect(),
-            Axis::Vertical,
-        )
-    }
-
     pub(super) fn bind<'a>(
         &'a self,
         w: &Window,

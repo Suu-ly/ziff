@@ -746,6 +746,7 @@ fn folder_line_counts_follow_review_filters_and_note_reveals() {
         removed,
         binary: false,
         lines: vec![],
+        max_line_number: 0,
         gaps: vec![],
         compact: None,
         paired: vec![],
@@ -2150,7 +2151,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         cx.debug_bounds("Change").unwrap(),
     );
     let servers = cx.debug_bounds("Language server group-kotlin-lsp").unwrap();
-    assert!(servers.bottom() < cx.debug_bounds("Google Sans").unwrap().top());
+    assert!(servers.bottom() < cx.debug_bounds("Interface font").unwrap().top());
     for name in [
         "macOS System",
         "JetBrains Mono",
@@ -2163,7 +2164,13 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
         "Cycle tabs in recently viewed order",
         "Accent color Choose a swatch",
     ] {
-        let target = cx.debug_bounds(name).unwrap();
+        let trigger = match name {
+            "macOS System" => "Interface font",
+            "JetBrains Mono" => "Code font",
+            "Monokai" => "Code theme",
+            _ => name,
+        };
+        let target = cx.debug_bounds(trigger).unwrap();
         let options = cx.debug_bounds("Settings options").unwrap();
         cx.update(|_, cx| {
             view.update(cx, |v, cx| {
@@ -2199,13 +2206,31 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
             });
             cx.run_until_parked();
         }
+        if trigger != name {
+            click(cx, trigger);
+            let menu = cx.debug_bounds("Settings dropdown").unwrap();
+            let row = cx.debug_bounds(trigger).unwrap();
+            assert!((menu.size.width - row.size.width * 0.97).abs() <= px(1.));
+            assert!((menu.center().x - row.center().x).abs() <= px(1.));
+            advance_animation(cx, 150);
+            let menu = cx.debug_bounds("Settings dropdown").unwrap();
+            assert_eq!((menu.left(), menu.right()), (row.left(), row.right()));
+            if trigger != "Code theme" {
+                let options = cx.debug_bounds("Settings choices").unwrap();
+                assert_eq!(
+                    cx.debug_bounds("Font preview").unwrap().bottom() + px(2.),
+                    options.top()
+                );
+            }
+        }
         if name == "JetBrains Mono" {
             let sample = cx.debug_bounds("Font preview").unwrap();
             assert!(sample.size.height >= px(18. * crate::syntax::FONT_SAMPLE.len() as f32 + 16.));
             let bounds = cx.debug_bounds(name).unwrap();
             cx.simulate_mouse_move(bounds.center(), None, Default::default());
             cx.run_until_parked();
-            assert_eq!(cx.update(|_, cx| view.read(cx).hovered_font), Some(name));
+            assert!(cx.debug_bounds("Preview JetBrains Mono").is_some());
+            assert_eq!(cx.debug_bounds("Font preview").unwrap(), sample);
             assert_ne!(
                 cx.update(|_, cx| view.read(cx).state.code_font.clone()),
                 name
@@ -2701,6 +2726,19 @@ fn wrapped_rows_and_adaptive_workspace(cx: &mut gpui::TestAppContext) {
             cx.update(|_, cx| view.read(cx).scroll.logical_scroll_top().item_ix),
             top
         );
+        let trigger = cx.debug_bounds("Open files in").unwrap();
+        let options = cx.debug_bounds("Settings options").unwrap();
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                let scroll = &v.settings_scroll;
+                let delta = options.center().y - trigger.center().y;
+                scroll.set_offset(scroll.offset() + point(px(0.), delta));
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        click(cx, "Open files in");
+        advance_animation(cx, 150);
         click(cx, "Antigravity");
         assert_eq!(State::load(data.path()).unwrap().editor, "Antigravity");
         cx.dispatch_action(crate::viewer::DismissPanel);
@@ -2946,6 +2984,7 @@ fn annotation_ranges_and_fuzzy_paths() {
         removed: 0,
         binary: false,
         lines: vec![],
+        max_line_number: 0,
         gaps: vec![],
         compact: None,
         paired: vec![],
@@ -4445,7 +4484,14 @@ fn folded_context_and_persisted_annotation(cx: &mut gpui::TestAppContext) {
         .iter()
         .map(|l| l.text.as_str())
         .collect();
-    assert!("*&01lLtgafio@".chars().all(|ch| snippet.contains(ch)));
+    assert_eq!(crate::syntax::FONT_SAMPLE.len(), 8);
+    assert!(
+        crate::syntax::FONT_SAMPLE
+            .iter()
+            .all(|line| line.text.len() <= 28)
+    );
+    assert!(snippet.contains("O0Il1") && snippet.contains(r#"@{login} | {pct >= 100"#));
+    assert!(snippet.contains(r#"? "Done!" : `${pct}%`}"#));
 
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {

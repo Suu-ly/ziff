@@ -137,7 +137,15 @@ impl Viewer {
                 w.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                     if phase.capture() && event.button == MouseButton::Left {
                         let _ = view.update(cx, |v, cx| {
-                            if v.selection_drag.take().is_some() {
+                            if let Some(gesture) = v.selection_drag.take() {
+                                // Resolve once on release. Empty clicks use the glyph
+                                // under the pointer rather than the nearest caret.
+                                if document.current(v)
+                                    && gesture.unit != SelectionUnit::Line
+                                    && v.selection.is_some_and(|(a, b)| a != b)
+                                {
+                                    v.highlight_selection(cx);
+                                }
                                 cx.notify();
                             }
                         });

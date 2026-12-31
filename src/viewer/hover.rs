@@ -9,6 +9,10 @@ const SCROLL_DELAY: Duration = Duration::from_millis(150);
 pub(super) const WARM_DELAY: Duration = Duration::from_millis(300);
 pub(super) const HOVER_DELAY: Duration = Duration::from_millis(75);
 
+fn identifier(c: char) -> bool {
+    c == '$' || unicode_ident::is_xid_continue(c)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct CodeWord {
     document: DocumentTarget,
@@ -371,6 +375,24 @@ impl Viewer {
         layout: &TextLayout,
         point: Point<Pixels>,
     ) -> Option<CodeWord> {
+        let byte = layout.index_for_position(point).ok()?;
+        self.code_word_at_byte(document, Pos { byte, ..pos })
+    }
+
+    pub(super) fn selected_code_word(&self, document: DocumentTarget) -> Option<CodeWord> {
+        let (a, b) = self.selection?;
+        if a.file != b.file || a.side != b.side || a.line != b.line || a == b {
+            return None;
+        }
+        let (start, end) = if a.byte < b.byte { (a, b) } else { (b, a) };
+        let line = document.line(self, start)?;
+        if !line.text.get(start.byte..end.byte)?.chars().all(identifier) {
+            return None;
+        }
+        self.code_word_at_byte(document, start)
+    }
+
+    fn code_word_at_byte(&self, document: DocumentTarget, pos: Pos) -> Option<CodeWord> {
         let f = document.file(self, pos.file)?;
         let path = if pos.side == Side::Base {
             &f.before
@@ -380,9 +402,7 @@ impl Viewer {
         let (adapter, _) = LanguageAdapter::detect(path)?;
         let line = f.lines.get(pos.line)?;
         pos.side.number(line)?;
-        let byte = layout.index_for_position(point).ok()?;
-        let byte = line.text.floor_char_boundary(byte.min(line.text.len()));
-        let identifier = |c: char| c == '$' || unicode_ident::is_xid_continue(c);
+        let byte = line.text.floor_char_boundary(pos.byte.min(line.text.len()));
         if !line.text[byte..].chars().next().is_some_and(identifier) {
             return None;
         }
@@ -439,7 +459,6 @@ impl Viewer {
         };
         let line = f.lines.get(pos.line)?;
         let line_number = pos.side.number(line)?;
-        let identifier = |c: char| c == '$' || unicode_ident::is_xid_continue(c);
         let start_utf16 = line.text.get(..start)?.encode_utf16().count();
         let token = line.text.get(start..)?;
         let length = token

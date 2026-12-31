@@ -99,6 +99,8 @@ pub struct File {
     pub removed: usize,
     pub binary: bool,
     pub lines: Vec<Line>,
+    /// Largest line number on either side, including folded context.
+    pub max_line_number: usize,
     pub gaps: Vec<ContextGap>,
     pub compact: Option<crate::whitespace::WhitespaceDiff>,
     pub paired: Vec<(Option<usize>, Option<usize>)>,
@@ -837,6 +839,7 @@ fn comparison_files(
             removed: 0,
             binary: false,
             lines: vec![],
+            max_line_number: 0,
             gaps: vec![],
             compact: None,
             paired: vec![],
@@ -948,31 +951,43 @@ fn load_unchanged_blob(
             base_tokens: None,
         })
         .collect();
+    file.max_line_number = file.lines.len();
     Ok(())
 }
-fn hunk_coordinates(field: Option<&str>, sign: char) -> Result<(usize, usize)> {
+
+fn hunk_range(field: Option<&str>, sign: char) -> Result<Range<usize>> {
     let field = field
         .and_then(|s| s.strip_prefix(sign))
         .context("Invalid Git hunk")?;
     let (start, len) = field.split_once(',').unwrap_or((field, "1"));
-    Ok((start.parse()?, len.parse()?))
+    let start = start.parse::<usize>()?;
+    let end = start
+        .checked_add(len.parse()?)
+        .context("Git hunk range overflow")?;
+    Ok(start..end)
 }
 
 fn parse_patch(file: &mut File, patch: &str) -> Result<()> {
-    let (mut old, mut new) = (0, 0);
+    let mut old_lines = 0..0;
+    let mut new_lines = 0..0;
     let mut active = false;
-    let mut remaining = (0usize, 0usize);
     for line in patch.lines() {
         if line.starts_with("@@ ") {
             let mut fields = line.split_whitespace().skip(1);
             ensure!(
-                remaining == (0, 0),
+                old_lines.is_empty() && new_lines.is_empty(),
                 "Incomplete Git hunk in {}",
                 file.path.display()
             );
-            (old, remaining.0) = hunk_coordinates(fields.next(), '-')?;
-            (new, remaining.1) = hunk_coordinates(fields.next(), '+')?;
+            old_lines = hunk_range(fields.next(), '-')?;
+            new_lines = hunk_range(fields.next(), '+')?;
             ensure!(fields.next() == Some("@@"), "Invalid Git hunk");
+            // An empty range names an insertion point, not a displayed line.
+            for range in [&old_lines, &new_lines] {
+                if !range.is_empty() {
+                    file.max_line_number = file.max_line_number.max(range.end - 1);
+                }
+            }
             active = true;
             if !file.whole() {
                 file.lines.push(Line {
@@ -991,10 +1006,12 @@ fn parse_patch(file: &mut File, patch: &str) -> Result<()> {
         if !active {
             continue;
         }
-        let kind = match line.as_bytes().first() {
-            Some(b'+') => Kind::Add,
-            Some(b'-') => Kind::Delete,
-            Some(b' ') => Kind::Context,
+        let mut base = || old_lines.next().context("Extra base line in Git hunk");
+        let mut source = || new_lines.next().context("Extra source line in Git hunk");
+        let (kind, old, new) = match line.as_bytes().first() {
+            Some(b'+') => (Kind::Add, None, Some(source()?)),
+            Some(b'-') => (Kind::Delete, Some(base()?), None),
+            Some(b' ') => (Kind::Context, Some(base()?), Some(source()?)),
             Some(b'\\') => {
                 // Git marks the preceding row when that revision lacks a final LF.
                 if let Some(previous) = file.lines.last_mut() {
@@ -1005,31 +1022,19 @@ fn parse_patch(file: &mut File, patch: &str) -> Result<()> {
             None => continue,
             _ => bail!("Unexpected Git hunk line"),
         };
-        let a = (kind != Kind::Add).then_some(old);
-        let b = (kind != Kind::Delete).then_some(new);
         file.lines.push(Line {
             kind,
-            old: a,
-            new: b,
+            old,
+            new,
             text: line[1..].into(),
             has_newline: true,
             tokens: vec![],
             #[cfg(test)]
             base_tokens: None,
         });
-        remaining.0 = remaining
-            .0
-            .checked_sub(usize::from(a.is_some()))
-            .context("Extra base line in Git hunk")?;
-        remaining.1 = remaining
-            .1
-            .checked_sub(usize::from(b.is_some()))
-            .context("Extra source line in Git hunk")?;
-        old += usize::from(a.is_some());
-        new += usize::from(b.is_some());
     }
     ensure!(
-        remaining == (0, 0),
+        old_lines.is_empty() && new_lines.is_empty(),
         "Incomplete Git hunk in {}",
         file.path.display()
     );
@@ -1250,6 +1255,36 @@ pub(crate) fn paired_rows<T>(
 
 #[cfg(test)]
 #[test]
+fn largest_line_number_includes_deletions_before_a_shorter_replacement() {
+    let mut file = File::default();
+    parse_patch(&mut file, "@@ -99999,2 +42 @@\n-first\n-last\n+new\n").unwrap();
+    assert_eq!(file.max_line_number, 100_000);
+}
+
+#[cfg(test)]
+#[test]
+fn hunk_ranges_skip_empty_sides_and_preserve_the_largest_line_across_patches() {
+    let mut file = File::default();
+    let patch = "@@ -1 +1 @@\n same\n@@ -999999,0 +99999,2 @@\n+a\n+b\n";
+    parse_patch(&mut file, patch).unwrap();
+    assert_eq!(file.max_line_number, 100_000);
+    assert_eq!(file.lines.last().unwrap().new, Some(100_000));
+
+    // Git can emit two patches for a single file when its type changes.
+    parse_patch(&mut file, "@@ -42 +0,0 @@\n-old\n").unwrap();
+    assert_eq!(file.max_line_number, 100_000);
+    assert_eq!(file.lines.last().unwrap().old, Some(42));
+}
+
+#[cfg(test)]
+#[test]
+fn hunk_range_rejects_overflow() {
+    let field = format!("+{},2", usize::MAX);
+    assert!(hunk_range(Some(&field), '+').is_err());
+}
+
+#[cfg(test)]
+#[test]
 fn incomplete_or_overlong_hunks_are_rejected() {
     for patch in [
         "@@ -1,2 +1,2 @@\n one\n",
@@ -1265,6 +1300,7 @@ fn incomplete_or_overlong_hunks_are_rejected() {
             removed: 0,
             binary: false,
             lines: vec![],
+            max_line_number: 0,
             gaps: vec![],
             compact: None,
             paired: vec![],

@@ -690,7 +690,6 @@ fn code_and_gutters_open_the_renamed_source_at_the_paired_line(cx: &mut gpui::Te
     let expected = (root.join("new.txt").canonicalize().unwrap(), 130);
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
-            v.state.editor = "Test".into();
             let line = v.review.files[0]
                 .lines
                 .iter()
@@ -884,4 +883,64 @@ fn reveal_all_lines_only_expands_the_clicked_file(cx: &mut gpui::TestAppContext)
             3
         );
     });
+}
+
+#[gpui::test]
+fn no_editors_keeps_internal_navigation_and_copying(cx: &mut gpui::TestAppContext) {
+    use crate::viewer::Page;
+    let repo = repository();
+    fs::write(repo.path().join("base.txt"), "base").unwrap();
+    commit(repo.path(), "base");
+    run(repo.path(), &["switch", "-qc", "topic"]);
+    fs::write(repo.path().join("file00.txt"), "new file\n").unwrap();
+    commit(repo.path(), "add a file");
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.discover_editors = Vec::new;
+            v.open_panel(Page::Settings, w, cx);
+            v.panel_slide.finish();
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("Setting value No supported editors found")
+            .is_some()
+    );
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.active_editor().is_none());
+            v.close_panel(w, cx);
+            v.panel_slide.finish();
+            let request = v.editor_request;
+            v.open_file(0, cx);
+            assert_eq!(request, v.editor_request);
+        })
+    });
+    cx.run_until_parked();
+    for id in ["file-name-0", "code-0-0-source", "sidebar-0"] {
+        menu(cx, id, MouseButton::Right);
+        assert!(cx.debug_bounds("Context Open in Editor").is_none());
+        assert!(cx.debug_bounds("Context Copy File Path").is_some());
+        if id == "sidebar-0" {
+            assert!(cx.debug_bounds("Context Open in File View").is_some());
+            cx.simulate_keystrokes("down enter");
+            advance_animation(cx, WORKSPACE_MS);
+        } else {
+            cx.simulate_keystrokes("enter");
+            assert_eq!(
+                cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+                "file00.txt"
+            );
+        }
+    }
+    assert!(cx.update(|_, cx| view.read(cx).files.enabled));
+    assert!(cx.debug_bounds("Open source file").is_none());
+    menu(cx, "File header", MouseButton::Right);
+    assert!(cx.debug_bounds("Context Open in Editor").is_none());
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+        "file00.txt"
+    );
 }

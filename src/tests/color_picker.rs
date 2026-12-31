@@ -43,7 +43,7 @@ fn tab_reveals_color_options_and_stays_in_the_open_picker(cx: &mut gpui::TestApp
     cx.simulate_resize(gpui::size(px(1220.), px(540.)));
     cx.update(|w, cx| view.update(cx, |v, cx| v.open_panel(Page::Settings, w, cx)));
     finish_transition(cx, crate::motion::PANEL_DURATION);
-    cx.update(|w, cx| w.focus(&view.read(cx).theme_focus.handles[0]));
+    cx.update(|w, cx| w.focus(&view.read(cx).setting_triggers[3].focus));
     cx.run_until_parked();
     let viewport = cx.debug_bounds("Settings options").unwrap();
     for (setting, choices) in [

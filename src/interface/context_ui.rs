@@ -4,8 +4,19 @@ use crate::git::{File, Review};
 use crate::groups::{Group, Subject, UNASSIGNED};
 use crate::whitespace::{Cells, WhitespaceDiff};
 
-const MENU_OUTER_RADIUS: f32 = 16.;
-const MENU_ITEM_RADIUS: f32 = 12.;
+pub(super) const MENU_OUTER_RADIUS: f32 = 16.;
+pub(super) const MENU_ITEM_RADIUS: f32 = 12.;
+pub(super) const MENU_ROW_HEIGHT: f32 = 40.;
+
+pub(super) fn menu_row(id: impl Into<ElementId>) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h(dp(MENU_ROW_HEIGHT))
+        .flex_shrink_0()
+        .px_3()
+        .gap_2()
+        .rounded(dp(MENU_ITEM_RADIUS))
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct DiffLocation {
@@ -246,7 +257,7 @@ impl DiffMenu {
         });
         let submenu_width = sub.min(available + overlap - width);
         let extension = submenu_width - overlap;
-        let height = zoom.px(8. + 40. * self.items.len() as f32);
+        let height = zoom.px(8. + MENU_ROW_HEIGHT * self.items.len() as f32);
         let top = self
             .position
             .y
@@ -272,7 +283,10 @@ impl DiffMenu {
             width,
             submenu_width,
             main: point(x, top),
-            submenu: point(submenu_x, top + zoom.px(40. * self.selected as f32)),
+            submenu: point(
+                submenu_x,
+                top + zoom.px(MENU_ROW_HEIGHT * self.selected as f32),
+            ),
         }
     }
 
@@ -383,7 +397,7 @@ impl Viewer {
         } else {
             self.selection
         };
-        let mut items = if text.is_none() && target.editor.is_some() {
+        let mut items = if text.is_none() && !self.editors.is_empty() && target.editor.is_some() {
             vec![Item::Open, Item::Path]
         } else if text.is_none() {
             vec![Item::Path]
@@ -622,15 +636,9 @@ impl Viewer {
                 let p = p.for_row(selected);
                 let hover = menu.focus.clone();
                 let click = menu.focus.clone();
-                row()
-                    .id(("context-item", i))
-                    .debug_selector(move || format!("Context {title}"))
-                    .h(dp(40.))
-                    .flex_shrink_0()
-                    .px_3()
-                    .gap_2()
-                    .rounded(dp(MENU_ITEM_RADIUS))
+                menu_row(("context-item", i))
                     .when(selected, |r| r.bg(rgb(p.tint)))
+                    .debug_selector(move || format!("Context {title}"))
                     .child(symbol.icon(p.dim))
                     .child(label(title, if enabled { p.text } else { p.dim }))
                     .child(div().flex_1())
@@ -765,17 +773,11 @@ impl Viewer {
             w,
         );
         let hint = label.truncated(name).then(|| title.clone());
-        row()
-            .id(("choose-group", index))
+        menu_row(("choose-group", index))
+            .when(selected, |r| r.bg(rgb(p.tint)))
             .debug_selector(move || format!("Group choice {title}"))
             .w_full()
-            .flex_shrink_0()
-            .h(dp(40.))
-            .px_3()
-            .gap_2()
-            .rounded(dp(MENU_ITEM_RADIUS))
             .cursor_pointer()
-            .when(selected, |r| r.bg(rgb(p.tint)))
             .child(match group {
                 None => Symbol::Plus.icon(p.dim).into_any_element(),
                 Some(group) => file_tabs::group_dot(group.id, p).into_any_element(),
@@ -859,7 +861,7 @@ impl Viewer {
             .when(!groups.is_empty(), |panel| {
                 let available = w.viewport_size().height - margin * 2. - zoom.px(48. + 2.);
                 let height = zoom
-                    .px(8. + 40. * groups.len() as f32)
+                    .px(8. + MENU_ROW_HEIGHT * groups.len() as f32)
                     .min(available.max(px(0.)));
                 let list = column()
                     .id("group-submenu-list")

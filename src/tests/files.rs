@@ -2633,6 +2633,15 @@ fn symbol_clicks_are_debounced_and_scoped_to_the_clicked_side(cx: &mut gpui::Tes
     hit(cx, "code-0-1-base");
     advance_animation(cx, 100);
     assert_eq!(calls(), 1);
+    let base = cx.debug_bounds("code-0-1-base").unwrap();
+    super::interactions::click_count(cx, gpui::point(base.left() + px(4.), base.center().y), 2);
+    advance_animation(cx, 100);
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).selected_code()).as_deref(),
+        Some("answer")
+    );
+    assert_eq!(marks(cx, Side::Base, 2).len(), 1);
+    assert_eq!(calls(), 1, "selecting the same symbol reuses its lookup");
     hit(cx, "code-0-4-source");
     assert!(marks(cx, Side::Base, 1).is_empty());
     advance_animation(cx, 100);
@@ -2659,12 +2668,37 @@ fn symbol_clicks_are_debounced_and_scoped_to_the_clicked_side(cx: &mut gpui::Tes
     });
     advance_animation(cx, WORKSPACE_MS);
     assert!(marks(cx, Side::Source, 1).is_empty());
-    hit(cx, "code-0-0-source");
+    let first = cx.debug_bounds("code-0-0-source").unwrap();
+    let start = gpui::point(first.left() + px(1.), first.center().y);
+    super::interactions::click_count(cx, start, 2);
     advance_animation(cx, 100);
-    wait_for_marks(cx, Side::Source, 0);
-    hit(cx, "code-0-2-source");
+    wait_for_marks(cx, Side::Source, 1);
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).selected_code()).as_deref(),
+        Some("answer")
+    );
+    let end = start + gpui::point(px(22.), px(0.));
+    for (from, to) in [(start, end), (end, start)] {
+        hit(cx, "code-0-2-source");
+        assert!(marks(cx, Side::Source, 1).is_empty());
+        cx.simulate_mouse_down(from, gpui::MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(to, gpui::MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(to, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        advance_animation(cx, 100);
+        wait_for_marks(cx, Side::Source, 1);
+        let selection = cx.update(|_, cx| view.read(cx).selected_code()).unwrap();
+        assert!("answer".starts_with(&selection) && selection.len() < "answer".len());
+    }
+    let second = cx.debug_bounds("code-0-1-source").unwrap();
+    let before = calls();
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(second.center(), gpui::MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(second.center(), gpui::MouseButton::Left, Default::default());
+    cx.run_until_parked();
     advance_animation(cx, 100);
-    assert!(marks(cx, Side::Source, 0).is_empty());
+    assert!(marks(cx, Side::Source, 1).is_empty());
+    assert_eq!(calls(), before);
 }
 
 #[gpui::test]

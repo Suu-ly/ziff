@@ -1,4 +1,4 @@
-//! The last single click owns these marks. Hover and layout invalidation
+//! The last clicked or selected symbol owns these marks. Hover and layout invalidation
 //! (including revealing folded lines) have independent lifetimes.
 use super::*;
 use crate::{
@@ -94,6 +94,11 @@ impl Viewer {
             self.hover.occurrences.clear();
             cx.notify();
         }
+    }
+
+    pub(crate) fn highlight_selection(&mut self, cx: &mut Context<Self>) {
+        let word = self.selected_code_word(self.document_target(self.mode()));
+        self.highlight_word(word, cx);
     }
 
     pub(crate) fn highlight_word(&mut self, word: Option<CodeWord>, cx: &mut Context<Self>) {

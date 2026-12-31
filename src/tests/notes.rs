@@ -940,13 +940,7 @@ fn refresh_regression_copy_while_incoming_tree_is_visible(cx: &mut gpui::TestApp
     cx.simulate_click(button(1.), Default::default());
     let copied = cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
     assert!(copied.contains("saved") && !copied.contains("second"));
-    // An unsupported editor exercises the command without launching an application.
-    let request = cx.update(|_, cx| {
-        view.update(cx, |v, _| {
-            v.state.editor = "Test".into();
-            v.editor_request
-        })
-    });
+    let request = cx.update(|_, cx| view.read(cx).editor_request);
     cx.simulate_click(button(2.), Default::default());
     cx.run_until_parked();
     assert_eq!(cx.update(|_, cx| view.read(cx).editor_request), request + 1);
@@ -1412,7 +1406,6 @@ fn deleted_files_block_editor_requests_from_headers_and_notes(cx: &mut gpui::Tes
     let (_data, view, cx) = open_view(&repo, cx);
     cx.update(|w, cx| {
         view.update(cx, |v, cx| {
-            v.state.editor = "Test".into();
             v.state.notes = vec![Note::for_file(&v.review, 0), older];
             v.anchors();
             assert!(v.anchors[0].is_some() && v.anchors[1].is_none());
@@ -1431,7 +1424,7 @@ fn deleted_files_block_editor_requests_from_headers_and_notes(cx: &mut gpui::Tes
     cx.run_until_parked();
     assert!(cx.debug_bounds("panel-note-actions-0").is_some());
     assert!(cx.debug_bounds("panel-note-actions-1").is_some());
-    assert!(cx.debug_bounds("Open in Test").is_none());
+    assert!(cx.debug_bounds("Open in Cursor").is_none());
 }
 
 #[test]

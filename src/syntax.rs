@@ -379,24 +379,8 @@ pub fn highlight(file: &mut File) {
     }
 }
 
-pub static FONT_SAMPLE: LazyLock<Vec<crate::git::Line>> = LazyLock::new(|| {
-    let snippet = r#"type Review = {
-  done: number; total: number;
-  reviewerLogin: string;
-};
-
-function ReviewProgress(r: Review) {
-  const ratio = r.total > 0
-    ? r.done / r.total : 0;
-  const pct = Math.round(
-    Math.min(1, ratio) * 100,
-  );
-  return <output aria-live="polite">
-    @{r.reviewerLogin} &middot; {pct}%
-  </output>;
-}"#;
-    highlight_snippet(snippet, "tsx")
-});
+pub static FONT_SAMPLE: LazyLock<Vec<crate::git::Line>> =
+    LazyLock::new(|| highlight_snippet(crate::fonts::CODE_SAMPLE, "tsx"));
 
 pub fn highlight_snippet(snippet: &str, language: &str) -> Vec<Line> {
     let mut lines: Vec<_> = snippet
@@ -478,14 +462,13 @@ fn preview_highlights_tsx_syntax() {
             .map(|(_, id)| typescript::name(*id))
     };
     for (line, text, expected) in [
-        ("type Review", "type", "keyword.declaration"),
-        ("return <", "<", "punctuation.tag"),
-        ("return <", "output", "tag"),
+        ("const Review", "const", "keyword.declaration"),
+        ("login =", "O0Il1", "string"),
+        ("<output", "<", "punctuation.tag"),
+        ("<output", "output", "tag"),
         ("</output", "output", "tag"),
-        ("return <", "aria-live", "attribute"),
-        ("return <", "polite", "string"),
-        ("@{r.", "reviewerLogin", "property"),
-        ("Math.min", "100", "number"),
+        ("@{login}", "100", "number"),
+        ("? ", "Done!", "string"),
     ] {
         assert_eq!(capture(line, text), Some(expected), "{text} in {line}");
     }
@@ -506,6 +489,7 @@ mod coverage {
             gaps: vec![],
             compact: None,
             paired: vec![],
+            max_line_number: text.lines().count(),
             lines: text
                 .lines()
                 .enumerate()

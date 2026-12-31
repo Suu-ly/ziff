@@ -98,7 +98,7 @@ impl Scope {
             Self::EditorWarning
         } else if viewer.shortcut_panel.is_some() {
             Self::Shortcuts
-        } else if viewer.diff_menu.is_some() {
+        } else if viewer.diff_menu.is_some() || viewer.settings_menu.is_some() {
             Self::ContextMenu
         } else if viewer.group_dialog.is_some() {
             Self::GroupDialog

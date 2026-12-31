@@ -188,17 +188,26 @@ impl Viewer {
                         }
                     },
                 )
-                .when(tab.can_open_in_editor(), |header| {
-                    header.child(
-                        self.editor_button("open-source", location, cx, move |v, cx| {
-                            if let Some(target) = v.active_tab_editor_target() {
-                                v.open_target(target, cx);
-                            }
-                        })
-                        .tab_stop(self.files.enabled)
-                        .debug_selector(|| "Open source file".into()),
-                    )
-                }),
+                .when_some(
+                    self.active_editor().filter(|_| tab.can_open_in_editor()),
+                    |header, editor| {
+                        header.child(
+                            self.editor_button(
+                                "open-source",
+                                editor.name,
+                                location,
+                                cx,
+                                move |v, cx| {
+                                    if let Some(target) = v.active_tab_editor_target() {
+                                        v.open_target(target, cx);
+                                    }
+                                },
+                            )
+                            .tab_stop(self.files.enabled)
+                            .debug_selector(|| "Open source file".into()),
+                        )
+                    },
+                ),
         );
         if let Some(blob) = tab.preview() {
             return pane.child(

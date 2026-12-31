@@ -11,9 +11,11 @@ pub(super) enum Typography {
     LabelLarge,
     LabelMedium,
     LabelSmall,
+    FontPreview,
     BodyMedium,
     BodySmall,
     BodyCompact,
+    BodyTiny,
     Code,
     LineNumber,
 }
@@ -34,9 +36,11 @@ impl Typography {
             Self::LabelLarge => (14., 20., FontWeight::MEDIUM),
             Self::LabelMedium => (12., 16., FontWeight::MEDIUM),
             Self::LabelSmall => (11., 16., FontWeight::MEDIUM),
+            Self::FontPreview => (15., 22., FontWeight::NORMAL),
             Self::BodyMedium => (14., 20., FontWeight::NORMAL),
             Self::BodySmall | Self::Code => (12., 18., FontWeight::NORMAL),
             Self::BodyCompact => (12., 16., FontWeight::NORMAL),
+            Self::BodyTiny => (11., 16., FontWeight::NORMAL),
             Self::LineNumber => (10., 18., FontWeight::NORMAL),
         };
         Metrics {
@@ -106,9 +110,11 @@ mod tests {
                 (LabelLarge, 14., 20., 500.),
                 (LabelMedium, 12., 16., 500.),
                 (LabelSmall, 11., 16., 500.),
+                (FontPreview, 15., 22., 400.),
                 (BodyMedium, 14., 20., 400.),
                 (BodySmall, 12., 18., 400.),
                 (BodyCompact, 12., 16., 400.),
+                (BodyTiny, 11., 16., 400.),
                 (Code, 12., 18., 400.),
                 (LineNumber, 10., 18., 400.),
             ] {

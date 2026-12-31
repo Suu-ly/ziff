@@ -1,9 +1,12 @@
 # Ziff changelog
 
-## Unreleased
+## 3.2.0 — 2026-12-31
 
 - Reopen the last comparison, selected group and file tabs for each checkout, including merge requests in integrated builds. Run `ziff compare` to resume or `ziff compare --source HEAD` to start fresh.
 - Resume remote comparisons from local commits. When a branch set to **Latest** has changed, choose **Update** to fetch and refresh.
+- Command-click a symbol on either side of a diff to go to its definition. Select a symbol or part of its name to highlight its declaration and uses in the same file.
+- In **Settings → Editor & appearance**, preview interface and code fonts with the mouse or arrow keys. Ziff lists installed editors and remembers your preference if an editor becomes temporarily unavailable.
+- Open the source line for a note in your editor directly from the Notes panel.
 - Toasts with a button below the message now leave 12 px above the button at 100% zoom.
 
 ## 3.1.0 — 2026-12-30

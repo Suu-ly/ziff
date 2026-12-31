@@ -82,6 +82,24 @@ fn main() {
         assert!(families.contains(&fonts::DEFAULT_CODE));
         let text = cx.text_system();
         let installed = text.all_font_names();
+        // GPUI test windows simulate glyph widths. Measure each preview line
+        // against the content width of a normal 360-point Settings panel.
+        for &family in &families {
+            let id = text.resolve_font(&gpui::font(family));
+            // The line number gutter uses the advance of zero for every digit.
+            let digit = text.ch_advance(id, gpui::px(10.)).unwrap();
+            for ch in '1'..='9' {
+                let width = text.advance(id, gpui::px(10.), ch).unwrap().width;
+                assert_eq!(width, digit, "{family} has uneven digit widths");
+            }
+            for line in fonts::CODE_SAMPLE.lines() {
+                let width = line
+                    .chars()
+                    .map(|ch| text.advance(id, gpui::px(12.), ch).unwrap().width)
+                    .fold(gpui::px(0.), |total, width| total + width);
+                assert!(width <= gpui::px(288.), "{family} {line:?} spans {width:?}");
+            }
+        }
         for name in families
             .into_iter()
             .chain([fonts::InterfaceFont::GoogleSans.family()])

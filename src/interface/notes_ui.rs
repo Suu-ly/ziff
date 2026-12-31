@@ -304,7 +304,8 @@ impl Viewer {
             (
                 NoteAction::Open,
                 "open-note-file",
-                format!("Open in {}", self.state.editor),
+                self.active_editor()
+                    .map_or_else(String::new, |e| format!("Open in {}", e.name)),
                 Symbol::Open,
             ),
             (
@@ -349,6 +350,7 @@ impl Viewer {
                     .filter_map(|(action, id, title, glyph)| {
                         if matches!(action, NoteAction::Open)
                             && (inline
+                                || self.editors.is_empty()
                                 || card.note.file_is_deleted(&self.review, card.anchor(self)))
                         {
                             return None;

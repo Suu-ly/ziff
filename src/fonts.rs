@@ -40,6 +40,15 @@ impl InterfaceFont {
         }
     }
 }
+pub const CODE_SAMPLE: &str = r#"const Review = ({
+  login = "O0Il1", pct = 0
+}) => (
+  <output>
+    @{login} | {pct >= 100
+      ? "Done!" : `${pct}%`}
+  </output>
+);"#;
+
 pub const DEFAULT_CODE: &str = "Menlo";
 const CODE_FAMILIES: &[&str] = &[
     "Hack",

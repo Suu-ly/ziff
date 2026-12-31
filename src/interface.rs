@@ -28,6 +28,7 @@ use popup_ui::{Elevation, Placement};
 mod scrollbar;
 use scrollbar::TrackStyle;
 pub(crate) mod selection_scroll;
+pub(crate) mod settings_menu;
 mod shortcuts_ui;
 mod startup;
 mod tooltip_ui;
@@ -60,6 +61,38 @@ const BUTTON_HEIGHT: f32 = 32.;
 
 pub(crate) fn code_line_height(zoom: crate::zoom::Zoom) -> Pixels {
     Typography::Code.resolve(zoom).line_height
+}
+
+const LINE_NUMBER_PADDING: f32 = 4.;
+
+fn line_number_label(number: Option<usize>) -> SharedString {
+    match number {
+        Some(n) => SharedString::new(itoa::Buffer::new().format(n)),
+        None => "".into(),
+    }
+}
+
+pub(crate) struct LineNumberWidths([Rems; usize::MAX.ilog10() as usize + 1]);
+
+impl LineNumberWidths {
+    pub(crate) fn new(family: &str, text: &TextSystem) -> Self {
+        // Code fonts are monospaced. Measure once per font and let rems follow zoom.
+        let style = Typography::LineNumber.style();
+        let mut face = font(family.to_owned());
+        face.weight = style.weight;
+        let digit = text
+            .ch_advance(text.resolve_font(&face), px(style.size))
+            .map(f32::from)
+            .unwrap_or(style.size);
+        Self(std::array::from_fn(|i| {
+            let width = digit * (i + 1) as f32 + LINE_NUMBER_PADDING;
+            dp(width.ceil().max(34.))
+        }))
+    }
+
+    fn for_file(&self, file: &crate::git::File) -> Rems {
+        self.0[file.max_line_number.max(1).ilog10() as usize]
+    }
 }
 
 pub fn row() -> Div {
@@ -123,12 +156,6 @@ fn animated_tick(
     .flex_shrink_0()
     .into_any_element()
 }
-
-pub(crate) const EDITORS: [(&str, &str); 3] = [
-    ("Cursor", "editors/cursor.svg"),
-    ("VS Code", "editors/vscode.svg"),
-    ("Antigravity", "editors/antigravity.svg"),
-];
 
 const TAB_HEIGHT: f32 = 30.;
 const VIEW_SELECTOR_INSET: f32 = 3.;
@@ -755,6 +782,7 @@ impl Viewer {
                 };
                 row()
                     .id(("revision-segment", index))
+                    .occlude()
                     .relative()
                     .debug_selector(move || name.clone())
                     .track_focus(&self.segment_focus[index])
@@ -861,6 +889,7 @@ impl Viewer {
             .child(Symbol::Message.icon(p.control_text(selected)));
         row()
             .id("notes-tab")
+            .occlude()
             .debug_selector(|| "Notes".into())
             .group(GROUP)
             .items_start()
@@ -917,51 +946,39 @@ impl Viewer {
             .h(dp(52.))
             .when(!w.is_fullscreen(), |s| s.pl(px(66.)))
             .gap_2()
-            .child(icon_button(
-                "toggle-sidebar",
-                self.state.shortcuts.caption(
-                    Shortcut::Sidebar,
-                    if hidden {
-                        "Show file sidebar"
-                    } else {
-                        "Hide file sidebar"
-                    },
-                ),
-                ButtonIcon::sidebar(hidden, sidebar),
-                false,
-                p,
-                cx,
-                |v, w, cx| v.toggle_sidebar(w, cx),
-            ))
-            .when(!stacked, |s| s.child(branch_pickers()))
-            .child(icon_button(
-                "reload",
-                "Refresh",
-                self.refresh_icon(),
-                false,
-                p,
-                cx,
-                |v, _, cx| v.refresh(cx),
-            ))
             .child(
-                div()
-                    .id("window-drag")
-                    .flex_1()
-                    .h_full()
-                    .min_w(dp(12.))
-                    .debug_selector(|| "Titlebar drag spacer".into())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|v, event: &MouseDownEvent, w, cx| {
-                            if event.click_count == 2 {
-                                w.titlebar_double_click();
-                            } else if event.click_count == 1 {
-                                v.titlebar.drag_spacer();
-                            }
-                            cx.stop_propagation();
-                        }),
+                icon_button(
+                    "toggle-sidebar",
+                    self.state.shortcuts.caption(
+                        Shortcut::Sidebar,
+                        if hidden {
+                            "Show file sidebar"
+                        } else {
+                            "Hide file sidebar"
+                        },
                     ),
-            );
+                    ButtonIcon::sidebar(hidden, sidebar),
+                    false,
+                    p,
+                    cx,
+                    |v, w, cx| v.toggle_sidebar(w, cx),
+                )
+                .occlude(),
+            )
+            .when(!stacked, |s| s.child(branch_pickers()))
+            .child(
+                icon_button(
+                    "reload",
+                    "Refresh",
+                    self.refresh_icon(),
+                    false,
+                    p,
+                    cx,
+                    |v, _, cx| v.refresh(cx),
+                )
+                .occlude(),
+            )
+            .child(div().flex_1().min_w(dp(12.)));
         let mut second = None;
         if compact {
             second = Some(totals.pb_2());
@@ -972,6 +989,19 @@ impl Viewer {
             .px(dp(12.))
             .bg(rgb(p.panel))
             .flex_shrink_0()
+            // Only the individual controls occlude this hitbox, leaving padding
+            // and gaps draggable even when the header wraps.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, event: &MouseDownEvent, w, cx| {
+                    match event.click_count {
+                        1 => v.titlebar.start_drag(),
+                        2 => w.titlebar_double_click(),
+                        _ => {}
+                    }
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 header
                     .when(!self.files.enabled, |h| h.child(self.notes_button(w, cx)))
@@ -985,6 +1015,7 @@ impl Viewer {
                             cx,
                             |v, w, cx| v.toggle_panel(Page::Settings, w, cx),
                         )
+                        .occlude()
                         .when(
                             self.integration
                                 .as_ref()
@@ -1774,7 +1805,7 @@ impl Viewer {
     }
     fn header_paths(&self, fi: usize, w: &Window) -> Div {
         let file = &self.review.files[fi];
-        let role = Typography::BodyCompact;
+        let role = Typography::BodyTiny;
         let line_height = role.style().line_height;
         let path = |path: &std::path::Path, selector: &'static str| {
             self.fitted_label(&path.to_string_lossy(), role, self.colors.dim, w)
@@ -1945,27 +1976,36 @@ impl Viewer {
                 )
                 .map(|button| self.list_button(button)),
             )
-            .when(!self.review.files[fi].is_deleted(), |r| {
-                r.child(
-                    self.editor_button(("open", fi), location, cx, move |v, cx| {
-                        v.open_file(fi, cx)
-                    })
-                    .debug_selector(move || format!("open-file-{fi}"))
-                    .map(|button| self.list_button(button)),
-                )
-            })
+            .when_some(
+                self.active_editor()
+                    .filter(|_| !self.review.files[fi].is_deleted()),
+                |r, editor| {
+                    r.child(
+                        self.editor_button(
+                            ("open", fi),
+                            editor.name,
+                            location,
+                            cx,
+                            move |v, cx| v.open_file(fi, cx),
+                        )
+                        .debug_selector(move || format!("open-file-{fi}"))
+                        .map(|button| self.list_button(button)),
+                    )
+                },
+            )
     }
 
     fn editor_button(
         &self,
         id: impl Into<ElementId>,
+        editor: &str,
         location: Location,
         cx: &Context<Self>,
         open: impl Fn(&mut Viewer, &mut Context<Viewer>) + 'static,
     ) -> Stateful<Div> {
         let button = icon_control(
             id,
-            format!("Open in {}", self.state.editor),
+            format!("Open in {editor}"),
             Symbol::Open,
             false,
             self.colors,
@@ -2220,9 +2260,9 @@ impl Viewer {
                     Kind::Context
                 }
             });
-        let number = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
+        let gutter_width = self.line_number_widths.for_file(f);
         let gutter = |n: Option<usize>, gutter_side: Side| {
-            label(number(n), p.code_dim)
+            label(line_number_label(n), p.code_dim)
                 .when_some(n, |g, line| {
                     g.debug_selector(move || format!("gutter-{fi}-{}-{line}", gutter_side.label()))
                         .on_any_mouse_down(
@@ -2235,10 +2275,11 @@ impl Viewer {
                             .secondary_click(cx),
                         )
                 })
-                .w(dp(34.))
+                .w(gutter_width)
                 .flex_shrink_0()
                 .text_right()
-                .pr_1()
+                .pr(dp(LINE_NUMBER_PADDING))
+                .whitespace_nowrap()
                 .typography(Typography::LineNumber)
                 .id((gutter_side.label(), li))
                 .on_click(cx.listener(move |v, event: &ClickEvent, _, cx| {
@@ -2518,7 +2559,7 @@ impl Viewer {
                         }
                         let unit = SelectionUnit::from_clicks(e.click_count);
                         let hit = unit.hit(&layout, e.position, line);
-                        if e.click_count > 1 {
+                        if e.click_count > 2 {
                             v.clear_occurrences(cx);
                         }
                         v.cancel_definition();
@@ -2639,143 +2680,7 @@ impl Viewer {
                 .child(label(title, p.dim).typography(Typography::LabelMedium))
                 .child(content)
         };
-        let preview_family = self
-            .hovered_font
-            .or_else(|| {
-                self.font_focus
-                    .handles
-                    .iter()
-                    .position(|handle| handle.is_focused(w))
-                    .map(|i| self.code_fonts[i])
-            })
-            .unwrap_or(self.state.code_font.as_str());
-        let sample = column()
-            .id("font-preview")
-            .debug_selector(|| "Font preview".into())
-            .w_full()
-            .flex_shrink_0()
-            .px_3()
-            .py_2()
-            .justify_center()
-            .overflow_hidden()
-            .rounded(dp(16.))
-            .bg(rgb(p.bg))
-            .font_family(preview_family.to_owned())
-            .text_color(rgb(p.code_text))
-            .typography(Typography::Code)
-            .children(crate::syntax::FONT_SAMPLE.iter().map(|line| {
-                div()
-                    .min_h(dp(Typography::Code.style().line_height))
-                    .whitespace_normal()
-                    .child(StyledText::new(line.text.clone()).with_highlights(styles(
-                        line,
-                        &line.tokens,
-                        p,
-                        None,
-                        &[],
-                        &[],
-                        CodeDecorations::default(),
-                    )))
-            }));
         let now = cx.background_executor().now();
-        let bind_font = self.font_focus.bind(w, self);
-        let font_rows = self.code_fonts.iter().enumerate().map(|(i, &family)| {
-            choice_row(
-                family,
-                family,
-                self.choices
-                    .frame(family, self.state.code_font == family, now),
-                div(),
-                (i, self.code_fonts.len()),
-                p,
-            )
-            .map(|row| bind_font(row, i, self.state.code_font == family))
-            .on_hover(cx.listener(move |v, over, _, cx| {
-                if *over {
-                    v.hovered_font = Some(family);
-                } else if v.hovered_font == Some(family) {
-                    v.hovered_font = None;
-                }
-                cx.notify();
-            }))
-            .on_click(cx.listener(move |v, _, _, cx| v.select_font(family, cx)))
-        });
-        let bind_theme = self.theme_focus.bind(w, self);
-        let system_dark = ThemeMode::from(w.appearance()).is_dark();
-        let theme_rows = THEMES.iter().enumerate().map(|(i, &name)| {
-            let c = Palette::new(name, system_dark);
-            let swatch = row()
-                .gap_1()
-                .px_2()
-                .h(dp(24.))
-                .rounded_full()
-                .bg(rgb(c.bg))
-                .font_family(self.state.code_font.clone())
-                .child(label("fn", c.token(3)).typography(Typography::Code))
-                .child(label("()", c.token(5)).typography(Typography::Code));
-            choice_row(
-                ("theme", i),
-                name,
-                self.choices.frame(name, self.state.theme == name, now),
-                swatch,
-                (i, THEMES.len()),
-                p,
-            )
-            .map(|row| bind_theme(row, i, self.state.theme == name))
-            .on_click(cx.listener(move |v, _, w, cx| {
-                v.choices
-                    .select_at(&v.state.theme, name, cx.background_executor().now());
-                v.state.theme = name.into();
-                v.set_theme(w, cx);
-                v.save();
-            }))
-        });
-        let bind_editor = self.editor_focus.bind(w, self);
-        let editor_rows = EDITORS.into_iter().enumerate().map(|(i, (name, asset))| {
-            let logo = svg()
-                .path(asset)
-                .size(dp(14.))
-                .text_color(rgb(if name == "VS Code" { 0x168bc7 } else { p.text }));
-            choice_row(
-                name,
-                name,
-                self.choices.frame(name, self.state.editor == name, now),
-                logo,
-                (i, EDITORS.len()),
-                p,
-            )
-            .map(|row| bind_editor(row, i, self.state.editor == name))
-            .on_click(cx.listener(move |v, _, _, cx| {
-                v.choices
-                    .select_at(&v.state.editor, name, cx.background_executor().now());
-                v.state.editor = name.into();
-                v.save();
-                cx.notify();
-            }))
-        });
-        let faces = InterfaceFont::ALL;
-        let bind_face = self.face_focus.bind(w, self);
-        let face_rows = faces.into_iter().enumerate().map(|(i, face)| {
-            choice_row(
-                face.label(),
-                face.label(),
-                self.choices
-                    .frame(face.label(), self.state.interface_font == face, now),
-                label(
-                    "Aa",
-                    if self.state.interface_font == face {
-                        p.tint_pressed_ink
-                    } else {
-                        p.dim
-                    },
-                )
-                .font_family(face.family()),
-                (i, faces.len()),
-                p,
-            )
-            .map(|row| bind_face(row, i, self.state.interface_font == face))
-            .on_click(cx.listener(move |v, _, _, cx| v.select_interface_font(face, cx)))
-        });
         let display_switch =
             |id: &'static str, content: Div, slide: &crate::motion::SwitchMotion, position| {
                 let (top, bottom) = option_corners(position, 0.);
@@ -2942,10 +2847,6 @@ impl Viewer {
             })
             .child(group("Repository", column().child(repo)))
             .child(group(
-                "Open files in",
-                settings_options().children(editor_rows),
-            ))
-            .child(group(
                 "Diff display",
                 settings_options()
                     .child(layouts)
@@ -2969,17 +2870,9 @@ impl Viewer {
                 ),
             ))
             .child(group(
-                "Interface font",
-                settings_options().children(face_rows),
+                "Editor & appearance",
+                self.appearance_settings(w, cx),
             ))
-            .child(group(
-                "Code font",
-                column()
-                    .gap_2()
-                    .child(sample)
-                    .child(settings_options().children(font_rows)),
-            ))
-            .child(group("Code theme", settings_options().children(theme_rows)))
             .children(
                 [ColorSetting::Accent, ColorSetting::Background]
                     .map(|setting| group(setting.title(), self.color_options(setting, cx))),
@@ -3212,7 +3105,7 @@ fn styles(
             } else if notes.iter().any(|r| r.contains(&left)) {
                 Some(p.note_bg())
             } else if symbols.peek().is_some_and(|m| m.bytes.contains(&left)) {
-                Some(p.symbol_highlight())
+                Some(p.inactive_match())
             } else {
                 None
             };
@@ -3359,6 +3252,13 @@ impl Render for Viewer {
         }
         self.sync_tree_focus(w);
         self.dismiss_stale_menu(w);
+        if self
+            .settings_menu
+            .as_ref()
+            .is_some_and(|menu| !menu.has_focus(self, w))
+        {
+            self.clear_settings_menu(cx);
+        }
         if self.group_dialog.is_some() && !self.groups_ready() {
             self.dismiss_group_dialog(w, cx);
         }
@@ -3472,6 +3372,7 @@ impl Render for Viewer {
                     && self.picker.is_none()
                     && self.diff_menu.is_none()
                     && self.open_swatches.is_none()
+                    && self.settings_menu.is_none()
                 {
                     if self.files.enabled {
                         "Review FileView"
@@ -3517,6 +3418,9 @@ impl Render for Viewer {
                     }))
             })
             .on_action(cx.listener(|v, _: &DismissPanel, w, cx| {
+                if v.dismiss_settings_menu(w, cx) {
+                    return;
+                }
                 if v.counts_open {
                     v.counts_open = false;
                     cx.notify();
@@ -3626,6 +3530,9 @@ impl Render for Viewer {
             )
             .when_some(toast_layout, |root, layout| {
                 root.child(self.toast_stack(server_toast, toasts, layout, cx))
+            })
+            .when_some(self.settings_menu.as_ref(), |root, menu| {
+                root.child(self.settings_popup(menu, w, cx))
             })
             .when_some(self.open_swatches, |root, edit| {
                 root.child(self.swatch_popup(edit.setting, w, cx))
@@ -3786,6 +3693,14 @@ mod decoration_tests {
     use super::{CodeDecorations, Palette, styles};
 
     #[test]
+    fn line_number_labels_preserve_all_digits_and_blank_cells() {
+        assert_eq!(super::line_number_label(None).as_str(), "");
+        for number in [1, 99_999, 100_000, usize::MAX] {
+            assert_eq!(super::line_number_label(Some(number)), number.to_string());
+        }
+    }
+
+    #[test]
     fn monokai_light_matches_vscode_tsx_declarations_and_jsx() {
         let source = r#"type Props = { name: string; onClick: () => void };
 export const Button = ({ name, count = 0, active: enabled }: Props) => (
@@ -3868,7 +3783,7 @@ class App extends React.Component<Props> {}"#;
         let line = &crate::syntax::highlight_snippet(source, "js")[1];
         let colors = Palette::new("GitHub Dark", true);
         let range = 6..12;
-        // Both match types win over selection, which in turn wins over notes.
+        // Find takes priority over selection, then notes, then symbol highlights.
         let selection = Some(7..11);
         let matches = [(8..9, false), (9..11, true)];
         let notes = [7..12, 2..3];
@@ -3895,8 +3810,8 @@ class App extends React.Component<Props> {}"#;
             assert!(at(i).strikethrough.is_some() && at(i).underline.is_some());
             assert_eq!(at(i).color, Some(gpui::rgb(colors.token(3)).into()));
         }
+        assert_eq!(at(6).background_color, at(8).background_color);
         for (i, color) in [
-            (6, colors.symbol_highlight()),
             (7, colors.tint),
             (8, crate::theme::mix(colors.bg, colors.find, 50)),
             (9, colors.find),

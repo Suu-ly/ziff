@@ -337,60 +337,58 @@ fn settings_scroll_and_confirm_only_on_activation(cx: &mut gpui::TestAppContext)
     finish_transition(cx, crate::motion::PANEL_DURATION);
     let servers = cx.debug_bounds("Language server group-kotlin-lsp").unwrap();
     let transitions = cx.debug_bounds("Diff / File transitions").unwrap();
-    let font = cx.debug_bounds("Google Sans").unwrap();
-    assert!(servers.bottom() < transitions.top() && transitions.bottom() < font.top());
-    let (themes, layout, initial) = cx.update(|_, cx| {
+    let editor = cx.debug_bounds("Open files in").unwrap();
+    let font = cx.debug_bounds("Interface font").unwrap();
+    let code = cx.debug_bounds("Code font").unwrap();
+    let theme = cx.debug_bounds("Code theme").unwrap();
+    let accent = cx.debug_bounds("Accent color Follow code theme").unwrap();
+    assert!(servers.bottom() < transitions.top() && transitions.bottom() < editor.top());
+    for pair in [editor, font, code, theme, accent].windows(2) {
+        assert!(pair[0].bottom() < pair[1].top());
+        assert_eq!(pair[0].size.width, pair[1].size.width);
+    }
+    let (trigger, layout, initial) = cx.update(|_, cx| {
         let v = view.read(cx);
         (
-            v.theme_focus.handles.clone(),
+            v.setting_triggers[3].focus.clone(),
             v.layout_focus.handles.clone(),
             v.state.theme.clone(),
         )
     });
-    focus(cx, &themes[0]);
+    focus(cx, &trigger);
     let viewport = cx.debug_bounds("Settings options").unwrap();
-    let current = cx.debug_bounds(THEMES[0]).unwrap();
-    assert!(
-        current.top() >= viewport.top() && current.bottom() <= viewport.bottom(),
-        "{current:?} vs {viewport:?} actual {:?}",
-        cx.update(|_, cx| view.read(cx).settings_scroll.offset())
-    );
+    let current = cx.debug_bounds("Code theme").unwrap();
+    assert!(current.top() >= viewport.top() && current.bottom() <= viewport.bottom());
+    press(cx, "enter");
     press(cx, "down");
-    assert!(focused(cx, &themes[1]));
     assert_eq!(
         cx.update(|_, cx| view.read(cx).state.theme.clone()),
         initial
     );
-    press(cx, "tab");
-    assert!(!themes.iter().any(|t| focused(cx, t)));
-    press(cx, "shift-tab");
-    assert!(focused(cx, &themes[0]));
+    press(cx, "escape");
+    assert!(focused(cx, &trigger));
+    assert!(cx.update(|_, cx| view.read(cx).page == Page::Settings));
+    press(cx, "space");
     press(cx, "down");
     press(cx, "space");
     assert_eq!(
         cx.update(|_, cx| view.read(cx).state.theme.clone()),
         THEMES[1]
     );
-    let tick = |cx: &mut VisualTestContext| {
-        cx.update(|_, cx| {
-            let v = view.read(cx);
-            v.choices
-                .frame(
-                    THEMES[1],
-                    v.state.theme == THEMES[1],
-                    cx.background_executor().now(),
-                )
-                .tick_started
-        })
-    };
-    assert!(tick(cx).is_some());
-    advance_animation(cx, 300);
-    assert!(tick(cx).is_none());
+    assert!(focused(cx, &trigger));
     press(cx, "up");
+    press(cx, "end");
+    let options = cx.debug_bounds("Settings choices").unwrap();
+    let last = cx.debug_bounds(THEMES.last().unwrap()).unwrap();
+    assert!(
+        last.top() >= options.top() && last.bottom() <= options.bottom(),
+        "{last:?} in {options:?}"
+    );
     press(cx, "tab");
-    assert!(!themes.iter().any(|t| focused(cx, t)));
+    assert!(!focused(cx, &trigger));
+    assert!(cx.update(|_, cx| view.read(cx).settings_menu.is_none()));
     press(cx, "shift-tab");
-    assert!(focused(cx, &themes[1]));
+    assert!(focused(cx, &trigger));
     focus(cx, &layout[0]);
     let split = cx.update(|_, cx| view.read(cx).state.split);
     press(cx, "right");
@@ -663,4 +661,420 @@ fn shortcuts_show_initial_focus_and_return_to_the_find_field(cx: &mut gpui::Test
             .focus_handle(cx)
             .is_focused(w)
     }));
+}
+
+#[gpui::test]
+fn settings_preview_fonts_without_committing_and_restore_the_preferred_editor(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::interface::settings_menu::Setting;
+    use crate::lsp::{LanguageAdapter, install::Status};
+    let repo = panels::comparison(1);
+    let (data, view, cx) = open_view(&repo, cx);
+    let open = |cx: &mut VisualTestContext| {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.open_panel(Page::Settings, w, cx);
+                v.panel_slide.finish();
+            })
+        });
+        cx.run_until_parked();
+    };
+    let trigger = |cx: &mut VisualTestContext, field: Setting| {
+        cx.update(|_, cx| view.read(cx).setting_triggers[field as usize].focus.clone())
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.discover_editors = || crate::editor::discover().into_iter().skip(1).collect();
+        })
+    });
+    open(cx);
+    assert!(
+        cx.debug_bounds("Setting value VS Code · Temporary")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("Language server action-sourcekit-lsp")
+            .is_none()
+    );
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(matches!(
+            v.language_servers[&LanguageAdapter::Swift].read(cx).status,
+            Status::Missing
+        ));
+        assert!(v.server_notices.current().is_none());
+        assert_eq!(v.state.editor, "Cursor");
+        assert_eq!(v.active_editor().unwrap().name, "VS Code");
+    });
+    let face = trigger(cx, Setting::InterfaceFont);
+    focus(cx, &face);
+    press(cx, "enter");
+    press(cx, "down");
+    assert!(cx.debug_bounds("Preview macOS System").is_some());
+    press(cx, "escape");
+    assert!(focused(cx, &face));
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).state.interface_font),
+        crate::fonts::InterfaceFont::GoogleSans
+    );
+    let code = trigger(cx, Setting::CodeFont);
+    focus(cx, &code);
+    press(cx, "enter");
+    advance_animation(cx, 150);
+    press(cx, "home");
+    let bounds = cx.debug_bounds("Font preview").unwrap();
+    let fonts = cx.update(|_, cx| view.read(cx).code_fonts.clone());
+    for family in fonts {
+        let id = format!("Preview {family}").leak();
+        assert!(cx.debug_bounds(id).is_some());
+        assert_eq!(cx.debug_bounds("Font preview").unwrap(), bounds);
+        for id in ["Code preview line 0", "Code preview line 7"] {
+            let line = cx.debug_bounds(id).unwrap();
+            assert_eq!(line.size.height, px(18.));
+            assert!(bounds.top() <= line.top() && line.bottom() <= bounds.bottom());
+        }
+        press(cx, "down");
+    }
+    press(cx, "escape");
+    assert_eq!(State::load(data.path()).unwrap().editor, "Cursor");
+    let editor = trigger(cx, Setting::Editor);
+    focus(cx, &editor);
+    press(cx, "enter");
+    assert!(cx.debug_bounds("Cursor").is_none());
+    press(cx, "escape");
+    cx.update(|_, cx| view.update(cx, |v, _| v.discover_editors = crate::editor::discover));
+    open(cx);
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).active_editor().unwrap().name),
+        "Cursor"
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.discover_editors = || crate::editor::discover().into_iter().skip(1).collect();
+        })
+    });
+    open(cx);
+    focus(cx, &editor);
+    press(cx, "enter");
+    press(cx, "enter");
+    assert_eq!(State::load(data.path()).unwrap().editor, "VS Code");
+}
+
+#[gpui::test]
+fn settings_dropdown_focus_follows_keyboard_and_pointer_input(cx: &mut gpui::TestAppContext) {
+    use crate::interface::settings_menu::Setting;
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let (previous, trigger) = cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.open_panel(Page::Settings, w, cx);
+            v.panel_slide.finish();
+            (
+                v.setting_triggers[Setting::InterfaceFont as usize]
+                    .focus
+                    .clone(),
+                v.setting_triggers[Setting::CodeFont as usize].focus.clone(),
+            )
+        })
+    });
+    cx.run_until_parked();
+    let keyboard_focus =
+        |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).colors.show_focus);
+    focus(cx, &previous);
+    press(cx, "tab");
+    assert!(focused(cx, &trigger) && keyboard_focus(cx));
+    press(cx, "enter");
+    assert!(!focused(cx, &trigger));
+    press(cx, "home");
+    assert!(cx.debug_bounds("Preview Hack").is_some());
+    press(cx, "escape");
+    assert!(focused(cx, &trigger) && keyboard_focus(cx));
+
+    click(cx, "Code font");
+    assert!(!focused(cx, &trigger) && !keyboard_focus(cx));
+    press(cx, "escape");
+    assert!(focused(cx, &trigger) && keyboard_focus(cx));
+    press(cx, "enter");
+    press(cx, "home");
+    advance_animation(cx, 150);
+    click(cx, "Hack");
+    assert!(focused(cx, &trigger) && !keyboard_focus(cx));
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).state.code_font.clone()),
+        "Hack"
+    );
+}
+
+#[gpui::test]
+fn settings_trigger_corners_reverse_and_reset_when_focus_moves(cx: &mut gpui::TestAppContext) {
+    use crate::interface::settings_menu::Setting;
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let trigger = cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.open_panel(Page::Settings, w, cx);
+            v.panel_slide.finish();
+            v.setting_triggers[Setting::CodeFont as usize].focus.clone()
+        })
+    });
+    cx.run_until_parked();
+    focus(cx, &trigger);
+    let progress = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            let now = cx.background_executor().now();
+            v.choices
+                .frame("Code font", v.settings_menu.is_some(), now)
+                .progress
+        })
+    };
+    press(cx, "enter");
+    assert_eq!(progress(cx), 0.);
+    advance_animation(cx, 75);
+    let opening = progress(cx);
+    assert!(opening > 0. && opening < 1.);
+    press(cx, "escape");
+    assert_eq!(progress(cx), opening);
+    advance_animation(cx, 75);
+    let closing = progress(cx);
+    assert!(closing > 0. && closing < opening);
+    press(cx, "enter");
+    assert_eq!(progress(cx), closing);
+    advance_animation(cx, 150);
+    assert_eq!(progress(cx), 1.);
+    press(cx, "tab");
+    assert!(cx.update(|_, cx| view.read(cx).settings_menu.is_none()));
+    assert_eq!(progress(cx), 1.);
+    advance_animation(cx, 150);
+    assert_eq!(progress(cx), 0.);
+}
+
+#[gpui::test]
+fn settings_dropdowns_scale_from_the_trigger_on_either_side(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(1220.), px(540.)));
+    let scroll = cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.open_panel(Page::Settings, w, cx);
+            v.panel_slide.finish();
+            v.settings_scroll.clone()
+        })
+    });
+    cx.run_until_parked();
+    let viewport = cx.debug_bounds("Settings options").unwrap();
+    for name in ["Open files in", "Interface font", "Code font", "Code theme"] {
+        for above in [false, true] {
+            let row = cx.debug_bounds(name).unwrap();
+            let center = if above {
+                viewport.bottom() - px(30.)
+            } else {
+                viewport.top() + px(30.)
+            };
+            scroll.set_offset(scroll.offset() + point(px(0.), center - row.center().y));
+            advance_animation(cx, 0);
+            let trigger = cx.debug_bounds(name).unwrap();
+            for animated in [true, false] {
+                cx.update(|_, cx| view.update(cx, |v, _| v.state.animations.floating = animated));
+                click(cx, name);
+                let opening = cx.debug_bounds("Settings dropdown").unwrap();
+                let list = cx.debug_bounds("Settings choices").unwrap();
+                advance_animation(cx, 150);
+                let menu = cx.debug_bounds("Settings dropdown").unwrap();
+                let choices = cx.debug_bounds("Settings choices").unwrap();
+                assert_eq!(
+                    (menu.left(), menu.right()),
+                    (trigger.left(), trigger.right())
+                );
+                let scale = if animated { 0.97 } else { 1. };
+                assert!((opening.size.width - menu.size.width * scale).abs() <= px(1.));
+                assert!((opening.size.height - menu.size.height * scale).abs() <= px(1.));
+                assert!((list.size.height - choices.size.height * scale).abs() <= px(1.));
+                if !animated {
+                    assert_eq!(opening, menu);
+                }
+                for frame in [opening, menu] {
+                    let gap = if above {
+                        trigger.top() - frame.bottom()
+                    } else {
+                        frame.top() - trigger.bottom()
+                    };
+                    assert!(
+                        (gap - px(4.)).abs() <= px(1.),
+                        "{name} above={above}: {frame:?} by {trigger:?}"
+                    );
+                }
+                press(cx, "escape");
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn settings_scroll_hint_keeps_the_checked_theme_visible_and_padding_at_the_ends(
+    cx: &mut gpui::TestAppContext,
+) {
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let trigger = cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.open_panel(Page::Settings, w, cx);
+            v.panel_slide.finish();
+            v.setting_triggers[3].focus.clone()
+        })
+    });
+    cx.run_until_parked();
+    focus(cx, &trigger);
+    let last = THEMES.len() - 1;
+    for selected in [0, last / 2, last] {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.state.theme = THEMES[selected].into();
+                v.set_theme(w, cx);
+            })
+        });
+        press(cx, "enter");
+        for delta in [0, 75, 75] {
+            advance_animation(cx, delta);
+            let list = cx.debug_bounds("Settings choices").unwrap();
+            let checked = cx.debug_bounds(THEMES[selected]).unwrap();
+            assert!(
+                checked.top() >= list.top() && checked.bottom() <= list.bottom(),
+                "{selected}: {checked:?} in {list:?}"
+            );
+        }
+        let list = cx.debug_bounds("Settings choices").unwrap();
+        assert_eq!(list.size.height, px(264.));
+        let partial = if selected == last {
+            last - 6
+        } else {
+            (selected + 1).max(6)
+        };
+        assert_eq!(
+            list.intersect(&cx.debug_bounds(THEMES[partial]).unwrap())
+                .size
+                .height,
+            px(20.)
+        );
+        let wheel = |cx: &mut VisualTestContext, dy| {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: list.center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        };
+        wheel(cx, 1000.);
+        assert_eq!(
+            cx.debug_bounds(THEMES[0]).unwrap().top(),
+            list.top() + px(4.)
+        );
+        wheel(cx, -12.);
+        assert_eq!(
+            cx.debug_bounds(THEMES[0]).unwrap().top(),
+            list.top() - px(8.)
+        );
+        wheel(cx, -1000.);
+        assert_eq!(
+            cx.debug_bounds(THEMES[last]).unwrap().bottom(),
+            list.bottom() - px(4.)
+        );
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).state.theme.clone()),
+            THEMES[selected]
+        );
+        // The exposed part of a row is interactive all the way to the panel edge.
+        let (y, expected) = if selected == last {
+            (list.top() + px(1.), last - 6)
+        } else {
+            wheel(cx, 1000.);
+            (list.bottom() - px(1.), 6)
+        };
+        let at = point(list.center().x, y);
+        cx.simulate_mouse_move(at, None, Default::default());
+        cx.run_until_parked();
+        cx.simulate_click(at, Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).state.theme.clone()),
+            THEMES[expected]
+        );
+    }
+}
+
+#[gpui::test]
+fn zoomed_font_menu_keeps_the_sample_and_options_independently_scrollable(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::interface::settings_menu::Setting;
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(850.), px(540.)));
+    let trigger = cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            for _ in 0..6 {
+                v.change_zoom(1, w, cx);
+            }
+            v.state.theme = "GitHub Dark".into();
+            v.set_theme(w, cx);
+            v.open_panel(Page::Settings, w, cx);
+            v.panel_slide.finish();
+            v.setting_triggers[Setting::CodeFont as usize].focus.clone()
+        })
+    });
+    cx.run_until_parked();
+    focus(cx, &trigger);
+    // Put the row mid-panel so neither side fits all eight lines and an option.
+    let row = cx.debug_bounds("Code font").unwrap();
+    let viewport = cx.debug_bounds("Settings options").unwrap();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let scroll = &v.settings_scroll;
+            scroll
+                .set_offset(scroll.offset() + point(px(0.), viewport.center().y - row.center().y));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    press(cx, "enter");
+    let button = cx.debug_bounds("Code font").unwrap();
+    advance_animation(cx, 150);
+    let popup = cx.debug_bounds("Settings dropdown").unwrap();
+    assert_eq!(
+        (popup.left(), popup.right()),
+        (button.left(), button.right())
+    );
+    assert!(
+        popup.top() >= px(16.) && popup.bottom() <= px(524.),
+        "{popup:?}"
+    );
+    let preview = cx.debug_bounds("Font preview").unwrap();
+    let list = cx.debug_bounds("Settings choices").unwrap();
+    assert_eq!(preview.bottom() + px(4.), list.top());
+    assert!(list.size.height >= px(128.));
+    let before = cx.debug_bounds("Code preview line 7").unwrap();
+    assert!(
+        before.bottom() > preview.bottom(),
+        "{before:?}, {preview:?}, {button:?}"
+    );
+    let scroll = cx.update(|_, cx| view.read(cx).settings_scroll.clone());
+    let offset = scroll.offset();
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: preview.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-400.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("Code preview line 7").unwrap().bottom() <= preview.bottom());
+    press(cx, "end");
+    assert_eq!(cx.debug_bounds("Font preview").unwrap(), preview);
+    let last = cx.debug_bounds("Droid Sans Mono").unwrap();
+    assert!(
+        last.top() >= list.top() && last.bottom() <= list.bottom(),
+        "{last:?} inside {list:?}"
+    );
+    assert_eq!(scroll.offset(), offset);
+    click(cx, "Code font");
+    assert!(cx.update(|_, cx| view.read(cx).settings_menu.is_none()));
 }

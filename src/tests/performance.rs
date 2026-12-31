@@ -467,6 +467,65 @@ fn excluded_syntax_is_deferred_until_shown(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+fn line_number_gutters_fit_the_larger_revision_in_every_view(cx: &mut gpui::TestAppContext) {
+    let repo = repository();
+    let root = repo.path();
+    let middle = "context\n".repeat(99_998);
+    fs::write(root.join("large.txt"), format!("{middle}old")).unwrap();
+    commit(root, "base");
+    run(root, &["switch", "-qc", "feature"]);
+    fs::write(root.join("large.txt"), format!("first\n{middle}new")).unwrap();
+    fs::write(root.join("small.txt"), "short").unwrap();
+    commit(root, "cross the six-digit boundary");
+    let (_data, view, cx) = open_view(&repo, cx);
+    let gutter =
+        |cx: &mut gpui::VisualTestContext, selector| cx.debug_bounds(selector).unwrap().size;
+    for split in [false, true] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.switch_layout(split, cx)));
+        cx.run_until_parked();
+        let first = gutter(cx, "gutter-0-source-1");
+        assert!(first.width > px(34.));
+        assert_eq!(gutter(cx, "gutter-0-source-100000"), first);
+        assert_eq!(gutter(cx, "gutter-0-base-99999"), first);
+        assert_eq!(gutter(cx, "gutter-1-source-1").width, px(34.));
+    }
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.select_font("JetBrains Mono", cx);
+            v.change_zoom(1, w, cx);
+            v.expand_gap(0, 0, git::RevealFrom::Above, cx);
+        })
+    });
+    cx.run_until_parked();
+    let expanded = gutter(cx, "gutter-0-source-10");
+    // Six 6 dp digits in JetBrains Mono and 4 dp of padding at 110% zoom.
+    assert_eq!(expanded.width, px(44.));
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.state.animations.workspace = false;
+            v.switch_view(true, w, cx);
+            v.open_snapshot_file(Path::new("large.txt"), OpenMode::Permanent, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(gutter(cx, "gutter-0-source-1"), expanded);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.document_scroll().scroll_to(gpui::ListOffset {
+                item_ix: 99_999,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(gutter(cx, "gutter-0-source-100000"), expanded);
+    if let Some(saved) = cx.update(|_, cx| view.update(cx, |v, _| v.flush_workspace())) {
+        saved.recv_blocking().unwrap().unwrap();
+    }
+}
+
+#[gpui::test]
 fn unified_blame_uses_each_gutters_own_revision_and_number(cx: &mut gpui::TestAppContext) {
     let repo = repository();
     let root = repo.path();

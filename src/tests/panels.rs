@@ -1339,14 +1339,13 @@ fn save_and_editor_errors_stack_independently_of_success(cx: &mut gpui::TestAppC
         view.update(cx, |v, cx| {
             v.save();
             assert!(v.error.contains("Could not save"));
-            v.state.editor = "Unknown".into();
             v.open_file(0, cx);
         })
     });
     cx.run_until_parked();
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
-            assert!(v.error.contains("Unknown editor"), "{}", v.error);
+            assert!(v.error.contains("Could not launch"), "{}", v.error);
             v.save();
             v.open_file(0, cx);
         })
@@ -1627,7 +1626,6 @@ fn editor_dialog_centers_and_confirms_only_the_local_copy(cx: &mut gpui::TestApp
         cx.update(|_, cx| {
             view.update(cx, |v, cx| {
                 v.state.animations.floating = false;
-                v.state.editor = "Test".into();
                 v.open_file(0, cx);
             })
         });
@@ -1664,8 +1662,8 @@ fn editor_dialog_centers_and_confirms_only_the_local_copy(cx: &mut gpui::TestApp
     cx.simulate_click(confirm, Default::default());
     cx.run_until_parked();
     assert!(cx.update(|_, cx| view.read(cx).editor_warning.is_none()));
-    // The test editor is intentionally unsupported, so no external process runs.
-    assert!(cx.update(|_, cx| view.read(cx).error.contains("Unknown editor Test")));
+    // The simulated launcher never runs an external application.
+    assert!(cx.update(|_, cx| view.read(cx).error.contains("Could not launch")));
     fs::remove_file(repo.path().join("file00.txt")).unwrap();
     cx.update(|_, cx| view.update(cx, |v, cx| v.open_file(0, cx)));
     cx.run_until_parked();

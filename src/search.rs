@@ -396,6 +396,7 @@ mod tests {
             added: 2,
             removed: 1,
             binary: false,
+            max_line_number: 9,
             lines,
             gaps: vec![],
             compact: None,

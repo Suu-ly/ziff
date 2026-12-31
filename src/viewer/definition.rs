@@ -705,6 +705,7 @@ impl Viewer {
                 ..pos
             },
         ));
+        self.highlight_selection(cx);
         self.center_code_range(row, (side, bytes));
         w.focus(&self.focus);
         cx.notify();
