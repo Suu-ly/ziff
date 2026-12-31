@@ -204,6 +204,25 @@ const SETTINGS_OPTION_GAP: f32 = 2.;
 fn settings_options() -> Div {
     column().w_full().min_w_0().gap(dp(SETTINGS_OPTION_GAP))
 }
+
+const PICKER_LABEL: Typography = Typography::BodySmall;
+const PREVIEW_LABEL_GAP: f32 = 6.;
+
+fn picker_label(text: &'static str, color: u32) -> Div {
+    row()
+        .h(dp(PICKER_LABEL.style().line_height))
+        .typography(PICKER_LABEL)
+        .text_color(rgb(color))
+        .child(text)
+}
+
+fn preview_label(color: u32) -> Div {
+    picker_label("Preview", color)
+        .flex_shrink_0()
+        .mb(dp(PREVIEW_LABEL_GAP))
+        .debug_selector(|| "Preview label".into())
+}
+
 pub fn label(text: impl Into<SharedString>, color: u32) -> Div {
     div()
         .typography(Typography::BodyCompact)

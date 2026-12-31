@@ -4,22 +4,26 @@ use std::{cell::Cell, rc::Rc};
 
 const KERNING_SAMPLE: &str = "Today, Walter took flight AV101 from New York to Taipei.";
 const LIST_PADDING: f32 = 4.;
-const MAX_ROWS: usize = 7;
+const MIN_LIST_HEIGHT: f32 = 2. * LIST_PADDING + MENU_ROW_HEIGHT;
+// Only the leading inset is visible when the seventh row is cut in half.
+const MAX_LIST_HEIGHT: f32 = LIST_PADDING + 6.5 * MENU_ROW_HEIGHT;
 const PREVIEW_GAP: f32 = 2.;
 const PREVIEW_PADDING: f32 = 12.;
 
 struct FontPreview {
     content: Div,
     background: u32,
+    label_color: u32,
     lines: usize,
     line_height: f32,
 }
 
 impl FontPreview {
     fn fit(&self, available: f32) -> (f32, f32) {
-        let desired = self.lines as f32 * self.line_height + 2. * PREVIEW_PADDING;
+        let label = PICKER_LABEL.style().line_height + PREVIEW_LABEL_GAP;
+        let desired = label + self.lines as f32 * self.line_height + 2. * PREVIEW_PADDING;
         let height = desired.min(available.max(self.line_height));
-        let padding = PREVIEW_PADDING.min((height - self.line_height) / 2.);
+        let padding = ((height - label - self.line_height) / 2.).clamp(0., PREVIEW_PADDING);
         (height, padding)
     }
 }
@@ -30,38 +34,12 @@ struct ListLayout {
 }
 
 impl ListLayout {
-    const ONE_ROW: f32 = LIST_PADDING * 2. + MENU_ROW_HEIGHT;
-    const HALF_ROW: f32 = MENU_ROW_HEIGHT / 2.;
-
-    fn minimum(count: usize) -> f32 {
-        if count == 1 {
-            Self::ONE_ROW
-        } else {
-            LIST_PADDING + MENU_ROW_HEIGHT + Self::HALF_ROW
-        }
-    }
-
     fn fit(count: usize, available: f32) -> Self {
-        let height = LIST_PADDING * 2. + count as f32 * MENU_ROW_HEIGHT;
-        if count <= MAX_ROWS && height <= available {
-            return Self {
-                height,
-                full_rows: count,
-            };
-        }
-        // Padding scrolls with the rows. Only one end is visible at a time.
-        let full_rows = ((available - LIST_PADDING - Self::HALF_ROW) / MENU_ROW_HEIGHT) as usize;
-        let full_rows = full_rows.min(MAX_ROWS - 1);
-        if full_rows == 0 {
-            return Self {
-                height: Self::ONE_ROW,
-                full_rows: 1,
-            };
-        }
-        Self {
-            height: LIST_PADDING + full_rows as f32 * MENU_ROW_HEIGHT + Self::HALF_ROW,
-            full_rows,
-        }
+        let natural = 2. * LIST_PADDING + count as f32 * MENU_ROW_HEIGHT;
+        let height = natural.min(available).min(MAX_LIST_HEIGHT);
+        // Only the initial scroll position needs a count of complete rows.
+        let full_rows = ((height - LIST_PADDING) / MENU_ROW_HEIGHT) as usize;
+        Self { height, full_rows }
     }
 }
 
@@ -238,6 +216,7 @@ impl Choice {
                     .whitespace_normal()
                     .child(KERNING_SAMPLE),
                 background: p.surface(Surface::Menu),
+                label_color: p.dim,
                 lines: 2,
                 line_height: Typography::FontPreview.style().line_height,
             }),
@@ -270,6 +249,7 @@ impl Choice {
                 Some(FontPreview {
                     content: code,
                     background: p.bg,
+                    label_color: p.code_dim,
                     lines: lines.len(),
                     line_height: metrics.line_height,
                 })
@@ -653,8 +633,7 @@ impl Viewer {
             let mut panel = panel.w(trigger.size.width * entrance.scale);
             let mut header = 0.;
             if let Some(preview) = preview {
-                let (height, padding) =
-                    preview.fit(available - ListLayout::minimum(count) - PREVIEW_GAP);
+                let (height, padding) = preview.fit(available - MIN_LIST_HEIGHT - PREVIEW_GAP);
                 header = height + PREVIEW_GAP;
                 let sample = surface(preview.background)
                     .id("font-preview")
@@ -665,6 +644,7 @@ impl Viewer {
                     .px_4()
                     .py(dp(padding))
                     .overflow_scroll()
+                    .child(preview_label(preview.label_color))
                     .child(preview.content);
                 panel = panel.child(entrance.surface(sample));
             }
@@ -685,16 +665,17 @@ mod tests {
     use crate::theme::InterfaceColors;
 
     #[test]
-    fn settings_list_keeps_both_insets_only_when_every_row_fits() {
+    fn settings_list_uses_available_space_up_to_the_half_row_cap() {
         for (count, available, expected, rows) in [
             (1, 48., 48., 1),
-            (2, 63., 48., 1),
-            (2, 64., 64., 1),
-            (4, 168., 168., 4),
-            (5, 184., 184., 4),
-            (5, 207., 184., 4),
+            (2, 63., 63., 1),
+            (5, 163., 163., 3),
+            (5, 164., 164., 4),
+            (5, 207., 207., 5),
             (5, 208., 208., 5),
-            (7, 288., 288., 7),
+            (6, 480., 248., 6),
+            (7, 263., 263., 6),
+            (7, 288., 264., 6),
             (8, 480., 264., 6),
         ] {
             let list = ListLayout::fit(count, available);

@@ -710,8 +710,12 @@ fn settings_preview_fonts_without_committing_and_restore_the_preferred_editor(
     let face = trigger(cx, Setting::InterfaceFont);
     focus(cx, &face);
     press(cx, "enter");
+    advance_animation(cx, 150);
     press(cx, "down");
-    assert!(cx.debug_bounds("Preview macOS System").is_some());
+    let label = cx.debug_bounds("Preview label").unwrap();
+    let sentence = cx.debug_bounds("Preview macOS System").unwrap();
+    assert_eq!(label.left(), sentence.left());
+    assert_eq!(label.bottom() + px(6.), sentence.top());
     press(cx, "escape");
     assert!(focused(cx, &face));
     assert_eq!(
@@ -724,11 +728,16 @@ fn settings_preview_fonts_without_committing_and_restore_the_preferred_editor(
     advance_animation(cx, 150);
     press(cx, "home");
     let bounds = cx.debug_bounds("Font preview").unwrap();
+    let label = cx.debug_bounds("Preview label").unwrap();
+    let first = cx.debug_bounds("Code preview line 0").unwrap();
+    assert_eq!(label.left(), first.left());
+    assert_eq!(label.bottom() + px(6.), first.top());
     let fonts = cx.update(|_, cx| view.read(cx).code_fonts.clone());
     for family in fonts {
         let id = format!("Preview {family}").leak();
         assert!(cx.debug_bounds(id).is_some());
         assert_eq!(cx.debug_bounds("Font preview").unwrap(), bounds);
+        assert_eq!(cx.debug_bounds("Preview label").unwrap(), label);
         for id in ["Code preview line 0", "Code preview line 7"] {
             let line = cx.debug_bounds(id).unwrap();
             assert_eq!(line.size.height, px(18.));
@@ -1004,6 +1013,41 @@ fn settings_scroll_hint_keeps_the_checked_theme_visible_and_padding_at_the_ends(
 }
 
 #[gpui::test]
+fn settings_code_fonts_fill_the_space_left_by_the_preview(cx: &mut gpui::TestAppContext) {
+    use crate::interface::settings_menu::Setting;
+    let repo = panels::comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    cx.simulate_resize(size(px(850.), px(540.)));
+    let (trigger, scroll) = cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.open_panel(Page::Settings, w, cx);
+            v.panel_slide.finish();
+            (
+                v.setting_triggers[Setting::CodeFont as usize].focus.clone(),
+                v.settings_scroll.clone(),
+            )
+        })
+    });
+    cx.run_until_parked();
+    focus(cx, &trigger);
+    // Leave 207 px for choices above the trigger, after the preview and gaps.
+    let row = cx.debug_bounds("Code font").unwrap();
+    scroll.set_offset(scroll.offset() + point(px(0.), px(413.) - row.top()));
+    advance_animation(cx, 0);
+    for font in ["Hack", "Menlo", "Droid Sans Mono"] {
+        cx.update(|_, cx| view.update(cx, |v, _| v.state.code_font = font.into()));
+        press(cx, "enter");
+        advance_animation(cx, 150);
+        let list = cx.debug_bounds("Settings choices").unwrap();
+        let checked = cx.debug_bounds(font).unwrap();
+        assert_eq!(cx.debug_bounds("Font preview").unwrap().top(), px(8.));
+        assert_eq!(list.size.height, px(207.));
+        assert!(checked.top() >= list.top() && checked.bottom() <= list.bottom());
+        press(cx, "escape");
+    }
+}
+
+#[gpui::test]
 fn zoomed_font_menu_keeps_the_sample_and_options_independently_scrollable(
     cx: &mut gpui::TestAppContext,
 ) {
@@ -1052,7 +1096,10 @@ fn zoomed_font_menu_keeps_the_sample_and_options_independently_scrollable(
     let preview = cx.debug_bounds("Font preview").unwrap();
     let list = cx.debug_bounds("Settings choices").unwrap();
     assert_eq!(preview.bottom() + px(4.), list.top());
-    assert!(list.size.height >= px(128.));
+    // The preview leaves room for one complete option and both insets at 200%.
+    assert_eq!(list.size.height, px(96.));
+    let checked = cx.debug_bounds("Menlo").unwrap();
+    assert!(checked.top() >= list.top() && checked.bottom() <= list.bottom());
     let before = cx.debug_bounds("Code preview line 7").unwrap();
     assert!(
         before.bottom() > preview.bottom(),

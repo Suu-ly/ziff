@@ -114,11 +114,7 @@ impl Viewer {
             .px_4()
             .pt(dp(14.))
             .pb(dp(8.))
-            .child(
-                picker_label("Preview", p)
-                    .mb(dp(6.))
-                    .debug_selector(|| "Preview label".into()),
-            )
+            .child(preview_label(p.dim))
             .child(match setting {
                 ColorSetting::Accent => button_preview(self.colors),
                 ColorSetting::Background => workspace_preview(self.colors, &self.state.code_font),
@@ -191,14 +187,6 @@ impl Viewer {
                 p,
             ))
     }
-}
-
-fn picker_label(text: &'static str, p: Palette) -> Div {
-    row()
-        .h(dp(Typography::BodySmall.style().line_height))
-        .typography(Typography::BodySmall)
-        .text_color(rgb(p.dim))
-        .child(text)
 }
 
 // The samples use the live window palette, including its contrast adjustments.
@@ -479,11 +467,13 @@ impl PickerControl {
             .w_full()
             .when(matches!(control, Control::Saturation), |r| r.mt(dp(5.)))
             .child(
-                picker_label(control.label(), p).justify_between().child(
-                    div()
-                        .text_color(rgb(p.text))
-                        .child(format!("{}%", level * 10)),
-                ),
+                picker_label(control.label(), p.dim)
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_color(rgb(p.text))
+                            .child(format!("{}%", level * 10)),
+                    ),
             )
             .child(
                 div()

@@ -1,5 +1,10 @@
 # Ziff changelog
 
+## 3.2.1 — 2026-12-31
+
+- Interface and code font samples now have a **Preview** label that matches the color pickers.
+- Settings menus use the available space more efficiently and keep the selected font visible in short windows and at high zoom.
+
 ## 3.2.0 — 2026-12-31
 
 - Reopen the last comparison, selected group and file tabs for each checkout, including merge requests in integrated builds. Run `ziff compare` to resume or `ziff compare --source HEAD` to start fresh.
