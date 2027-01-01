@@ -9,6 +9,7 @@ pub(super) fn comparison(args: &Arguments) -> Result<Intent> {
     }
     let pin = |name: &str| -> Result<Option<String>> {
         match args.get(name).map(String::as_str) {
+            Some("latest") if name == "target-rev" => Ok(Some(EXPLICIT_LATEST.into())),
             None | Some("latest") => Ok(None),
             Some("worktree") => Ok(Some(git::WORKTREE.into())),
             Some(rev) => {
@@ -311,6 +312,28 @@ mod tests {
             ));
         }
     }
+    #[test]
+    fn explicit_latest_target_is_distinct_from_automatic() {
+        for (args, expected) in [
+            (&["compare", "--source-rev", "HEAD~1"][..], None),
+            (
+                &[
+                    "compare",
+                    "--source-rev",
+                    "HEAD~1",
+                    "--target-rev",
+                    "latest",
+                ][..],
+                Some(EXPLICIT_LATEST),
+            ),
+        ] {
+            let Intent::Compare { target_rev, .. } = parse(args).unwrap() else {
+                panic!()
+            };
+            assert_eq!(target_rev.as_deref(), expected);
+        }
+    }
+
     #[test]
     fn git_styles_keep_direct_comparisons_distinct() {
         for (args, target, source, direct) in [

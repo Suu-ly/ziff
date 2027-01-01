@@ -19,6 +19,8 @@ mod refresh;
 mod resume;
 mod revisions;
 mod server_notices;
+mod tab_close;
+pub(crate) use tab_close::{CloseAction, CloseTabs, TabMenu};
 mod workspace;
 use crate::integration::{Integration, ReviewHost, ReviewSession};
 use crate::interface::LineNumberWidths;
@@ -1173,6 +1175,17 @@ impl Viewer {
         );
     }
     pub fn revision_labels(&self, side: RefSide) -> (&str, Option<&str>) {
+        let (name, pin) = self.selected_revision(side);
+        let review = self
+            .incoming
+            .as_ref()
+            .map_or(&self.review, |next| &next.review);
+        if side.detached(review) && name == side.name(review) && pin.is_some() {
+            return ("Detached", pin);
+        }
+        (name, pin)
+    }
+    fn selected_revision(&self, side: RefSide) -> (&str, Option<&str>) {
         if let Some(next) = &self.incoming {
             return (side.name(&next.review), side.pin(&next.review.pins));
         }
@@ -1294,7 +1307,11 @@ impl Viewer {
             let mut review = git::compare_in(
                 &op,
                 git::Comparison {
-                    direct: false,
+                    mode: if request.trigger == LoadTrigger::Repository {
+                        git::ComparisonMode::Auto
+                    } else {
+                        git::ComparisonMode::Reload
+                    },
                     root: &root,
                     source: &request.source,
                     target: &request.target,
@@ -1363,6 +1380,8 @@ impl Viewer {
                             this.workspace.reset(this.mode());
                             // Commit contents are immutable. Keep the measured list and its folds.
                             this.review.refs = review.refs;
+                            this.review.source_detached = review.source_detached;
+                            this.review.target_detached = review.target_detached;
                             this.review.remote = review.remote;
                             this.review.pins = review.pins;
                             this.workspace_changed(cx);

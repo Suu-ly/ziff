@@ -1,3 +1,4 @@
+mod automatic;
 mod automation;
 mod color_picker;
 mod context;
@@ -308,7 +309,7 @@ fn merge_base_stats_layout_notes_and_refresh() {
         note.format(&updated, None),
         "File: edit.ts:1-2\nReviewer note: Use a named constant."
     );
-    assert!(git::compare(root, "main", "main").unwrap().files.is_empty());
+    assert!(git::compare(root, "main", "main").unwrap().pins.automatic());
 
     let line = f.lines.iter().position(|line| line.old == Some(1)).unwrap();
     let start = Pos {
@@ -1450,10 +1451,10 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
     click(cx, "Source commit");
     cx.update(|_, cx| {
         let picker = view.read(cx).picker.as_ref().unwrap();
-        assert_eq!(&*picker.results, &[1, 0]);
+        assert_eq!(&*picker.results, &[1, 2, 0]);
         assert_eq!(picker.worktree_row(), Some(1));
         assert!(picker.history_message.is_some());
-        assert!(picker.commit_choice(0).pinned_sha.is_none());
+        assert_eq!(picker.actions.latest, Some(2));
     });
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -3111,9 +3112,16 @@ fn first_comparison_uses_the_saved_layout_while_loading(cx: &mut gpui::TestAppCo
         crate::fonts::register(cx).unwrap();
         gpui_component::init(cx);
     });
+    run(root, &["branch", "unchanged", "main"]);
     for (theme, split, branch, exclude, expected) in [
         ("GitHub Light", true, "feature", "", "sidebar-0"),
-        ("GitHub Dark", false, "main", "", "No changes to review"),
+        (
+            "GitHub Dark",
+            false,
+            "unchanged",
+            "",
+            "No changes to review",
+        ),
         (
             "GitHub Light",
             false,
@@ -4173,7 +4181,7 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
                     let p = v.picker.as_ref().unwrap();
                     assert!(!p.loading_history);
                     assert!(std::sync::Arc::ptr_eq(&p.commits, &cached_history));
-                    assert_eq!(p.selected, 10);
+                    assert_eq!(p.results[p.selected], 10);
                     assert_eq!(p.counts.get(&10), Some(&Some((40 * 42, 0))));
                     v.pick_revision(kind, w, cx);
                 })
@@ -5188,6 +5196,8 @@ fn diff_context_menu_and_floating_find(cx: &mut gpui::TestAppContext) {
                     .as_ref()
                     .unwrap()
                     .target
+                    .as_ref()
+                    .unwrap()
                     .editor
                     .as_ref()
                     .unwrap();
@@ -5293,8 +5303,8 @@ fn diff_context_menu_and_floating_find(cx: &mut gpui::TestAppContext) {
     menu_at(cx, header.center(), true);
     cx.update(|_, cx| {
         let menu = view.read(cx).diff_menu.as_ref().unwrap();
-        assert_eq!(menu.target.path, Path::new("gone.ts"));
-        assert!(menu.target.editor.is_none());
+        assert_eq!(menu.target.as_ref().unwrap().path, Path::new("gone.ts"));
+        assert!(menu.target.as_ref().unwrap().editor.is_none());
     });
     cx.simulate_keystrokes("enter");
     assert_eq!(clipboard(cx), "gone.ts");

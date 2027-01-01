@@ -131,9 +131,9 @@ impl DiffLocation {
     }
 }
 
-fn secondary_click(
-    cx: &Context<Viewer>,
-    open: impl Fn(&mut Viewer, Point<Pixels>, &mut Window, &mut Context<Viewer>) + 'static,
+pub(super) fn secondary_click<T: 'static>(
+    cx: &Context<T>,
+    open: impl Fn(&mut T, Point<Pixels>, &mut Window, &mut Context<T>) + 'static,
 ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
     cx.listener(move |viewer, event: &MouseDownEvent, w, cx| {
         if event.button == MouseButton::Right
@@ -170,6 +170,7 @@ impl MenuTarget {
 }
 
 enum MenuOrigin {
+    Tab(TabMenu),
     Document(DocumentTarget, Option<CodeWord>, usize),
     FileHeader(DocumentTarget),
     Folder(navigation_ui::TreeFolder),
@@ -180,7 +181,7 @@ impl MenuOrigin {
     fn subject(&self) -> Option<Subject> {
         match self {
             Self::Document(_, _, index) => Some(Subject::File(*index)),
-            Self::FileHeader(_) => None,
+            Self::FileHeader(_) | Self::Tab(_) => None,
             Self::Tree(file) => Some(Subject::File(file.index)),
             Self::Folder(dir) => Some(Subject::Folder(dir.path.clone())),
         }
@@ -189,6 +190,7 @@ impl MenuOrigin {
     fn current(&self, view: &Viewer) -> bool {
         match self {
             Self::Document(document, _, _) | Self::FileHeader(document) => document.current(view),
+            Self::Tab(tab) => tab.current(view),
             Self::Folder(folder) => folder.current(view),
             Self::Tree(file) => file.current(view),
         }
@@ -197,6 +199,7 @@ impl MenuOrigin {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Item {
+    Close(CloseAction),
     AddGroup,
     RemoveGroup,
     Definition,
@@ -209,8 +212,16 @@ enum Item {
     Copy,
 }
 
+struct MenuContent {
+    origin: MenuOrigin,
+    target: Option<MenuTarget>,
+    items: Vec<Item>,
+    text: Option<String>,
+    note_range: Option<(Pos, Pos)>,
+}
+
 pub(crate) struct DiffMenu {
-    pub(crate) target: MenuTarget,
+    pub(crate) target: Option<MenuTarget>,
     origin: MenuOrigin,
     items: Vec<Item>,
     position: Point<Pixels>,
@@ -291,12 +302,18 @@ impl DiffMenu {
     }
 
     fn enabled(&self, item: Item, can_edit_notes: bool) -> bool {
-        item != Item::Note || (can_edit_notes && self.note_range.is_some())
+        match item {
+            Item::Close(action) => {
+                matches!(&self.origin, MenuOrigin::Tab(tab) if tab.count(action) != 0)
+            }
+            Item::Note => can_edit_notes && self.note_range.is_some(),
+            _ => true,
+        }
     }
 
     fn navigate(&mut self, delta: isize, can_edit_notes: bool) {
         let items = &self.items;
-        loop {
+        for _ in 0..items.len() {
             self.selected =
                 (self.selected as isize + delta).rem_euclid(items.len() as isize) as usize;
             if self.enabled(items[self.selected], can_edit_notes) {
@@ -387,7 +404,7 @@ impl Viewer {
             MenuOrigin::Document(_, word, _) => {
                 (*word, self.selected_code().filter(|s| !s.is_empty()))
             }
-            MenuOrigin::Tree(_) | MenuOrigin::Folder(_) | MenuOrigin::FileHeader(_) => (None, None),
+            _ => (None, None),
         };
         let note_range = if text.is_none() || self.files.enabled {
             None
@@ -428,12 +445,68 @@ impl Viewer {
         if text.is_some() {
             items.push(Item::Copy);
         }
+        self.show_context_menu(
+            MenuContent {
+                origin,
+                target: Some(target),
+                items,
+                text,
+                note_range,
+            },
+            position,
+            w,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_tab_menu(
+        &mut self,
+        id: crate::snapshot::TabId,
+        position: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = TabMenu::new(self, id) else {
+            return;
+        };
+        let items = [CloseAction::One, CloseAction::Others, CloseAction::All]
+            .into_iter()
+            .map(Item::Close)
+            .collect();
+        self.show_context_menu(
+            MenuContent {
+                origin: MenuOrigin::Tab(tab),
+                target: None,
+                items,
+                text: None,
+                note_range: None,
+            },
+            position,
+            w,
+            cx,
+        );
+    }
+
+    fn show_context_menu(
+        &mut self,
+        content: MenuContent,
+        position: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let MenuContent {
+            origin,
+            target,
+            items,
+            text,
+            note_range,
+        } = content;
         let focus = cx.focus_handle();
         let return_focus = w.focused(cx);
         self.selection_drag = None;
         self.cancel_definition();
         self.hover.reset();
-        self.diff_menu = Some(DiffMenu {
+        let mut menu = DiffMenu {
             origin,
             target,
             items,
@@ -446,7 +519,11 @@ impl Viewer {
             submenu_scroll: ScrollHandle::new(),
             focus: focus.clone(),
             return_focus,
-        });
+        };
+        if !menu.enabled(menu.items[0], self.can_edit_notes()) {
+            menu.navigate(1, self.can_edit_notes());
+        }
+        self.diff_menu = Some(menu);
         w.focus(&focus);
         cx.notify();
     }
@@ -510,6 +587,11 @@ impl Viewer {
             return;
         }
         match item {
+            Item::Close(action) => {
+                if let MenuOrigin::Tab(tab) = menu.origin {
+                    self.request_tab_close(tab.request(action), w, cx);
+                }
+            }
             Item::AddGroup => unreachable!(),
             Item::RemoveGroup => {
                 if self.valid_group_menu(&menu)
@@ -524,7 +606,7 @@ impl Viewer {
                 }
             }
             Item::Open => {
-                if let Some(editor) = menu.target.editor {
+                if let Some(editor) = menu.target.and_then(|t| t.editor) {
                     self.open_target(editor, cx);
                 }
             }
@@ -534,11 +616,15 @@ impl Viewer {
                 }
             }
             Item::FileView => {
-                if let Some(destination) = menu.target.file_view {
+                if let Some(destination) = menu.target.and_then(|t| t.file_view) {
                     self.open_in_file_view(destination, w, cx);
                 }
             }
-            Item::Path => self.copy_file_path(menu.target.path, cx),
+            Item::Path => {
+                if let Some(target) = menu.target {
+                    self.copy_file_path(target.path, cx)
+                }
+            }
             Item::Find => self.show_find(menu.text, w, cx),
             Item::Note => {
                 if let Some(range) = menu.note_range {
@@ -615,6 +701,7 @@ impl Viewer {
             }))
             .children(menu.items.iter().copied().enumerate().map(|(i, item)| {
                 let (title, symbol) = match item {
+                    Item::Close(action) => (action.label(), Symbol::Close),
                     Item::AddGroup => ("Add to group", Symbol::CategoryPlus),
                     Item::RemoveGroup => ("Remove from group", Symbol::Close),
                     Item::Definition => ("Go to Definition", Symbol::SourceCode),
@@ -649,7 +736,7 @@ impl Viewer {
                     .when(item == Item::AddGroup, |r| {
                         r.child(Symbol::Disclosure.icon(p.dim))
                     })
-                    .when(!enabled, |r| {
+                    .when(!enabled && item == Item::Note, |r| {
                         let reason = if self.can_edit_notes() {
                             "Select a range on one side to add a note"
                         } else {

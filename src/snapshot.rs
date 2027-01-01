@@ -751,9 +751,22 @@ impl Workspace {
         tab.pending_scroll = Some(closed.offset);
     }
 
-    pub fn close(&mut self, index: usize) {
+    pub fn close_matching(&mut self, closes: impl Fn(TabId) -> bool) {
+        let closed_active = self.tab().is_some_and(|tab| closes(tab.id));
+        // Reopening pops the leftmost closed tab first, restoring original positions.
+        for index in (0..self.tabs.len()).rev() {
+            if closes(self.tabs[index].id) {
+                self.remove_tab(index);
+            }
+        }
+        self.reindex_tabs();
+        if closed_active {
+            self.record_visit();
+        }
+    }
+
+    fn remove_tab(&mut self, index: usize) {
         let tab = self.tabs.remove(index);
-        let closed_active = self.active == Some(index);
         if self.closed.len() == CLOSED_TAB_LIMIT {
             self.closed.pop_front();
         }
@@ -766,7 +779,6 @@ impl Workspace {
             selection: tab.selection,
             show_text: tab.show_text,
         });
-        self.reindex_tabs();
         self.active = self.active.and_then(|active| {
             (!self.tabs.is_empty()).then(|| {
                 if active > index {
@@ -776,10 +788,8 @@ impl Workspace {
                 }
             })
         });
-        if closed_active {
-            self.record_visit();
-        }
     }
+
     pub fn request_listing(&mut self, revision: &(PathBuf, String)) -> ListingRequest {
         if &self.request.revision != revision
             || self.request.result.get().is_some_and(Result::is_err)
@@ -966,7 +976,7 @@ mod tests {
         assert_eq!(files.tab_index(first.id), None);
         assert_eq!(files.finish_load(first, Document::Binary), None);
         let (replaced, _) = files.start_load().unwrap();
-        files.close(0);
+        files.close_matching(|id| id == replaced.id);
         assert_eq!(files.active, Some(0));
         assert_eq!(files.tab_index(second.id), Some(0));
         assert_eq!(files.tab_for_path(Path::new("b/same.rs")), Some(0));
@@ -991,7 +1001,7 @@ mod tests {
         let focus = || cx.update(|cx| cx.focus_handle());
         for name in &names {
             files.open_new(Path::new(name), OpenMode::Preview, focus());
-            files.close(0);
+            files.close_matching(|_| true);
         }
         assert_eq!(files.closed.len(), 50);
         assert_eq!(files.closed.front().unwrap().path, Path::new("5"));

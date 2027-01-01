@@ -13,16 +13,16 @@ fn target() -> Value {
 pub(super) fn review() -> Value {
     let side = object(json!({
         "branch":{"type":"string"},
-        "revision":{"enum":["latest", "worktree", "commit"]},
+        "revision":{"enum":["latest", "worktree", "commit", "auto"]},
         "commit":{"type":"string", "description":"Underlying Git commit"},
-        "snapshot":{"type":"string", "description":"Displayed revision, possibly a merge base or private worktree ID"}
+        "snapshot":{"type":"string", "description":"Displayed revision, possibly a first parent, empty tree, merge base or private worktree ID"}
     }));
     object(json!({
         "status":{"const":"ready"},
         "review":{"type":"string", "description":"Opaque ID for this comparison. Pass as --review."},
         "directory":{"type":"string"},
         "source":side, "target":side,
-        "base_kind":{"enum":["target","merge-base"]},
+        "base_kind":{"enum":["target","merge-base","first-parent","empty-tree"]},
         "merge_request":{"oneOf":[target(), {"type":"null"}]},
         "draft_open":{"type":"boolean"}
     }))

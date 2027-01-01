@@ -49,8 +49,12 @@ pub(super) const COMPARE: Guide = Guide {
     guidance: "Without comparison options, resume this checkout or use its default comparison on first visit.
 Saved Git comparisons open locally. If a remote tip changed, choose Update to fetch it.
 Use ziff compare --source HEAD for a fresh comparison against the default branch.
-Auto uses the merge base unless a commit or target revision is pinned.
+On the same branch, the automatic target follows the source commit's first parent.
+Use --target-rev latest to compare an older source against the branch tip.
+Different branches use the merge base unless a commit or target revision is pinned.
 Use --mode direct for the target tip or --source-rev worktree for local edits.
+When branch names are known, pass them as --source and --target and pin commits
+with --source-rev and --target-rev to keep the branch names in the pickers.
 On ready, save review for notes and groups. Changing comparisons invalidates it.",
     example: "ziff compare --source topic --target main --json",
     schema: schema::review,

@@ -105,12 +105,12 @@ fn read_log(root: &Path, options: &[&str], revisions: &[&str]) -> Result<Vec<Com
 }
 
 pub fn line_counts(root: &Path, commit: &Commit) -> Result<(usize, usize)> {
-    diff_counts(
-        &Operation::default(),
-        root,
-        commit.first_parent.as_deref(),
-        &commit.sha,
-    )
+    let op = Operation::default();
+    let parent = match &commit.first_parent {
+        Some(id) => Some(id.clone()),
+        None => op.first_parent(root, &commit.sha)?,
+    };
+    diff_counts(&op, root, parent.as_deref(), &commit.sha)
 }
 
 pub fn worktree_line_counts(

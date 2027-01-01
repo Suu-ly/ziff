@@ -34,14 +34,14 @@ pub(super) fn branch_identity(
 ) -> Result<Option<String>> {
     if session.is_some()
         || r.pins.source.is_some()
-        || r.pins.target.is_some()
+        || (r.pins.target.is_some() && !r.pins.automatic())
         || r.remote.source.is_some()
         || r.remote.target.is_some()
     {
         return Ok(None);
     }
     let resolve = |name: &str| {
-        let mut matches = r.refs.iter().filter(|b| b.name == name || b.full == name);
+        let mut matches = r.refs.iter().filter(|b| b.matches_name(name));
         let first = matches.next()?;
         matches.next().is_none().then(|| first.full.clone())
     };

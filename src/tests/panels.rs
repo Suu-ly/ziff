@@ -1040,7 +1040,9 @@ fn find_notices_align_with_match_case_icon_at_every_zoom(cx: &mut gpui::TestAppC
 }
 
 #[gpui::test]
-fn commit_pickers_search_one_unpinned_tip_on_both_sides(cx: &mut gpui::TestAppContext) {
+fn commit_pickers_separate_latest_from_the_pinnable_tip_on_both_sides(
+    cx: &mut gpui::TestAppContext,
+) {
     use crate::navigation::{PickerKind, RefSide};
     let repo = comparison(1);
     run(
@@ -1060,7 +1062,7 @@ fn commit_pickers_search_one_unpinned_tip_on_both_sides(cx: &mut gpui::TestAppCo
             let picker = view.read(cx).picker.as_ref().unwrap();
             assert_eq!(
                 picker.results.len(),
-                if side == RefSide::Source { 3 } else { 1 }
+                if side == RefSide::Source { 4 } else { 2 }
             );
             picker.commits[0].clone()
         });
@@ -1069,19 +1071,19 @@ fn commit_pickers_search_one_unpinned_tip_on_both_sides(cx: &mut gpui::TestAppCo
             cx.run_until_parked();
             cx.update(|_, cx| {
                 let picker = view.read(cx).picker.as_ref().unwrap();
-                let mut tips = picker
-                    .results
-                    .iter()
-                    .filter(|&&id| picker.worktree_row() != Some(id))
-                    .map(|&id| picker.commit_choice(id))
-                    .filter(|choice| choice.commit.sha == tip.sha);
-                assert!(tips.next().unwrap().pinned_sha.is_none());
-                assert!(tips.next().is_none());
+                let latest = picker.actions.latest.unwrap();
+                assert_eq!(
+                    picker.results.contains(&latest),
+                    matches!(query, "" | "Latest")
+                );
+                if query != "Latest" || tip.subject.contains("Latest") {
+                    assert_eq!(picker.results.iter().filter(|&&id| id == 0).count(), 1);
+                }
             });
         }
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        cx.update(|_, cx| assert!(!view.read(cx).review.pins.exact()));
+        cx.update(|_, cx| assert_eq!(side.pin(&view.read(cx).review.pins), Some(tip.sha.as_str())));
     }
 }
 
@@ -2258,7 +2260,7 @@ fn picker_rows_start_at_the_field_and_keep_bottom_padding(cx: &mut gpui::TestApp
         (
             PickerKind::Commit(RefSide::Source),
             "worktree-11",
-            "commit-7",
+            "commit-6",
             "commit-10",
         ),
     ] {

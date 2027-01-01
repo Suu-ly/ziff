@@ -180,7 +180,7 @@ fn open_file_header_menu(view: &Entity<Viewer>, cx: &mut VisualTestContext) {
     cx.run_until_parked();
     cx.update(|_, cx| {
         let menu = view.read(cx).diff_menu.as_ref().unwrap();
-        assert_eq!(menu.target.path, Path::new("b.rs"));
+        assert_eq!(menu.target.as_ref().unwrap().path, Path::new("b.rs"));
     });
 }
 
@@ -842,4 +842,31 @@ fn fold_control_keeps_keyboard_focus_across_rebuilds(cx: &mut gpui::TestAppConte
             keystroke: gpui::Keystroke::parse("enter").unwrap(),
         });
     }
+}
+
+#[gpui::test]
+fn tab_menu_confirmation_cannot_close_files_after_switching_views(app: &mut gpui::TestAppContext) {
+    let repo = source_files();
+    let (_data, view, cx) = open_view(&repo, app);
+    show_source(&view, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.open_snapshot_file(Path::new("c.rs"), OpenMode::Permanent, cx);
+        })
+    });
+    advance_animation(cx, 0);
+    groups::menu(cx, "tab-b.rs");
+    groups::click(cx, "Context Close All");
+    advance_animation(cx, 200);
+    let confirm = cx.debug_bounds("Close All").unwrap().center();
+    before_click(&view, cx, confirm, |v, w, cx| {
+        v.switch_view(false, w, cx);
+        v.switch_view(true, w, cx);
+    });
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.group_dialog.is_none());
+        assert_eq!(v.files.tabs.len(), 2);
+        assert_eq!(v.files.tab().unwrap().path, Path::new("c.rs"));
+    });
 }

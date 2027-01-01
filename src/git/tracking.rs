@@ -41,7 +41,7 @@ impl Branch {
     pub(crate) fn tracking_ref<'a>(branches: &'a [Self], name: &str) -> Option<TrackingRef<'a>> {
         branches
             .iter()
-            .find(|branch| branch.remote && (branch.name == name || branch.full == name))
+            .find(|branch| branch.remote && branch.matches_name(name))
             .map(|branch| TrackingRef::Existing(&branch.full))
     }
 }

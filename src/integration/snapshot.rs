@@ -127,7 +127,7 @@ impl Snapshot {
         let mut review = git::compare_in(
             op,
             git::Comparison {
-                direct: false,
+                mode: git::ComparisonMode::Explicit,
                 root,
                 source: &self.source,
                 target: &self.destination,

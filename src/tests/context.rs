@@ -483,7 +483,7 @@ fn short_documents_and_file_tree_keep_the_preview_and_selection(cx: &mut gpui::T
     let target_line = |cx: &mut VisualTestContext| {
         cx.update(|_, cx| {
             let menu = view.read(cx).diff_menu.as_ref().unwrap();
-            menu.target.editor.as_ref().unwrap().line
+            menu.target.as_ref().unwrap().editor.as_ref().unwrap().line
         })
     };
     assert_eq!(target_line(cx), 2);
@@ -655,6 +655,8 @@ fn code_and_gutters_open_the_renamed_source_at_the_paired_line(cx: &mut gpui::Te
                     .as_ref()
                     .unwrap()
                     .target
+                    .as_ref()
+                    .unwrap()
                     .editor
                     .as_ref()
                     .unwrap();
@@ -943,4 +945,107 @@ fn no_editors_keeps_internal_navigation_and_copying(cx: &mut gpui::TestAppContex
         cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap()),
         "file00.txt"
     );
+}
+
+#[gpui::test]
+fn tab_menu_preserves_preview_and_reopen_order(app: &mut gpui::TestAppContext) {
+    use super::groups::click;
+    let repo = panels::comparison(3);
+    let (_data, view, cx) = open_view(&repo, app);
+    change_view(cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.open_snapshot_file(Path::new("file00.txt"), OpenMode::Permanent, cx);
+            v.open_snapshot_file(Path::new("file01.txt"), OpenMode::Preview, cx);
+            v.open_snapshot_file(Path::new("file02.txt"), OpenMode::Permanent, cx);
+        })
+    });
+    advance_animation(cx, 0);
+    let paths = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            view.read(cx)
+                .files
+                .tabs
+                .iter()
+                .map(|t| t.path.display().to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    let original = ["file00.txt", "file01.txt", "file02.txt"];
+    menu(cx, "tab-file01.txt", MouseButton::Left);
+    advance_animation(cx, 200);
+    click(cx, "Context Close Others");
+    advance_animation(cx, 200);
+    assert_eq!(paths(cx), original);
+    keyboard::press(cx, "escape");
+    cx.update(|_, cx| {
+        let files = &view.read(cx).files;
+        assert_eq!(files.active, Some(2));
+        assert_eq!(files.preview_tab, Some(files.tabs[1].id));
+    });
+    groups::menu(cx, "tab-file01.txt");
+    click(cx, "Context Close Others");
+    advance_animation(cx, 200);
+    click(cx, "Close Others");
+    assert_eq!(paths(cx), ["file01.txt"]);
+    cx.update(|_, cx| {
+        let files = &view.read(cx).files;
+        assert_eq!(files.preview_tab, Some(files.tab().unwrap().id));
+    });
+    keyboard::press(cx, "cmd-shift-t");
+    keyboard::press(cx, "cmd-shift-t");
+    assert_eq!(paths(cx), original);
+    groups::menu(cx, "tab-file00.txt");
+    click(cx, "Context Close All");
+    advance_animation(cx, 200);
+    assert_eq!(paths(cx), original);
+    click(cx, "Close All");
+    assert!(paths(cx).is_empty());
+    assert!(cx.update(|_, cx| view.read(cx).files.enabled));
+    for _ in 0..3 {
+        keyboard::press(cx, "cmd-shift-t");
+    }
+    assert_eq!(paths(cx), original);
+}
+
+#[gpui::test]
+fn tab_menu_uses_actual_count_and_rejects_stale_file_actions(app: &mut gpui::TestAppContext) {
+    use super::groups::{click, menu};
+    let repo = panels::comparison(3);
+    let (_data, view, cx) = open_view(&repo, app);
+    change_view(cx);
+    let open = |cx: &mut VisualTestContext, path: &str| {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.open_snapshot_file(Path::new(path), OpenMode::Permanent, cx)
+            })
+        });
+        advance_animation(cx, 0);
+    };
+    open(cx, "file00.txt");
+    open(cx, "file01.txt");
+    menu(cx, "tab-file00.txt");
+    click(cx, "Context Close All");
+    advance_animation(cx, 200);
+    open(cx, "file02.txt");
+    assert!(cx.update(|_, cx| view.read(cx).group_dialog.is_none()));
+    menu(cx, "tab-file01.txt");
+    click(cx, "Context Close");
+    cx.update(|_, cx| {
+        let files = &view.read(cx).files;
+        assert_eq!(files.tabs.len(), 2);
+        assert_eq!(files.tab().unwrap().path, Path::new("file02.txt"));
+    });
+    menu(cx, "tab-file00.txt");
+    click(cx, "Context Close Others");
+    cx.update(|_, cx| {
+        let files = &view.read(cx).files;
+        assert_eq!(files.tabs.len(), 1);
+        assert_eq!(files.tab().unwrap().path, Path::new("file00.txt"));
+    });
+    menu(cx, "tab-file00.txt");
+    click(cx, "Context Close Others");
+    assert!(cx.debug_bounds("Context Close All").is_some());
+    click(cx, "Context Close All");
+    assert!(cx.update(|_, cx| view.read(cx).files.tabs.is_empty()));
 }

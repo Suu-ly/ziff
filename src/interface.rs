@@ -778,6 +778,7 @@ impl Viewer {
                 } else {
                     match pin {
                         Some(crate::git::WORKTREE) => "Uncommitted",
+                        Some(crate::git::AUTO) => "Auto",
                         Some(sha) => sha.get(..7).unwrap_or(sha),
                         None => "Latest",
                     }
@@ -792,10 +793,10 @@ impl Viewer {
                 } else {
                     format!(
                         "{caption} commit · {}",
-                        if pin == Some(crate::git::WORKTREE) {
-                            crate::git::WORKTREE_LABEL
-                        } else {
-                            pin.unwrap_or("Latest")
+                        match pin {
+                            Some(crate::git::WORKTREE) => crate::git::WORKTREE_LABEL,
+                            Some(crate::git::AUTO) => "Auto",
+                            _ => pin.unwrap_or("Latest"),
                         }
                     )
                 };
@@ -3278,7 +3279,11 @@ impl Render for Viewer {
         {
             self.clear_settings_menu(cx);
         }
-        if self.group_dialog.is_some() && !self.groups_ready() {
+        if self
+            .group_dialog
+            .as_ref()
+            .is_some_and(|dialog| !dialog.current(self))
+        {
             self.dismiss_group_dialog(w, cx);
         }
         let p = self.colors;

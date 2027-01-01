@@ -1,6 +1,53 @@
 use super::picker_text::PickerText;
 use super::*;
 
+struct CloseCopy {
+    title: String,
+    message: String,
+    confirm: &'static str,
+}
+
+impl CloseCopy {
+    fn for_request(request: &CloseTabs) -> Self {
+        Self::for_action(request.menu.mode, request.action, request.count())
+    }
+
+    fn for_action(mode: WorkspaceMode, action: CloseAction, count: usize) -> Self {
+        match (mode, action, count) {
+            (WorkspaceMode::Diff, CloseAction::Others, 1) => Self {
+                title: "Close the other group?".into(),
+                message: "All files in the other group will return to Unassigned.".into(),
+                confirm: action.label(),
+            },
+            (WorkspaceMode::Diff, CloseAction::Others, _) => Self {
+                title: format!("Close the other {count} groups?"),
+                message: "All files in the other groups will return to Unassigned.".into(),
+                confirm: action.label(),
+            },
+            (WorkspaceMode::Diff, _, 1) => Self {
+                title: "Close group?".into(),
+                message: "All files in this group will return to Unassigned.".into(),
+                confirm: CloseAction::One.label(),
+            },
+            (WorkspaceMode::Diff, _, _) => Self {
+                title: format!("Close all {count} groups?"),
+                message: "All files in these groups will return to Unassigned.".into(),
+                confirm: action.label(),
+            },
+            (WorkspaceMode::File, _, _) => Self {
+                title: if action == CloseAction::Others {
+                    "Close other tabs?"
+                } else {
+                    "Close all tabs?"
+                }
+                .into(),
+                message: format!("You are about to close {count} tabs. Are you sure?"),
+                confirm: action.label(),
+            },
+        }
+    }
+}
+
 impl Viewer {
     // GPUI can deliver a release to the previous frame after another dialog opens.
     fn group_action(
@@ -83,7 +130,13 @@ impl Viewer {
             .children(message)
     }
 
-    fn close_group_panel(&self, width: Pixels, cx: &Context<Self>) -> Stateful<Div> {
+    fn close_tabs_panel(
+        &self,
+        request: &CloseTabs,
+        width: Pixels,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let copy = CloseCopy::for_request(request);
         let p = self.colors.for_dialog();
         popup_surface("close-group", p, self.state.zoom)
             .debug_selector(|| "Confirm close group".into())
@@ -91,13 +144,14 @@ impl Viewer {
             .rounded(dp(28.))
             .p(dp(24.))
             .child(
-                label("Close group?", p.text)
+                label(copy.title, p.text)
                     .debug_selector(|| "Close group title".into())
                     .mb(dp(16.))
                     .typography(Typography::TitleMedium),
             )
             .child(
-                label("All files in this group will return to Unassigned.", p.dim)
+                label(copy.message, p.dim)
+                    .whitespace_normal()
                     .debug_selector(|| "Close group body".into())
                     .mb(dp(24.)),
             )
@@ -120,7 +174,7 @@ impl Viewer {
                     .child(
                         button(
                             "confirm-group-close",
-                            "Close",
+                            copy.confirm,
                             true,
                             p,
                             cx,
@@ -146,11 +200,11 @@ impl Viewer {
                 self.group_name_panel(error.as_deref(), w, cx, entrance.scale),
                 Placement::TopCenter,
             ),
-            GroupDialog::Close { .. } => {
+            GroupDialog::Close { request, .. } => {
                 let zoom = self.state.zoom;
                 let width = zoom.px(380.).min(w.viewport_size().width - zoom.px(16.));
                 (
-                    self.close_group_panel(width * entrance.scale, cx),
+                    self.close_tabs_panel(request, width * entrance.scale, cx),
                     Placement::Center,
                 )
             }
@@ -164,5 +218,82 @@ impl Viewer {
                 }),
             )
             .child(entrance.panel(panel, placement))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CloseAction, CloseCopy, WorkspaceMode};
+
+    #[test]
+    fn tab_menu_confirmation_wording_follows_the_affected_count() {
+        use CloseAction::{All, One, Others};
+        use WorkspaceMode::{Diff, File};
+
+        let cases = [
+            (
+                Diff,
+                One,
+                1,
+                "Close group?",
+                "All files in this group will return to Unassigned.",
+                "Close",
+            ),
+            (
+                Diff,
+                All,
+                1,
+                "Close group?",
+                "All files in this group will return to Unassigned.",
+                "Close",
+            ),
+            (
+                Diff,
+                Others,
+                1,
+                "Close the other group?",
+                "All files in the other group will return to Unassigned.",
+                "Close Others",
+            ),
+            (
+                Diff,
+                Others,
+                3,
+                "Close the other 3 groups?",
+                "All files in the other groups will return to Unassigned.",
+                "Close Others",
+            ),
+            (
+                Diff,
+                All,
+                4,
+                "Close all 4 groups?",
+                "All files in these groups will return to Unassigned.",
+                "Close All",
+            ),
+            (
+                File,
+                Others,
+                3,
+                "Close other tabs?",
+                "You are about to close 3 tabs. Are you sure?",
+                "Close Others",
+            ),
+            (
+                File,
+                All,
+                4,
+                "Close all tabs?",
+                "You are about to close 4 tabs. Are you sure?",
+                "Close All",
+            ),
+        ];
+        for (mode, action, count, title, message, confirm) in cases {
+            let copy = CloseCopy::for_action(mode, action, count);
+            assert_eq!(
+                (copy.title.as_str(), copy.message.as_str(), copy.confirm),
+                (title, message, confirm)
+            );
+        }
     }
 }

@@ -162,9 +162,9 @@ impl Groups {
         }
     }
 
-    pub fn close(&mut self, id: usize) {
-        self.named.retain(|g| g.id != id);
-        self.assignments.retain(|_, owner| *owner != id);
+    pub fn close_matching(&mut self, closes: impl Fn(usize) -> bool) {
+        self.named.retain(|g| !closes(g.id));
+        self.assignments.retain(|_, owner| !closes(*owner));
         if self.named.is_empty() {
             self.last_id = 0;
         }

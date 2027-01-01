@@ -13,6 +13,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
 pub(super) use cli::run_cli;
 pub(super) use ipc::listen;
 pub type Arguments = BTreeMap<String, String>;
+pub(crate) const EXPLICIT_LATEST: &str = ":latest";
 
 #[derive(Clone, Copy, Serialize)]
 pub struct Input {

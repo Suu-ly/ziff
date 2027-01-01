@@ -419,11 +419,24 @@ fn picker_tracks_worktree_above_latest_and_refreshes_without_a_commit(
         let v = view.read(cx);
         let picker = v.picker.as_ref().unwrap();
         assert_eq!(picker.results.first().copied(), picker.worktree_row());
-        assert_eq!(picker.results[1], 0);
+        assert_eq!(Some(picker.results[1]), picker.actions.latest);
+        assert_eq!(picker.results[2], 0);
         assert_eq!(picker.selected, 1);
         assert_eq!(picker.line_counts(picker.results[0]), Some(Some((0, 0))));
         v.review.target.clone()
     });
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.picker.as_mut().unwrap().worktree = Some(crate::navigation::WorktreeRow::Loading {
+                owner: Default::default(),
+                cached: None,
+            });
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let pending = cx.debug_bounds("Uncommitted counts").unwrap();
+    assert!(pending.contains(&cx.debug_bounds("Spinner").unwrap().center()));
     cx.simulate_keystrokes("up enter");
     cx.run_until_parked();
     let before = cx.update(|_, cx| {
@@ -507,7 +520,8 @@ fn target_only_offers_working_files_for_its_own_checkout(cx: &mut gpui::TestAppC
     cx.update(|_, cx| {
         let picker = view.read(cx).picker.as_ref().unwrap();
         assert_eq!(picker.results.first().copied(), picker.worktree_row());
-        assert_eq!(picker.results[1], 0);
+        assert_eq!(Some(picker.results[1]), picker.actions.latest);
+        assert_eq!(picker.results[2], 0);
         assert_eq!(picker.line_counts(picker.results[0]), Some(Some((1, 0))));
     });
     cx.simulate_input("Uncommitted");
@@ -528,12 +542,27 @@ fn target_only_offers_working_files_for_its_own_checkout(cx: &mut gpui::TestAppC
 
 #[gpui::test]
 fn worktree_counts_follow_edits_without_invalidating_commit_counts(cx: &mut gpui::TestAppContext) {
+    use crate::navigation::{PickerKind, RefSide, WorktreeRow};
+
     let repo = panels::comparison(1);
     let root = repo.path();
     let (_data, view, cx) = open_view(&repo, cx);
-    let counts = |cx: &mut gpui::VisualTestContext| {
-        let pos = cx.debug_bounds("Source commit").unwrap().center();
-        cx.simulate_click(pos, Default::default());
+    let counts = |cx: &mut gpui::VisualTestContext, previous| {
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.pick_revision(PickerKind::Commit(RefSide::Source), w, cx);
+                if let Some(previous) = previous {
+                    let picker = v.picker.as_ref().unwrap();
+                    let id = picker.worktree_row().unwrap();
+                    assert!(matches!(picker.worktree, Some(WorktreeRow::Pending { .. })));
+                    assert_eq!(picker.line_counts(id), Some(Some(previous)));
+                    v.load_visible_counts(0..1, cx);
+                    let picker = v.picker.as_ref().unwrap();
+                    assert!(matches!(picker.worktree, Some(WorktreeRow::Loading { .. })));
+                    assert_eq!(picker.line_counts(id), Some(Some(previous)));
+                }
+            });
+        });
         cx.run_until_parked();
         let bounds = cx.debug_bounds("Uncommitted counts").unwrap();
         let row = cx.debug_bounds("worktree-1").unwrap();
@@ -541,6 +570,7 @@ fn worktree_counts_follow_edits_without_invalidating_commit_counts(cx: &mut gpui
         let result = cx.update(|_, cx| {
             let picker = view.read(cx).picker.as_ref().unwrap();
             let id = picker.worktree_row().unwrap();
+            assert!(matches!(picker.worktree, Some(WorktreeRow::Ready(_))));
             assert!(!picker.counts.contains_key(&id));
             assert_eq!(picker.line_counts(0), Some(Some((50, 1))));
             picker.line_counts(id).unwrap().unwrap()
@@ -549,15 +579,62 @@ fn worktree_counts_follow_edits_without_invalidating_commit_counts(cx: &mut gpui
         cx.run_until_parked();
         result
     };
-    assert_eq!(counts(cx), (0, 0));
+    assert_eq!(counts(cx, None), (0, 0));
     fs::write(root.join("file00.txt"), "first\nsecond\n").unwrap();
     run(root, &["add", "file00.txt"]);
     fs::write(root.join("file00.txt"), "first\nsecond\nthird\n").unwrap();
     fs::write(root.join("new.txt"), "one\ntwo\n").unwrap();
     fs::write(root.join("binary"), b"a\0b\n").unwrap();
-    assert_eq!(counts(cx), (3, 48));
+    assert_eq!(counts(cx, Some((0, 0))), (3, 48));
     fs::write(root.join("new.txt"), "one\n").unwrap();
-    assert_eq!(counts(cx), (2, 48));
+    assert_eq!(counts(cx, Some((3, 48))), (2, 48));
+}
+
+#[gpui::test]
+fn cached_counts_do_not_follow_a_branch_to_another_checkout(cx: &mut gpui::TestAppContext) {
+    use crate::navigation::{PickerKind, RefSide};
+
+    let repo = panels::comparison(1);
+    let root = repo.path();
+    let linked = tempfile::tempdir().unwrap();
+    fs::write(root.join("local.txt"), "original\n").unwrap();
+    let (_data, view, cx) = open_view(&repo, cx);
+    groups::click(cx, "Source commit");
+    let counts =
+        |picker: &crate::navigation::FilePicker| picker.line_counts(picker.worktree_row().unwrap());
+    cx.update(|_, cx| {
+        assert_eq!(
+            counts(view.read(cx).picker.as_ref().unwrap()),
+            Some(Some((1, 0)))
+        );
+    });
+    cx.simulate_keystrokes("escape");
+    run(root, &["switch", "-q", "main"]);
+    run(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            linked.path().to_str().unwrap(),
+            "topic",
+        ],
+    );
+    fs::write(linked.path().join("local.txt"), "linked\ncheckout\n").unwrap();
+    groups::click(cx, "Refresh");
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.pick_revision(PickerKind::Commit(RefSide::Source), w, cx);
+            assert_eq!(counts(v.picker.as_ref().unwrap()), None);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            counts(view.read(cx).picker.as_ref().unwrap()),
+            Some(Some((2, 0)))
+        );
+    });
 }
 
 #[gpui::test]

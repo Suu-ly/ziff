@@ -1070,7 +1070,9 @@ fn stale_confirmation_and_interrupted_refresh_leave_groups_intact(cx: &mut gpui:
         v.dismiss_group_dialog(w, cx);
         v.open_group_dialog(
             crate::viewer::GroupDialog::Close {
-                id: 2,
+                request: crate::viewer::TabMenu::new(v, crate::snapshot::TabId(2))
+                    .unwrap()
+                    .request(crate::viewer::CloseAction::One),
                 return_focus: None,
             },
             w,
@@ -1337,4 +1339,64 @@ fn context_menu_space_does_not_activate_the_return_target(cx: &mut gpui::TestApp
         assert!(v.diff_menu.is_none() && v.picker.is_none());
         assert!(v.segment_focus[0].is_focused(w) && v.colors.show_focus);
     });
+}
+
+#[gpui::test]
+fn tab_menu_closes_groups_together_and_persists_the_survivor(app: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(4);
+    let (data, view, cx) = open_view(&repo, app);
+    for (target, name) in [("sidebar-0", "A"), ("sidebar-1", "B"), ("sidebar-2", "C")] {
+        menu(cx, target);
+        create(cx, name);
+    }
+    click(cx, "tab-A");
+    menu(cx, "tab-B");
+    assert_eq!(cx.update(|_, cx| view.read(cx).groups.active()), 1);
+    click(cx, "Context Close");
+    advance_animation(cx, 200);
+    click(cx, "Cancel");
+    assert_eq!(owners(cx, &view), [1, 2, 3, 0]);
+
+    menu(cx, "tab-B");
+    click(cx, "Context Close Others");
+    advance_animation(cx, 200);
+    assert_eq!(owners(cx, &view), [1, 2, 3, 0]);
+    click(cx, "Close Others");
+    assert_eq!(owners(cx, &view), [0, 2, 0, 0]);
+    assert_eq!(cx.update(|_, cx| view.read(cx).groups.active()), 2);
+    let (view, cx) = open_profile(data.path(), None, app);
+    assert_eq!(owners(cx, &view), [0, 2, 0, 0]);
+    menu(cx, "tab-B");
+    click(cx, "Context Close Others");
+    assert!(cx.debug_bounds("Context Close All").is_some());
+    click(cx, "Context Close All");
+    advance_animation(cx, 200);
+    click(cx, "Close");
+    assert_eq!(owners(cx, &view), [0; 4]);
+    assert!(!cx.update(|_, cx| view.read(cx).groups.visible()));
+}
+
+#[gpui::test]
+fn tab_menu_unassigned_skips_close_and_only_counts_named_groups(app: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(3);
+    let (_data, view, cx) = open_view(&repo, app);
+    menu(cx, "sidebar-0");
+    create(cx, "A");
+    menu(cx, "sidebar-1");
+    create(cx, "B");
+    menu(cx, "tab-A");
+    click(cx, "Context Close Others");
+    advance_animation(cx, 200);
+    assert!(cx.debug_bounds("Close Others").is_some());
+    keyboard::press(cx, "escape");
+    assert_eq!(owners(cx, &view), [1, 2, 0]);
+
+    menu(cx, "tab-Unassigned");
+    click(cx, "Context Close");
+    assert!(cx.debug_bounds("Context Close Others").is_some());
+    keyboard::press(cx, "enter");
+    advance_animation(cx, 200);
+    assert_eq!(owners(cx, &view), [1, 2, 0]);
+    click(cx, "Close All");
+    assert_eq!(owners(cx, &view), [0; 3]);
 }

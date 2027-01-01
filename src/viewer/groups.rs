@@ -162,9 +162,18 @@ pub(crate) enum GroupDialog {
         error: Option<String>,
     },
     Close {
-        id: usize,
+        request: CloseTabs,
         return_focus: Option<FocusHandle>,
     },
+}
+
+impl GroupDialog {
+    pub(crate) fn current(&self, view: &Viewer) -> bool {
+        match self {
+            Self::Create { .. } => view.can_edit_groups() && !view.files.enabled,
+            Self::Close { request, .. } => request.menu.current(view),
+        }
+    }
 }
 
 impl Viewer {
@@ -228,6 +237,11 @@ impl Viewer {
             }
         }
         let mut filter = self.groups.load_filter(&scope, &next, &self.review);
+        if let Some(GroupDialog::Close { request, .. }) = self.group_dialog.as_deref()
+            && request.action == CloseAction::Others
+        {
+            filter.active = request.menu.clicked.0;
+        }
         let navigation = self.prepare_group_navigation(&mut filter);
         // A close can insert Unassigned, changing the index of the same group.
         let scroll = match (&navigation, self.group_dialog.as_deref()) {
@@ -314,7 +328,7 @@ impl Viewer {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_edit_groups() || self.files.enabled {
+        if !dialog.current(self) {
             return;
         }
         self.dismiss_picker(w, cx);
@@ -337,17 +351,20 @@ impl Viewer {
         if let Some(dialog) = self.group_dialog.take() {
             let target = match dialog.as_ref() {
                 GroupDialog::Close {
-                    id,
                     return_focus: Some(button),
-                } if *id == self.groups.active() => button,
+                    ..
+                } if dialog.current(self) => button,
                 GroupDialog::Close {
                     return_focus: Some(_),
                     ..
-                } => self
-                    .group_tabs
-                    .read(cx)
-                    .active_focus()
-                    .unwrap_or(&self.focus),
+                } => {
+                    let strip = if self.files.enabled {
+                        &self.file_tabs
+                    } else {
+                        &self.group_tabs
+                    };
+                    strip.read(cx).active_focus().unwrap_or(&self.focus)
+                }
                 _ => &self.focus,
             };
             w.focus(target);
@@ -377,13 +394,26 @@ impl Viewer {
                     },
                 )?;
             }
-            GroupDialog::Close { id, .. } => next.close(*id),
+            GroupDialog::Close { request, .. } => {
+                next.close_matching(|id| request.closes(crate::snapshot::TabId(id)))
+            }
         }
         Ok(next)
     }
 
     pub(crate) fn confirm_group(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.group_dialog.is_none() {
+        let Some(dialog) = self.group_dialog.clone() else {
+            return;
+        };
+        if !dialog.current(self) {
+            self.dismiss_group_dialog(w, cx);
+            return;
+        }
+        if let GroupDialog::Close { request, .. } = dialog.as_ref()
+            && request.menu.mode == WorkspaceMode::File
+        {
+            self.dismiss_group_dialog(w, cx);
+            self.close_matching_files(|id| request.closes(id), w, cx);
             return;
         }
         match self
@@ -452,16 +482,20 @@ impl Viewer {
             return;
         }
         match event.action {
+            TabAction::Menu { id, position } => self.open_tab_menu(id, position, w, cx),
             TabAction::Activate(id) | TabAction::Promote(id) => {
                 self.groups.visit(id.0);
                 self.select_group(id.0, cx);
                 w.focus(&self.focus);
             }
             TabAction::Close { id, keyboard } if id.0 != UNASSIGNED => {
+                let Some(tab) = TabMenu::new(self, id) else {
+                    return;
+                };
                 let return_focus = if keyboard { w.focused(cx) } else { None };
                 self.open_group_dialog(
                     GroupDialog::Close {
-                        id: id.0,
+                        request: tab.request(CloseAction::One),
                         return_focus,
                     },
                     w,

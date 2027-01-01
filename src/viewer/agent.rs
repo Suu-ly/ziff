@@ -73,7 +73,7 @@ fn prepare(request: Open, context: Preparation<'_>) -> Result<Prepared> {
             remote.validate_saved()?;
             context.compare(
                 git::Comparison {
-                    direct: false,
+                    mode: git::ComparisonMode::Reload,
                     root: directory,
                     source: &source,
                     target: &target,
@@ -103,6 +103,14 @@ fn prepare(request: Open, context: Preparation<'_>) -> Result<Prepared> {
             source_rev,
             target_rev,
         }) => {
+            let mode = if direct {
+                git::ComparisonMode::Direct
+            } else if target_rev.is_some() {
+                git::ComparisonMode::Explicit
+            } else {
+                git::ComparisonMode::Auto
+            };
+            let target_rev = target_rev.filter(|rev| rev != crate::agent::EXPLICIT_LATEST);
             let tips = if source_rev.is_none() || target_rev.is_none() {
                 let (refs, default) = git::branches(op, directory)?;
                 let target = if target.is_empty() {
@@ -110,17 +118,23 @@ fn prepare(request: Open, context: Preparation<'_>) -> Result<Prepared> {
                 } else {
                     &target
                 };
-                let latest = [(source.as_str(), &source_rev), (target, &target_rev)]
-                    .into_iter()
-                    .filter(|(_, pin)| pin.is_none())
-                    .filter_map(|(name, _)| git::Branch::tracking_ref(&refs, name));
+                let need_target_tip = target_rev.is_none()
+                    && !(mode == git::ComparisonMode::Auto
+                        && git::Branch::same_ref(&refs, &source, target));
+                let latest = [
+                    (source.as_str(), source_rev.is_none()),
+                    (target, need_target_tip),
+                ]
+                .into_iter()
+                .filter(|(_, needed)| *needed)
+                .filter_map(|(name, _)| git::Branch::tracking_ref(&refs, name));
                 op.fetch_latest(directory, latest)?
             } else {
                 Vec::new()
             };
             context.compare(
                 git::Comparison {
-                    direct,
+                    mode,
                     root: directory,
                     source: &source,
                     target: &target,
@@ -166,6 +180,7 @@ impl Viewer {
             let pin = side.pin(self.display_pins());
             let kind = match pin {
                 Some(git::WORKTREE) => "worktree",
+                Some(git::AUTO) => "auto",
                 Some(_) => "commit",
                 None => "latest",
             };
@@ -177,7 +192,7 @@ impl Viewer {
             "directory": r.root,
             "source": revision(RefSide::Source, &r.source_commit, &r.head),
             "target": revision(RefSide::Target, &r.target_tip, &r.base),
-            "base_kind": if r.pins.exact() { "target" } else { "merge-base" },
+            "base_kind": r.base_kind(),
             "merge_request": self.session.as_ref().map(|s| &s.target),
             "draft_open": self.draft.is_some()
         })

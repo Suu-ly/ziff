@@ -35,19 +35,18 @@ impl HistoryKey {
                 default: review.remote.default.clone(),
             };
         }
-        let tip = review
-            .refs
-            .iter()
-            .find(|r| r.name == branch)
-            .map_or(branch, |r| r.tip.as_str());
+        let selected = side
+            .pin(view.display_pins())
+            .filter(|sha| !matches!(*sha, git::WORKTREE | git::AUTO));
+        let tip = git::Branch::find(&review.refs, branch)
+            .map(|r| r.tip.as_str())
+            .or(selected)
+            .unwrap_or(branch);
         Self {
             repo: review.root.clone(),
             branch: branch.into(),
             tip: tip.into(),
-            include: side
-                .pin(view.display_pins())
-                .filter(|sha| *sha != git::WORKTREE && *sha != tip)
-                .map(str::to_owned),
+            include: selected.filter(|sha| *sha != tip).map(str::to_owned),
             default: review.default_branch.clone(),
         }
     }
@@ -55,7 +54,7 @@ impl HistoryKey {
         let history =
             history::history_at(&self.repo, &self.branch, &self.tip, self.default.as_ref())?;
         // A nonempty topo-ordered log already starts with the tip. A merged
-        // branch or an unknown default branch still needs a Latest row.
+        // branch or an unknown default branch still needs a pinnable tip.
         let mut commits = history.commits;
         if commits.is_empty() {
             commits.push(history.tip);
@@ -67,7 +66,6 @@ impl HistoryKey {
             commits.insert(1, history::read_commit(&self.repo, sha)?);
         }
         Ok(PreparedHistory {
-            order: (0..commits.len()).collect(),
             commits: commits.into(),
             notice: history.notice,
         })
@@ -77,13 +75,18 @@ impl HistoryKey {
 struct PreparedHistory {
     commits: Arc<[history::Commit]>,
     notice: Option<String>,
-    order: Arc<[usize]>,
 }
 
 struct CachedHistory {
     history: PreparedHistory,
     counts: Rc<HashMap<usize, Option<(usize, usize)>>>,
     loading_counts: bool,
+    last_worktree: Option<WorktreeCounts>,
+}
+
+struct WorktreeCounts {
+    checkout: PathBuf,
+    lines: (usize, usize),
 }
 
 impl CachedHistory {
@@ -95,10 +98,7 @@ impl CachedHistory {
         session: Option<&ReviewSession>,
         side: RefSide,
     ) {
-        let pin = side.pin(session.map_or(&review.pins, |s| &s.display_pins));
-        picker.first_is_latest = side
-            .remote_head(review)
-            .is_none_or(|head| head.tip.is_some());
+        let pins = session.map_or(&review.pins, |s| &s.display_pins);
         picker.loading_history = false;
         picker.commits = self.history.commits.clone();
         let checkout = match side {
@@ -108,7 +108,16 @@ impl CachedHistory {
         picker.history_message = self.history.notice.clone();
         picker.worktree = match checkout {
             Checkout::Available(tree) if side.remote_head(review).is_none() => {
-                Some(WorktreeRow::Pending(tree.path.clone()))
+                // Linked checkouts can share a branch tip but have different edits.
+                let cached = self
+                    .last_worktree
+                    .as_ref()
+                    .filter(|last| last.checkout == tree.path)
+                    .map(|last| last.lines);
+                Some(WorktreeRow::Pending {
+                    checkout: tree.path.clone(),
+                    cached,
+                })
             }
             Checkout::Ambiguous => {
                 picker.history_message = Some(
@@ -118,27 +127,9 @@ impl CachedHistory {
             }
             _ => None,
         };
-        picker.default_results = if let Some(row) = picker.worktree_row() {
-            std::iter::once(row)
-                .chain(self.history.order.iter().copied())
-                .collect()
-        } else {
-            self.history.order.clone()
-        };
+        picker.prepare_commit_rows(review, pins, side);
         picker.counts.clone_from(&self.counts);
         picker.loading_counts = self.loading_counts;
-        picker.current_revision = if pin == Some(git::WORKTREE) {
-            picker.worktree_row()
-        } else {
-            picker
-                .commits
-                .iter()
-                .enumerate()
-                .position(|(id, commit)| match pin {
-                    None => id == 0 && picker.first_is_latest,
-                    Some(sha) => sha == commit.sha,
-                })
-        };
         if query.trim().is_empty() {
             picker.show_all();
         }
@@ -228,6 +219,8 @@ impl ComparisonRequest {
         if let LoadTrigger::Picker(PickerKind::Branch(selected) | PickerKind::Commit(selected)) =
             self.trigger
             && selected != side
+            && !(self.pins.automatic()
+                && matches!(self.trigger, LoadTrigger::Picker(PickerKind::Branch(_))))
             && let git::TrackingRef::Existing(full) = tracking
             && let Some((_, tip)) = refs.tips.get(full)
         {
@@ -254,7 +247,6 @@ impl ComparisonRequest {
             }
         }
         self.remote.refresh(op, root);
-        self.remote.unpin_latest(&mut self.pins);
         Ok(fetched)
     }
 }
@@ -559,6 +551,7 @@ impl Viewer {
                             history,
                             counts: Default::default(),
                             loading_counts: false,
+                            last_worktree: None,
                         };
                         if let Some(side) = side
                             && let Some(picker) = &mut v.picker
@@ -590,26 +583,36 @@ impl Viewer {
     }
 
     fn load_worktree_counts(row: &mut WorktreeRow, branch: &str, cx: &mut Context<Self>) {
-        let WorktreeRow::Pending(path) = row else {
+        let WorktreeRow::Pending { checkout, cached } = row else {
             return;
         };
-        let checkout = path.clone();
+        let checkout = checkout.clone();
         let branch = branch.to_owned();
         let owner = Arc::new(());
         let token = Arc::downgrade(&owner);
         let op = Operation::new(token.clone(), Duration::from_secs(30));
-        *row = WorktreeRow::Loading(owner);
+        *row = WorktreeRow::Loading {
+            owner,
+            cached: *cached,
+        };
         let task = cx.background_spawn(async move {
-            history::worktree_line_counts(&op, &checkout, &branch).ok()
+            let lines = history::worktree_line_counts(&op, &checkout, &branch).ok()?;
+            Some(WorktreeCounts { checkout, lines })
         });
         cx.spawn(async move |this, cx| {
             let counts = task.await;
             let _ = this.update(cx, |v, cx| {
                 if let Some(picker) = &mut v.picker
-                    && let Some(WorktreeRow::Loading(owner)) = &picker.worktree
+                    && let PickerKind::Commit(side) = picker.kind
+                    && let Some(WorktreeRow::Loading { owner, .. }) = &picker.worktree
                     && token.ptr_eq(&Arc::downgrade(owner))
                 {
-                    picker.worktree = Some(WorktreeRow::Ready(counts));
+                    picker.worktree = Some(WorktreeRow::Ready(counts.as_ref().map(|c| c.lines)));
+                    if let Some(counts) = counts
+                        && let Some(cached) = v.histories.get(&HistoryKey::new(v, side))
+                    {
+                        cached.last_worktree = Some(counts);
+                    }
                     cx.notify();
                 }
             });
@@ -682,6 +685,9 @@ impl Viewer {
         let Some(picker) = &self.picker else {
             return;
         };
+        if picker.disabled(id) {
+            return;
+        }
         let mut fetch = None;
         let mut pins = self.display_pins().clone();
         let mut remote = self.review.remote.clone();
@@ -725,25 +731,40 @@ impl Viewer {
                     }
                 }
                 side.set_pin(&mut pins, None);
-            }
-            PickerKind::Commit(side) if picker.worktree_row() == Some(id) => {
-                side.set_pin(&mut pins, Some(git::WORKTREE.to_owned()));
+                let same =
+                    remote.is_empty() && git::Branch::same_ref(&picker.branches, &source, &target);
+                if same
+                    && pins.source.as_deref() != Some(git::WORKTREE)
+                    && (pins.target.is_none() || pins.target.as_ref() == Some(&selected.tip))
+                {
+                    // Selecting the source branch can also land on a pinned target.
+                    pins.target = Some(git::AUTO.into());
+                } else if !same && pins.automatic() {
+                    pins.target = None;
+                }
             }
             PickerKind::Commit(side) => {
-                if id >= picker.commits.len() {
+                let pin = if picker.actions.latest == Some(id) {
+                    if self.session.is_some() && side.pin(&pins).is_none() {
+                        self.dismiss_picker(w, cx);
+                        // Keep the MR's recorded comparison while rechecking both labels.
+                        self.refresh(cx);
+                        return;
+                    }
+                    None
+                } else if picker.actions.auto == Some(id) {
+                    Some(git::AUTO.into())
+                } else if picker.worktree_row() == Some(id) {
+                    Some(git::WORKTREE.into())
+                } else if let Some(commit) = picker.commits.get(id) {
+                    Some(commit.sha.clone())
+                } else {
                     return;
+                };
+                if side == RefSide::Source && self.review.same_branch() && pins.follows_source() {
+                    pins.target = (pin.as_deref() != Some(git::WORKTREE)).then(|| git::AUTO.into());
                 }
-                let choice = picker.commit_choice(id);
-                if self.session.is_some()
-                    && choice.pinned_sha.is_none()
-                    && side.pin(&pins).is_none()
-                {
-                    self.dismiss_picker(w, cx);
-                    // Keep the MR's recorded comparison while rechecking both labels.
-                    self.refresh(cx);
-                    return;
-                }
-                side.set_pin(&mut pins, choice.pinned_sha.map(str::to_owned));
+                side.set_pin(&mut pins, pin);
             }
         }
         self.dismiss_picker(w, cx);

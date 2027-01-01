@@ -113,7 +113,7 @@ fn refresh_preserves_open_moves_and_exposes_new_edits(cx: &mut gpui::TestAppCont
 fn git_preserves_blank_lines_and_cancels_at_publication() {
     let repo = sample_review();
     let request = || git::Comparison {
-        direct: false,
+        mode: git::ComparisonMode::Auto,
         root: repo.path(),
         source: "feature",
         target: "main",
@@ -774,7 +774,8 @@ fn failed_and_superseded_comparisons_discard_pending_navigation(cx: &mut gpui::T
         assert_eq!(v.active_file, Some(1));
     });
     let release = start(cx);
-    cx.update(|_, cx| view.update(cx, |v, cx| v.reload("main".into(), "main".into(), cx)));
+    run(repo.path(), &["branch", "unchanged", "main"]);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.reload("main".into(), "unchanged".into(), cx)));
     cx.run_until_parked();
     release.try_send(()).unwrap();
     cx.run_until_parked();

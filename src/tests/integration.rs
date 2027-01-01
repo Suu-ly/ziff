@@ -1054,7 +1054,7 @@ fn external_latest_follows_the_remote_without_pinning_the_review(cx: &mut gpui::
                 view.update(cx, |v, cx| v.pick_revision(PickerKind::Commit(side), w, cx))
             });
             cx.run_until_parked();
-            let tip = cx.update(|_, cx| {
+            cx.update(|_, cx| {
                 let v = view.read(cx);
                 let picker = v.picker.as_ref().unwrap();
                 assert_eq!(picker.commits[0].subject, subject);
@@ -1064,12 +1064,11 @@ fn external_latest_follows_the_remote_without_pinning_the_review(cx: &mut gpui::
                         .iter()
                         .all(|commit| commit.subject != "local only")
                 );
-                picker.commits[0].sha.clone()
+                assert!(picker.actions.latest.is_some());
             });
-            cx.simulate_input(if click { subject } else { &tip });
+            cx.simulate_input("Latest");
             cx.run_until_parked();
             advance_animation(cx, 250);
-            assert!(cx.debug_bounds("commit-0").is_none());
             let row = cx.debug_bounds("latest-0").unwrap();
             if click {
                 cx.simulate_click(row.center(), Default::default());
@@ -1090,7 +1089,7 @@ fn external_latest_follows_the_remote_without_pinning_the_review(cx: &mut gpui::
 }
 
 #[gpui::test]
-fn external_history_pins_only_older_commits(cx: &mut gpui::TestAppContext) {
+fn external_history_preserves_manual_pins_at_the_tip(cx: &mut gpui::TestAppContext) {
     let (upstream, checkout) = remote_review_checkout();
     let origin = upstream.path();
     run(origin, &["switch", "-q", "remote-topic"]);
@@ -1123,7 +1122,7 @@ fn external_history_pins_only_older_commits(cx: &mut gpui::TestAppContext) {
         assert_eq!(v.revision_labels(RefSide::Target), ("origin/main", None));
         assert_eq!(v.review.base, target.trim());
     });
-    // If a force-push moves the branch back to the pin, that SHA is Latest again.
+    // A force-push back to a manual pin must not turn it into Latest.
     run(origin, &["branch", "-f", "remote-topic", "topic"]);
     refresh(cx);
     cx.update(|_, cx| {
@@ -1131,9 +1130,9 @@ fn external_history_pins_only_older_commits(cx: &mut gpui::TestAppContext) {
         assert_eq!(v.review.head, reviewed);
         assert_eq!(
             v.revision_labels(RefSide::Source),
-            ("origin/remote-topic", None)
+            ("origin/remote-topic", Some(reviewed.as_str()))
         );
-        assert!(!v.review.pins.exact());
+        assert!(v.review.pins.exact());
     });
 }
 
@@ -1238,11 +1237,8 @@ fn external_picker_separates_reviewed_commits_from_moving_remote_heads(
             assert_eq!(v.revision_labels(side).1, Some(reviewed.as_str()));
             let p = v.picker.as_ref().unwrap();
             assert_eq!(p.commits[0].subject, subject);
-            assert!(p.commit_choice(0).pinned_sha.is_none());
-            assert_eq!(
-                p.commit_choice(p.results[p.selected]).pinned_sha,
-                Some(reviewed.as_str())
-            );
+            assert!(p.actions.latest.is_some());
+            assert_eq!(&p.commits[p.results[p.selected]].sha, reviewed);
             assert_eq!(
                 p.commits
                     .iter()
@@ -1255,7 +1251,7 @@ fn external_picker_separates_reviewed_commits_from_moving_remote_heads(
         cx.run_until_parked();
     }
     open(cx, RefSide::Source);
-    cx.simulate_input("source advanced");
+    cx.simulate_input("Latest");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     let advanced = cx.update(|_, cx| {
@@ -1300,7 +1296,8 @@ fn external_picker_separates_reviewed_commits_from_moving_remote_heads(
         let v = view.read(cx);
         assert_eq!(v.revision_labels(RefSide::Source).1, Some(source.as_str()));
         let p = v.picker.as_ref().unwrap();
-        assert_eq!(p.commit_choice(0).pinned_sha, Some(source.as_str()));
+        assert!(p.actions.latest.is_none());
+        assert_eq!(p.commits[0].sha, source);
         assert!(p.commits.iter().all(|c| c.subject != "local only"));
     });
 }
@@ -1410,10 +1407,15 @@ fn review_opens_in_diff_with_chosen_checkout_and_refreshes_notes(cx: &mut gpui::
         cx.update(|w, cx| {
             view.update(cx, |v, cx| {
                 let picker = v.picker.as_ref().unwrap();
-                assert!(picker.commit_choice(0).pinned_sha.is_none());
-                let selected = picker.commit_choice(picker.results[picker.selected]);
-                assert_eq!(selected.pinned_sha, v.revision_labels(side).1);
-                assert_eq!(selected.commit.sha, v.review.head);
+                assert!(picker.actions.latest.is_some());
+                let selected = picker.results[picker.selected];
+                if let Some(pin) = v.revision_labels(side).1 {
+                    assert_eq!(picker.commits[selected].sha, pin);
+                    assert_eq!(pin, v.review.head);
+                } else {
+                    assert_eq!(Some(selected), picker.actions.latest);
+                    assert_eq!(picker.commits[0].sha, v.review.head);
+                }
                 v.dismiss_picker(w, cx);
             })
         });

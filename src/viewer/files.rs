@@ -356,8 +356,7 @@ impl Viewer {
             PickerKind::Branch(_) => Candidates::Branches(picker.branch_candidates().clone()),
             PickerKind::Commit(_) if !picker.commits.is_empty() => Candidates::Commits {
                 items: picker.commits.clone(),
-                first_is_latest: picker.first_is_latest,
-                worktree: picker.worktree_row(),
+                actions: picker.actions,
             },
             PickerKind::Commit(_) => return,
         };
@@ -480,11 +479,13 @@ impl Viewer {
     ) {
         if event.activation != self.workspace_activation
             || !self.files.enabled
+            || self.group_dialog.is_some()
             || self.is_loading(LoadTrigger::Repository)
         {
             return;
         }
         match event.action {
+            TabAction::Menu { id, position } => self.open_tab_menu(id, position, w, cx),
             TabAction::Promote(id) => {
                 if let Some(index) = self.files.tab_index(id) {
                     if self.files.promote(id) {
@@ -682,14 +683,27 @@ impl Viewer {
     }
 
     pub fn close_file_tab(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let target = self.files.tabs[index].id;
+        self.close_matching_files(|id| id == target, w, cx);
+    }
+
+    pub(super) fn close_matching_files(
+        &mut self,
+        closes: impl Fn(crate::snapshot::TabId) -> bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_definition();
-        let focus_tab = self.files.tabs[index].focus.contains_focused(w, cx);
-        let active = self.files.active == Some(index);
+        let mut focus_tab = false;
+        for tab in self.files.tabs.iter().filter(|tab| closes(tab.id)) {
+            focus_tab |= tab.focus.contains_focused(w, cx);
+            self.previews.forget_tab(tab.id);
+        }
+        let active = self.files.tab().is_some_and(|tab| closes(tab.id));
         if active {
             self.stash_selection();
         }
-        self.previews.forget_tab(self.files.tabs[index].id);
-        self.files.close(index);
+        self.files.close_matching(closes);
         let scroll = if active {
             TabScroll::RevealActive
         } else {

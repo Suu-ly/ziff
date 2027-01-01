@@ -325,6 +325,217 @@ fn failed_opens_and_drafts_preserve_the_active_review(cx: &mut gpui::TestAppCont
 }
 
 #[gpui::test]
+fn direct_commit_ids_select_matching_branches_and_stay_pinned(cx: &mut gpui::TestAppContext) {
+    use crate::navigation::RefSide;
+
+    let repo = panels::comparison(1);
+    let root = repo.path();
+    let source = revision_id(root, "topic");
+    let target = revision_id(root, "main");
+    run(root, &["update-ref", "refs/remotes/origin/topic", "topic"]);
+    let (_data, view, cx) = open_view(&repo, cx);
+    let ready = request(
+        cx,
+        &view,
+        root,
+        Intent::Compare {
+            direct: true,
+            source: source.clone(),
+            target: target.clone(),
+            source_rev: None,
+            target_rev: None,
+        },
+    );
+    assert_eq!(ready["status"], "ready", "{ready}");
+    for (side, branch, commit) in [
+        (RefSide::Source, "topic", source.as_str()),
+        (RefSide::Target, "main", target.as_str()),
+    ] {
+        groups::click(cx, side.caption());
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.revision_labels(side), (branch, Some(commit)));
+            let picker = v.picker.as_ref().unwrap();
+            assert_eq!(
+                picker.branches[picker.current_revision.unwrap()].name,
+                branch
+            );
+        });
+        cx.simulate_keystrokes("escape");
+    }
+
+    run(root, &["commit", "--allow-empty", "-qm", "advance topic"]);
+    run(root, &["branch", "-f", "main", "topic"]);
+    groups::click(cx, "Refresh");
+    let refreshed = request(cx, &view, root, Intent::Status);
+    assert_eq!(refreshed["source"]["branch"], "topic");
+    assert_eq!(refreshed["target"]["branch"], "main");
+    assert_eq!(refreshed["source"]["snapshot"], source);
+    assert_eq!(refreshed["target"]["snapshot"], target);
+}
+
+#[gpui::test]
+fn inferred_and_manual_pins_share_a_review_even_after_branch_deletion(
+    app: &mut gpui::TestAppContext,
+) {
+    use crate::navigation::RefSide;
+
+    let repo = panels::comparison(1);
+    let root = repo.path();
+    let mut first = app.new_app();
+    let (data, view, cx) = open_view(&repo, &mut first);
+    let source = revision_id(root, "topic");
+    let target = revision_id(root, "main");
+    let direct = || Intent::Compare {
+        direct: true,
+        source: source[..12].into(),
+        target: target[..12].into(),
+        source_rev: None,
+        target_rev: None,
+    };
+    let ready = request(cx, &view, root, direct());
+    assert_eq!(ready["source"]["branch"], "topic");
+    assert_eq!(ready["target"]["branch"], "main");
+    let note = Intent::AddNote {
+        review: ready["review"].as_str().unwrap().into(),
+        position: Position {
+            path: Some("file00.txt".into()),
+            side: Some(Side::Source),
+            start_line: Some(1),
+            end_line: Some(1),
+            ..Default::default()
+        },
+        message: "Shared note".into(),
+    };
+    assert_eq!(request(cx, &view, root, note)["status"], "saved");
+    groups::menu(cx, "sidebar-0");
+    groups::create(cx, "Payments");
+    let check = |v: &Viewer| {
+        assert_eq!(v.review.head, source);
+        assert_eq!(v.review.base, target);
+        assert_eq!(v.review.source, "topic");
+        assert_eq!(v.review.target, "main");
+        assert_eq!(v.state.notes[0].comment, "Shared note");
+        assert_eq!(v.groups.owner(0), 1);
+    };
+
+    interactions::choose_branch(&view, cx, RefSide::Target, "topic");
+    assert!(cx.update(|_, cx| view.read(cx).state.notes.is_empty()));
+    interactions::choose_branch(&view, cx, RefSide::Target, "main");
+    groups::click(cx, "Target commit");
+    groups::click(cx, "commit-0");
+    cx.update(|_, cx| check(view.read(cx)));
+
+    assert_eq!(request(cx, &view, root, direct())["status"], "ready");
+    run(root, &["branch", "-f", "main", "topic"]);
+    groups::click(cx, "Refresh");
+    cx.update(|_, cx| check(view.read(cx)));
+    run(root, &["branch", "-d", "main"]);
+    groups::click(cx, "Refresh");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        check(v);
+        assert_eq!(v.revision_labels(RefSide::Target).0, "Detached");
+    });
+    first.quit();
+    let (view, cx) = open_profile(data.path(), None, app);
+    groups::click(cx, "Target commit");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        check(v);
+        assert_eq!(
+            v.revision_labels(RefSide::Target),
+            ("Detached", Some(target.as_str()))
+        );
+        let picker = v.picker.as_ref().unwrap();
+        assert_eq!(picker.commits[0].sha, target);
+        assert_eq!(picker.current_revision, Some(0));
+        assert!(picker.actions.latest.is_none());
+        assert!(picker.worktree_row().is_none());
+    });
+    cx.simulate_keystrokes("escape");
+    let missing = Intent::Compare {
+        direct: false,
+        source: "topic".into(),
+        target: "main".into(),
+        source_rev: None,
+        target_rev: Some(target.clone()),
+    };
+    assert_eq!(
+        request(cx, &view, root, missing)["error"]["code"],
+        "load_failed"
+    );
+    let fresh = request(cx, &view, root, direct());
+    assert_eq!(fresh["target"]["branch"], target);
+    assert!(cx.update(|_, cx| view.read(cx).state.notes.is_empty()));
+}
+
+#[gpui::test]
+fn direct_commit_ids_require_a_unique_tip_for_a_branch_label(cx: &mut gpui::TestAppContext) {
+    use crate::navigation::RefSide;
+
+    let repo = panels::comparison(1);
+    let root = repo.path();
+    let (_data, view, cx) = open_view(&repo, cx);
+    let source = revision_id(root, "topic");
+    let target = revision_id(root, "main");
+    run(root, &["branch", "other", "topic"]);
+    run(root, &["update-ref", "refs/remotes/origin/main", "main"]);
+    run(root, &["branch", "-d", "main"]);
+    let compare = |cx: &mut VisualTestContext| {
+        request(
+            cx,
+            &view,
+            root,
+            Intent::Compare {
+                direct: true,
+                source: source.clone(),
+                target: target[..12].into(),
+                source_rev: None,
+                target_rev: None,
+            },
+        )
+    };
+    let ready = compare(cx);
+    assert_eq!(ready["status"], "ready", "{ready}");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(
+            v.revision_labels(RefSide::Source),
+            ("Detached", Some(source.as_str()))
+        );
+        assert_eq!(
+            v.revision_labels(RefSide::Target),
+            ("origin/main", Some(target.as_str()))
+        );
+    });
+
+    groups::click(cx, "Source commit");
+    cx.update(|_, cx| {
+        let p = view.read(cx).picker.as_ref().unwrap();
+        assert!(p.actions.latest.is_none());
+        assert_eq!(p.current_revision, Some(0));
+    });
+    cx.simulate_keystrokes("escape");
+    // A newly unique match must not move a saved detached review to a
+    // different set of notes on refresh. Only a fresh command infers it.
+    run(root, &["branch", "-d", "other"]);
+    groups::click(cx, "Refresh");
+    let refreshed = request(cx, &view, root, Intent::Status);
+    assert_eq!(refreshed["source"]["branch"], source);
+    run(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    let ready = compare(cx);
+    assert_eq!(ready["source"]["branch"], "topic");
+    assert_eq!(ready["status"], "ready", "{ready}");
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).revision_labels(RefSide::Target),
+            ("Detached", Some(target.as_str()))
+        );
+    });
+}
+
+#[gpui::test]
 fn explicitly_pinned_commits_stay_visible_in_the_branch_history(cx: &mut gpui::TestAppContext) {
     let repo = panels::comparison(1);
     let (_data, view, cx) = open_view(&repo, cx);
@@ -354,7 +565,7 @@ fn explicitly_pinned_commits_stay_visible_in_the_branch_history(cx: &mut gpui::T
         let v = view.read(cx);
         let picker = v.picker.as_ref().unwrap();
         assert_eq!(picker.current_revision, Some(1));
-        assert_eq!(picker.selected, 2);
+        assert_eq!(picker.selected, 3);
         assert_eq!(picker.commits[1].sha, v.review.head);
     });
     cx.simulate_keystrokes("escape");
@@ -363,6 +574,6 @@ fn explicitly_pinned_commits_stay_visible_in_the_branch_history(cx: &mut gpui::T
         let v = view.read(cx);
         let picker = v.picker.as_ref().unwrap();
         assert_eq!(picker.current_revision, Some(0));
-        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.selected, 1);
     });
 }

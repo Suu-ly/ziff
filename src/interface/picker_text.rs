@@ -102,6 +102,29 @@ impl PickerText {
         }
     }
 
+    // Action rows have room for a title and up to two lines of detail.
+    pub fn action_detail(
+        &self,
+        lines: [&'static str; 2],
+        color: u32,
+        width: Pixels,
+        w: &Window,
+    ) -> (Div, Option<SharedString>) {
+        let full: SharedString = lines.join(" ").into();
+        let single = self.prepare(self.label(full.clone(), color), w);
+        if single.width() <= width {
+            return (single.element(), None);
+        }
+        let mut body = column();
+        let mut truncated = false;
+        for line in lines {
+            let label = self.prepare(self.label(line, color).fit(width), w);
+            truncated |= label.truncated(line);
+            body = body.child(label.element());
+        }
+        (body, truncated.then_some(full))
+    }
+
     pub fn line_counts(
         &self,
         counts: Option<Option<(usize, usize)>>,

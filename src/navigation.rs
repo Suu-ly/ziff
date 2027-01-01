@@ -1,5 +1,5 @@
 use crate::{
-    git::{Branch, File, Review, ReviewHead, RevisionPins},
+    git::{self, Branch, File, Review, ReviewHead, RevisionPins},
     history::Commit,
 };
 use gpui::{FocusHandle, Pixels, ScrollHandle, Size, point, px, size};
@@ -341,6 +341,13 @@ impl RefSide {
         }
     }
 
+    pub fn detached(self, review: &Review) -> bool {
+        match self {
+            Self::Source => review.source_detached,
+            Self::Target => review.target_detached,
+        }
+    }
+
     pub fn branch_matcher(self, review: &Review) -> impl Fn(&Branch) -> bool {
         let remote = self.remote_head(review);
         let tracking = remote
@@ -348,7 +355,7 @@ impl RefSide {
             .map(|b| b.tracking_ref());
         move |branch| match remote {
             Some(_) => tracking.as_ref() == Some(&branch.full),
-            None => branch.fetch.is_none() && branch.name == self.name(review),
+            None => branch.fetch.is_none() && branch.matches_name(self.name(review)),
         }
     }
 
@@ -409,9 +416,25 @@ impl PickerKind {
     }
 }
 
-pub struct CommitChoice<'a> {
-    pub commit: &'a Commit,
-    pub pinned_sha: Option<&'a str>,
+// History indices also key the count cache. Keep the actions outside that
+// range, regardless of which rows are visible or how search ranks them.
+#[derive(Clone, Copy, Default)]
+pub struct CommitActions {
+    pub worktree: Option<usize>,
+    pub auto: Option<usize>,
+    pub latest: Option<usize>,
+}
+
+impl CommitActions {
+    fn rows(self) -> impl Iterator<Item = (usize, &'static str)> {
+        [
+            (self.worktree, git::WORKTREE_LABEL),
+            (self.auto, "Auto"),
+            (self.latest, "Latest"),
+        ]
+        .into_iter()
+        .filter_map(|(id, label)| Some((id?, label)))
+    }
 }
 
 pub type ReviewPaths = Arc<[(PathBuf, Option<PathBuf>)]>;
@@ -422,8 +445,7 @@ pub enum Candidates {
     Branches(Arc<[Branch]>),
     Commits {
         items: Arc<[Commit]>,
-        first_is_latest: bool,
-        worktree: Option<usize>,
+        actions: CommitActions,
     },
 }
 impl Candidates {
@@ -442,20 +464,22 @@ impl Candidates {
                 current,
             ),
             Self::Branches(refs) => matching_branches(&refs, query, current),
-            Self::Commits {
-                items,
-                first_is_latest,
-                worktree,
-            } => {
-                let mut ids = matching_commits(&items, first_is_latest, query, current);
-                if let Some(id) = worktree
-                    && crate::git::WORKTREE_LABEL
-                        .to_ascii_lowercase()
-                        .contains(&query.to_ascii_lowercase())
-                {
-                    ids.insert(0, id);
-                }
-                ids
+            Self::Commits { items, actions } => {
+                let lower = query.to_ascii_lowercase();
+                let commits = matching_commits(&items, query, current);
+                actions
+                    .rows()
+                    .filter_map(|(id, label)| {
+                        let label = label.to_ascii_lowercase();
+                        let matches = if Some(id) == actions.worktree {
+                            label.contains(&lower)
+                        } else {
+                            label.starts_with(&lower)
+                        };
+                        matches.then_some(id)
+                    })
+                    .chain(commits)
+                    .collect()
             }
         }
     }
@@ -528,11 +552,17 @@ pub(crate) struct PickerVersion {
     pub results: u64,
 }
 
-// Working files can change without a new commit. Their counts live only
-// for the open picker, independently of the shared branch history.
+// Cached counts may be displayed immediately, but every picker opening
+// still schedules a fresh measurement when the row becomes visible.
 pub(crate) enum WorktreeRow {
-    Pending(PathBuf),
-    Loading(Arc<()>),
+    Pending {
+        checkout: PathBuf,
+        cached: Option<(usize, usize)>,
+    },
+    Loading {
+        owner: Arc<()>,
+        cached: Option<(usize, usize)>,
+    },
     Ready(Option<(usize, usize)>),
 }
 
@@ -549,10 +579,11 @@ pub struct FilePicker {
     pub discovering: Option<BranchDiscovery>,
     pub branch_warning: Option<String>,
     pub commits: Arc<[Commit]>,
-    pub first_is_latest: bool,
+    pub actions: CommitActions,
+    blocked_commit: Option<usize>,
     pub worktree: Option<WorktreeRow>,
     pub default_results: Arc<[usize]>,
-    // The unfiltered revision lists are in candidate order. Search results are not.
+    // Stable row ID, independent of action rows and the current search ranking.
     pub current_revision: Option<usize>,
     navigated: bool,
     pub loading_history: bool,
@@ -580,7 +611,8 @@ impl FilePicker {
             discovering: None,
             branch_warning: None,
             commits: Default::default(),
-            first_is_latest: true,
+            actions: Default::default(),
+            blocked_commit: None,
             worktree: None,
             default_results: Default::default(),
             current_revision: None,
@@ -626,29 +658,70 @@ impl FilePicker {
             || true,
         ));
     }
-    // Keep Git history and count cache IDs stable. The extra row is ordered
-    // before commit 0 but has no entry in either collection.
+    pub fn prepare_commit_rows(&mut self, review: &Review, pins: &RevisionPins, side: RefSide) {
+        let n = self.commits.len();
+        let same = review.same_branch();
+        let worktree = self.worktree.is_some().then_some(n);
+        let follows_branch = match side.remote_head(review) {
+            Some(head) => head.tip.is_some(),
+            None => !side.detached(review),
+        };
+        let latest = follows_branch.then_some(n + 1);
+        let auto =
+            (same && side == RefSide::Target && pins.source.as_deref() != Some(git::WORKTREE))
+                .then_some(n + 2);
+        self.actions = CommitActions {
+            worktree,
+            auto,
+            latest,
+        };
+        self.default_results = self.actions.rows().map(|(id, _)| id).chain(0..n).collect();
+        let find = |sha: &str| self.commits.iter().position(|c| c.sha == sha);
+        self.current_revision = match side.pin(pins) {
+            Some(git::WORKTREE) => worktree,
+            Some(git::AUTO) => auto,
+            Some(sha) => find(sha),
+            None => latest,
+        };
+        // Auto moves with a new source, so its current base is selectable.
+        self.blocked_commit = if !same || side == RefSide::Source && pins.follows_source() {
+            None
+        } else {
+            let other = match side {
+                RefSide::Source => &review.target_tip,
+                RefSide::Target => &review.source_commit,
+            };
+            let other_pin = match side {
+                RefSide::Source => pins.target.as_deref(),
+                RefSide::Target => pins.source.as_deref(),
+            };
+            if other_pin == Some(git::WORKTREE) {
+                worktree
+            } else {
+                find(other)
+            }
+        };
+    }
+
+    pub fn disabled(&self, id: usize) -> bool {
+        self.blocked_commit == Some(id)
+            || (self.blocked_commit == Some(0) && self.actions.latest == Some(id))
+    }
+
     pub fn worktree_row(&self) -> Option<usize> {
-        self.worktree.as_ref().map(|_| self.commits.len())
+        self.actions.worktree
     }
 
     pub fn line_counts(&self, id: usize) -> Option<Option<(usize, usize)>> {
         if self.worktree_row() == Some(id) {
             match self.worktree.as_ref()? {
                 WorktreeRow::Ready(counts) => Some(*counts),
-                _ => None,
+                WorktreeRow::Pending { cached, .. } | WorktreeRow::Loading { cached, .. } => {
+                    cached.map(Some)
+                }
             }
         } else {
             self.counts.get(&id).copied()
-        }
-    }
-
-    // Commit zero follows the branch even when found by SHA or subject.
-    pub fn commit_choice(&self, id: usize) -> CommitChoice<'_> {
-        let commit = &self.commits[id];
-        CommitChoice {
-            commit,
-            pinned_sha: (id != 0 || !self.first_is_latest).then_some(commit.sha.as_str()),
         }
     }
 
@@ -658,11 +731,14 @@ impl FilePicker {
         }
         self.reset_results(self.default_results.clone());
         self.navigated = false;
-        if let Some(index) = self.current_revision {
-            self.selected = match self.worktree_row() {
-                Some(row) if index == row => 0,
-                Some(_) => index + 1,
-                None => index,
+        if let Some(index) = self.current_revision.filter(|id| !self.disabled(*id)) {
+            self.selected = if matches!(self.kind, PickerKind::Commit(_)) {
+                self.results
+                    .iter()
+                    .position(|&id| id == index)
+                    .unwrap_or(self.selected)
+            } else {
+                index
             };
             self.pending_reveal.set(Some(Reveal::Center));
         }
@@ -677,7 +753,11 @@ impl FilePicker {
     fn reset_results(&mut self, results: Arc<[usize]>) {
         self.pending = None;
         self.publish_results(results);
-        self.selected = 0;
+        self.selected = self
+            .results
+            .iter()
+            .position(|&id| !self.disabled(id))
+            .unwrap_or(0);
         self.scroll.set_offset(Default::default());
         self.pending_reveal.set(None);
     }
@@ -734,10 +814,20 @@ impl FilePicker {
 
     pub fn step(&mut self, delta: isize) {
         self.navigated = true;
-        self.selected = self
-            .selected
-            .saturating_add_signed(delta)
-            .min(self.results.len().saturating_sub(1));
+        let mut next = self.selected;
+        while let Some(index) = next.checked_add_signed(delta) {
+            let Some(&id) = self.results.get(index) else {
+                break;
+            };
+            if !self.disabled(id) {
+                self.selected = index;
+                break;
+            }
+            if delta == 0 {
+                break;
+            }
+            next = index;
+        }
         if !self.results.is_empty() {
             self.pending_reveal.set(Some(Reveal::Nearest));
         }
@@ -768,12 +858,7 @@ fn matching_branches(refs: &[Branch], query: &str, current: impl Fn() -> bool) -
         .collect()
 }
 
-fn matching_commits(
-    commits: &[Commit],
-    first_is_latest: bool,
-    query: &str,
-    current: impl Fn() -> bool,
-) -> Vec<usize> {
+fn matching_commits(commits: &[Commit], query: &str, current: impl Fn() -> bool) -> Vec<usize> {
     let pattern = Pattern::new(
         query,
         CaseMatching::Ignore,
@@ -782,12 +867,9 @@ fn matching_commits(
     );
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut scratch = Vec::new();
-    let latest =
-        first_is_latest && !commits.is_empty() && "latest".starts_with(&query.to_lowercase());
     let mut ranked: Vec<_> = commits
         .iter()
         .enumerate()
-        .skip(usize::from(latest))
         .take_while(|(i, _)| i % 128 != 0 || current())
         .filter_map(|(i, commit)| {
             let score = [&commit.subject, &commit.author, &commit.sha]
@@ -801,11 +883,7 @@ fn matching_commits(
         return Vec::new();
     }
     ranked.sort_unstable();
-    latest
-        .then_some(0)
-        .into_iter()
-        .chain(ranked.into_iter().map(|(_, i)| i))
-        .collect()
+    ranked.into_iter().map(|(_, i)| i).collect()
 }
 
 #[cfg(test)]

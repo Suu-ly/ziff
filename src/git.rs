@@ -14,6 +14,9 @@ use std::{
 pub(crate) use tracking::{TrackingRef, VerifiedTip, remote_tips};
 pub(crate) use working::{Snapshot, WORKTREE, WORKTREE_LABEL};
 
+/// Like WORKTREE, this is a saved selection, never a Git revision.
+pub(crate) const AUTO: &str = ":auto";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Add,
@@ -152,6 +155,14 @@ pub struct RevisionPins {
     pub target: Option<String>,
 }
 impl RevisionPins {
+    pub fn automatic(&self) -> bool {
+        self.target.as_deref() == Some(AUTO)
+    }
+
+    pub fn follows_source(&self) -> bool {
+        self.automatic() || (self.source.as_deref() == Some(WORKTREE) && self.target.is_none())
+    }
+
     pub fn exact(&self) -> bool {
         self.target.is_some() || self.source.as_deref().is_some_and(|pin| pin != WORKTREE)
     }
@@ -176,6 +187,20 @@ pub struct Branch {
     pub remote: bool,
     pub(crate) full: String,
     pub fetch: Option<RemoteBranch>,
+}
+
+impl Branch {
+    pub(crate) fn matches_name(&self, name: &str) -> bool {
+        self.name == name || self.full == name
+    }
+
+    pub(crate) fn find<'a>(refs: &'a [Self], name: &str) -> Option<&'a Self> {
+        refs.iter().find(|r| r.matches_name(name))
+    }
+
+    pub(crate) fn same_ref(refs: &[Self], source: &str, target: &str) -> bool {
+        Self::find(refs, source).is_some_and(|r| r.matches_name(target))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -435,9 +460,13 @@ pub struct Review {
     pub source: String,
     pub target: String,
     pub pins: RevisionPins,
+    // A saved branch name still owns the review when its ref is gone.
+    pub source_detached: bool,
+    pub target_detached: bool,
     pub remote: ReviewRemote,
     pub head: String,
     pub base: String,
+    pub empty_base: bool,
     pub refs: std::sync::Arc<[Branch]>,
     pub default_branch: Option<DefaultBranch>,
     pub source_worktree: Option<PathBuf>,
@@ -449,6 +478,22 @@ pub struct Review {
     pub files: Vec<File>,
 }
 impl Review {
+    pub fn same_branch(&self) -> bool {
+        self.remote.is_empty() && Branch::same_ref(&self.refs, &self.source, &self.target)
+    }
+
+    pub fn base_kind(&self) -> &'static str {
+        if self.empty_base {
+            "empty-tree"
+        } else if self.pins.automatic() {
+            "first-parent"
+        } else if self.pins.exact() {
+            "target"
+        } else {
+            "merge-base"
+        }
+    }
+
     pub fn historical_source(&self) -> bool {
         self.pins.source.is_some()
             || self
@@ -465,9 +510,12 @@ impl Review {
             source: self.source.clone(),
             target: self.target.clone(),
             pins: self.pins.clone(),
+            source_detached: self.source_detached,
+            target_detached: self.target_detached,
             remote: self.remote.clone(),
             head: self.head.clone(),
             base: self.base.clone(),
+            empty_base: self.empty_base,
             snapshot: self.snapshot.clone(),
             source_commit: self.source_commit.clone(),
             target_tip: self.target_tip.clone(),
@@ -567,7 +615,7 @@ pub fn compare_revisions(
 ) -> Result<Review> {
     let mut review = compare_with_progress(
         Comparison {
-            direct: false,
+            mode: ComparisonMode::Auto,
             root,
             source,
             target,
@@ -584,8 +632,20 @@ pub fn compare_revisions(
     Ok(review)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ComparisonMode {
+    /// A fresh comparison defaults to the first parent on the same branch.
+    Auto,
+    /// The caller selected the target, including an explicit Latest.
+    Explicit,
+    /// Pin the target and any non-branch source operand.
+    Direct,
+    /// Reuse resolved selections and the branch pair that owns the review.
+    Reload,
+}
+
 pub struct Comparison<'a> {
-    pub direct: bool,
+    pub mode: ComparisonMode,
     pub root: &'a Path,
     pub source: &'a str,
     pub target: &'a str,
@@ -610,10 +670,151 @@ fn resolved_pin(pin: Option<String>, commit: &str, force: bool) -> Option<String
     }
 }
 
+fn is_commit_prefix(name: &str, commit: &str) -> bool {
+    name.len() >= 4
+        && commit
+            .get(..name.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+}
+
+fn unique_branch_at_tip<'a>(refs: &'a [Branch], commit: &str) -> Option<&'a Branch> {
+    for remote in [false, true] {
+        let mut matches = refs
+            .iter()
+            .filter(|r| r.remote == remote && r.tip == commit);
+        if let Some(branch) = matches.next() {
+            return matches.next().is_none().then_some(branch);
+        }
+    }
+    None
+}
+
+/// A review key can outlive its branch. Resolve its current checkout and
+/// picker state separately from the commit used to load the diff.
+struct ReviewRef<'a> {
+    name: String,
+    local: Option<&'a str>,
+    detached: bool,
+}
+
+impl<'a> ReviewRef<'a> {
+    fn from_branch(name: String, branch: &'a Branch) -> Self {
+        Self {
+            name,
+            local: (!branch.remote).then_some(branch.full.as_str()),
+            detached: false,
+        }
+    }
+
+    fn resolve(refs: &'a [Branch], operand: ReviewOperand<'_>) -> Self {
+        let ReviewOperand {
+            name,
+            pin,
+            remote,
+            mode,
+        } = operand;
+        if remote.is_some() {
+            return Self {
+                name,
+                local: None,
+                detached: false,
+            };
+        }
+        if let Some(branch) = Branch::find(refs, &name) {
+            let key = if mode == ComparisonMode::Reload {
+                name
+            } else {
+                branch.name.clone()
+            };
+            return Self::from_branch(key, branch);
+        }
+        // Only a fresh command can adopt another branch's notes and groups.
+        if mode != ComparisonMode::Reload
+            && let Some(commit) = pin.filter(|id| is_commit_prefix(&name, id))
+        {
+            if let Some(branch) = unique_branch_at_tip(refs, commit) {
+                return Self::from_branch(branch.name.clone(), branch);
+            }
+            return Self {
+                name: commit.to_owned(),
+                local: None,
+                detached: true,
+            };
+        }
+        let local = (name == "HEAD").then_some("HEAD");
+        let detached = local.is_none() && pin.is_some_and(|id| !matches!(id, AUTO | WORKTREE));
+        Self {
+            name,
+            local,
+            detached,
+        }
+    }
+}
+
+struct ReviewOperand<'a> {
+    name: String,
+    pin: Option<&'a str>,
+    remote: Option<&'a ReviewHead>,
+    mode: ComparisonMode,
+}
+
+struct ComparisonBase {
+    revision: String,
+    empty_tree: bool,
+}
+
+impl Operation {
+    // Git's log traversal hides parents at shallow boundaries. Inspect the
+    // commit header so only a true root compares against the empty tree.
+    pub(crate) fn first_parent(&self, root: &Path, head: &str) -> Result<Option<String>> {
+        let object = self.git(root, &["cat-file", "commit", head])?;
+        let parent = object
+            .split(|b| *b == b'\n')
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| line.strip_prefix(b"parent "));
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        let id = std::str::from_utf8(parent)?;
+        ensure!(
+            self.has_commit(root, id),
+            "The previous commit is missing. Fetch more history and retry."
+        );
+        Ok(Some(id.to_owned()))
+    }
+
+    fn comparison_base(
+        &self,
+        root: &Path,
+        pins: &RevisionPins,
+        head: &str,
+        tip: &str,
+    ) -> Result<ComparisonBase> {
+        let revision = if pins.automatic() {
+            self.first_parent(root, head)?
+        } else if pins.exact() {
+            Some(tip.to_owned())
+        } else {
+            Some(
+                self.value(root, &["merge-base", tip, head])
+                    .context("The selected branches need a common ancestor")?,
+            )
+        };
+        Ok(ComparisonBase {
+            empty_tree: revision.is_none(),
+            revision: match revision {
+                Some(id) => id,
+                // Git recognizes the empty tree without writing it to the checkout.
+                None => self.value(root, &["hash-object", "-t", "tree", "--stdin"])?,
+            },
+        })
+    }
+}
+
 pub fn compare_in(
     op: &Operation,
     Comparison {
-        direct,
+        mode,
         root,
         source,
         target,
@@ -657,7 +858,7 @@ pub fn compare_in(
     };
     let resolve = |name: &str| {
         ensure!(!name.starts_with('^'), "Invalid revision {name}");
-        if let Some(branch) = refs.iter().find(|r| r.name == name) {
+        if let Some(branch) = Branch::find(&refs, name) {
             return Ok(branch.tip.clone());
         }
         let sha = op.value(
@@ -677,7 +878,9 @@ pub fn compare_in(
     };
     let revision = |name: &str, pin: Option<&str>, remote: Option<&ReviewHead>| {
         if let Some(sha) = pin.filter(|s| *s != WORKTREE) {
-            if remote.is_none() && name != sha {
+            // On reload the name identifies the saved review. A deleted
+            // branch must not prevent us from reading its pinned commit.
+            if mode != ComparisonMode::Reload && remote.is_none() && name != sha {
                 resolve(name).with_context(|| format!("Unknown branch or revision {name}"))?;
             }
             return resolve(sha);
@@ -689,52 +892,61 @@ pub fn compare_in(
             None => resolve(name),
         }
     };
+    let direct = mode == ComparisonMode::Direct;
+    let pin_source = direct && Branch::find(&refs, &source).is_none();
+    let automatic = (pins.automatic() || (mode == ComparisonMode::Auto && pins.target.is_none()))
+        && pins.source.as_deref() != Some(WORKTREE)
+        && remote.is_empty()
+        && Branch::same_ref(&refs, &source, &target);
+    let target_pin = pins.target.filter(|pin| pin != AUTO);
     let head = revision(&source, pins.source.as_deref(), remote.source.as_ref())?;
-    let tip = revision(&target, pins.target.as_deref(), remote.target.as_ref())?;
-    let source_is_branch = refs.iter().any(|r| r.name == source || r.full == source);
+    let tip = revision(&target, target_pin.as_deref(), remote.target.as_ref())?;
     let pins = RevisionPins {
-        source: resolved_pin(pins.source, &head, direct && !source_is_branch),
-        target: resolved_pin(pins.target, &tip, direct),
+        source: resolved_pin(pins.source, &head, pin_source),
+        target: if automatic {
+            Some(AUTO.into())
+        } else {
+            resolved_pin(target_pin, &tip, direct)
+        },
     };
-    let base = if pins.exact() {
-        tip.clone()
-    } else {
-        op.value(&root, &["merge-base", &tip, &head])
-            .context("The selected branches need a common ancestor")?
-    };
+    let source = ReviewRef::resolve(
+        &refs,
+        ReviewOperand {
+            name: source,
+            pin: pins.source.as_deref(),
+            remote: remote.source.as_ref(),
+            mode,
+        },
+    );
+    let target = ReviewRef::resolve(
+        &refs,
+        ReviewOperand {
+            name: target,
+            pin: pins.target.as_deref(),
+            remote: remote.target.as_ref(),
+            mode,
+        },
+    );
+    let base = op.comparison_base(&root, &pins, &head, &tip)?;
     check()?;
-
-    let local_ref = |name: &str, remote: &Option<ReviewHead>| {
-        if remote.is_some() {
-            return None;
-        }
-        refs.iter()
-            .find(|r| (r.name == name || r.full == name) && !r.remote)
-            .map(|r| r.full.as_str())
-            .or_else(|| (name == "HEAD").then_some("HEAD"))
-    };
-    let [source_checkout, target_checkout] = crate::worktrees::checkouts(
-        op,
-        &root,
-        [
-            local_ref(&source, &remote.source),
-            local_ref(&target, &remote.target),
-        ],
-    )
-    .unwrap_or_default();
+    let [source_checkout, target_checkout] =
+        crate::worktrees::checkouts(op, &root, [source.local, target.local]).unwrap_or_default();
     let mut review = Review {
         default_branch,
         source_commit: head.clone(),
         target_tip: tip,
         source_checkout,
         target_checkout,
+        source_detached: source.detached,
+        target_detached: target.detached,
         root,
-        source,
-        target,
+        source: source.name,
+        target: target.name,
         pins,
         remote,
         head,
-        base,
+        base: base.revision,
+        empty_base: base.empty_tree,
         refs: refs.into(),
         ..Review::default()
     };

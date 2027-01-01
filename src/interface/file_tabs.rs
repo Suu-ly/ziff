@@ -15,6 +15,7 @@ pub(crate) struct TabEvent {
 pub(crate) enum TabAction {
     Activate(TabId),
     Promote(TabId),
+    Menu { id: TabId, position: Point<Pixels> },
     Close { id: TabId, keyboard: bool },
 }
 
@@ -314,6 +315,9 @@ impl FileTabStrip {
             .hover_tooltip("Close tab")
             .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
                 cx.stop_propagation();
+                if event.modifiers().control || event.is_right_click() {
+                    return;
+                }
                 cx.emit(TabEvent {
                     activation,
                     action: TabAction::Close {
@@ -346,10 +350,22 @@ impl FileTabStrip {
             .child(self.tab_label(tab, active))
             .when(closable, |r| r.child(close))
             .hover_tooltip(hint)
+            .on_any_mouse_down(context_ui::secondary_click(
+                cx,
+                move |_, position, _, cx| {
+                    cx.emit(TabEvent {
+                        activation,
+                        action: TabAction::Menu { id, position },
+                    });
+                },
+            ))
             .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
                 // The confirmation dialog can restore focus between Enter down
                 // and up. The active header has nothing left to activate.
-                if active && matches!(event, ClickEvent::Keyboard(_)) {
+                if event.modifiers().control
+                    || event.is_right_click()
+                    || (active && matches!(event, ClickEvent::Keyboard(_)))
+                {
                     return;
                 }
                 let action = if event.click_count() > 1 {

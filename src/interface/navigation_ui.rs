@@ -641,7 +641,9 @@ impl Viewer {
         let zoom = self.state.zoom;
         let width = panel_width - zoom.px(40.); // Two 8 px margins and 12 px insets.
         let picker = self.picker.as_ref().unwrap();
-        let highlighted = ix == picker.selected;
+        let id = picker.results[ix];
+        let disabled = picker.disabled(id);
+        let highlighted = !disabled && ix == picker.selected;
         let p = self.colors.for_dialog().for_row(highlighted);
         let regular = |value: String, color, max| {
             text.prepare(text.label(value, color).fit(max), w).element()
@@ -656,7 +658,6 @@ impl Viewer {
         };
         let version = picker.version;
         let source = (picker.kind == PickerKind::Files).then(|| self.tree_source(self.mode()));
-        let id = picker.results[ix];
         let mut tooltip = None;
         let (prefix, contents) = match picker.kind {
             PickerKind::External => {
@@ -778,8 +779,10 @@ impl Viewer {
             }
             PickerKind::Commit(side) if picker.worktree_row() == Some(id) => {
                 let selected = side.pin(self.display_pins()) == Some(crate::git::WORKTREE);
-                let (counts, count_width) =
-                    text.line_counts(picker.line_counts(id), p, highlighted, w);
+                let (counts, count_width) = match picker.line_counts(id) {
+                    None => (div().size(dp(16.)).child(spinner(p.dim, 16)), zoom.px(16.)),
+                    ready => text.line_counts(ready, p, highlighted, w),
+                };
                 let reserved = count_width + zoom.px(if selected { 56. } else { 32. });
                 (
                     "worktree",
@@ -795,9 +798,40 @@ impl Viewer {
                         .child(counts.debug_selector(|| "Uncommitted counts".into())),
                 )
             }
+            PickerKind::Commit(_)
+                if picker.actions.latest == Some(id) || picker.actions.auto == Some(id) =>
+            {
+                let selected = picker.current_revision == Some(id);
+                let (prefix, label, lines) = if picker.actions.auto == Some(id) {
+                    let lines = if self.review.empty_base {
+                        ["Compares the first commit", "with an empty tree."]
+                    } else {
+                        [
+                            "Always compares the source commit",
+                            "with the one before it.",
+                        ]
+                    };
+                    ("auto", "Auto", lines)
+                } else {
+                    (
+                        "latest",
+                        "Latest",
+                        [
+                            "Always use the latest available commit.",
+                            "Selecting a commit below will pin it.",
+                        ],
+                    )
+                };
+                let (detail, overflow) = text.action_detail(lines, p.dim, width, w);
+                tooltip = overflow.map(|value| (value.to_string(), format!("{label} description")));
+                let heading = row()
+                    .gap_2()
+                    .when(selected, |r| r.child(Symbol::Check.icon(p.accent)))
+                    .child(title(label.into(), width - zoom.px(24.)));
+                (prefix, column().min_w_0().child(heading).child(detail))
+            }
             PickerKind::Commit(_) => {
-                let choice = picker.commit_choice(id);
-                let commit = choice.commit;
+                let commit = &picker.commits[id];
                 let selected = picker.current_revision == Some(id);
                 let fixed = |value: String, color| text.prepare(text.label(value, color), w);
                 let sha = fixed(commit.sha[..7].to_string(), p.dim);
@@ -813,17 +847,8 @@ impl Viewer {
                     .child(regular(commit.author.clone(), p.dim, author_width))
                     .child(date.element())
                     .child(counts);
-                let subject = if choice.pinned_sha.is_none() {
-                    format!("Latest · {}", commit.subject)
-                } else {
-                    commit.subject.clone()
-                };
                 (
-                    if choice.pinned_sha.is_none() {
-                        "latest"
-                    } else {
-                        "commit"
-                    },
+                    "commit",
                     column()
                         .min_w_0()
                         .child(
@@ -831,7 +856,7 @@ impl Viewer {
                                 .gap_2()
                                 .when(selected, |r| r.child(Symbol::Check.icon(p.accent)))
                                 .child(title(
-                                    subject,
+                                    commit.subject.clone(),
                                     if selected {
                                         width - zoom.px(24.)
                                     } else {
@@ -846,16 +871,21 @@ impl Viewer {
         div().w_full().px(dp(8.)).child(
             column()
                 .id((prefix, id))
-                .debug_selector(move || format!("{prefix}-{id}"))
+                .debug_selector(move || match prefix {
+                    "latest" | "auto" => format!("{prefix}-0"),
+                    _ => format!("{prefix}-{id}"),
+                })
                 .w_full()
                 .min_w_0()
                 .px_3()
                 .h_full()
                 .justify_center()
                 .rounded(dp(10.))
-                .cursor_pointer()
+                .when(disabled, |s| s.opacity(0.46))
+                .when(!disabled, |s| {
+                    s.cursor_pointer().hover(hover_style::row(highlighted, p))
+                })
                 .when(highlighted, |s| s.bg(rgb(p.tint)))
-                .hover(hover_style::row(highlighted, p))
                 .child(contents)
                 .when_some(tooltip, |row, (name, selector)| {
                     tooltip_ui::picker_tooltip(row, name, selector)
