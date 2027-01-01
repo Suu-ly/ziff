@@ -205,6 +205,8 @@ impl Profile {
             };
             let decoded = recovery::decode(bytes, kind, provider.map(|p| p.id()))?;
             self.state = decoded.state;
+            // JSON profiles predate per-diff grouping.
+            self.state.groups = Default::default();
             message = decoded.notice;
         }
         let db = NamedTempFile::new_in(dir)?;
@@ -384,6 +386,7 @@ pub(super) fn backup(dir: &Path, id: &str) -> Result<()> {
     db.backup(rusqlite::MAIN_DB, next.path(), None)?;
     {
         let conn = database::connect(next.path(), false)?;
+        database::validate_profile(&conn, id)?;
         database::validate(&conn, id)?;
         database::validate_records(&conn)?;
         conn.execute("UPDATE profile SET backed_up=?", [now()])?;
@@ -404,7 +407,10 @@ fn open_database(dir: &Path, id: &str, messages: &mut Vec<String>) -> Result<Dat
     let path = dir.join(FILE);
     if path.try_exists()? {
         match checked(&path, id, false) {
-            Ok(conn) => return Ok(Database::new(conn, id)),
+            Ok(mut conn) => {
+                database::upgrade(&mut conn, id)?;
+                return Ok(Database::new(conn, id));
+            }
             Err(e) if database::corrupt(&e) => {}
             Err(e) => return Err(e),
         }
@@ -441,7 +447,8 @@ fn open_database(dir: &Path, id: &str, messages: &mut Vec<String>) -> Result<Dat
         "Ziff couldn’t restore saved reviews and started fresh. Preferences are unchanged."
             .to_owned()
     };
-    checked(next.path(), id, true)?;
+    // Upgrade the copy before publishing it. Keep the backup untouched.
+    database::upgrade(&mut checked(next.path(), id, false)?, id)?;
     quarantine(dir)?;
     publish(next, &path)?;
     let db = checked(&path, id, false)?;

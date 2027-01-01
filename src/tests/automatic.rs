@@ -210,7 +210,7 @@ fn picker_auto_moves_with_the_source_and_skips_duplicates(cx: &mut gpui::TestApp
 }
 
 #[gpui::test]
-fn auto_keeps_branch_notes_and_groups_across_refresh_pins_and_restart(
+fn auto_shares_notes_but_restores_groups_by_diff_across_refresh_and_restart(
     app: &mut gpui::TestAppContext,
 ) {
     let repo = panels::comparison(1);
@@ -244,10 +244,16 @@ fn auto_keeps_branch_notes_and_groups_across_refresh_pins_and_restart(
         assert_eq!(v.review.head, revision_id(root, "topic"));
         assert_eq!(v.state.notes.len(), 1);
         assert!(v.anchors[0].is_none());
-        assert_eq!(v.groups.data.named.len(), 1);
+        assert!(v.groups.data.named.is_empty());
     });
+    groups::menu(cx, "sidebar-0");
+    groups::create(cx, "New work");
     click(cx, "Target commit");
     click(cx, "commit-1");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.groups.data.named[0].name, "New work");
+    });
     click(cx, "Source commit");
     click(cx, "worktree-2");
     cx.update(|_, cx| {
@@ -258,7 +264,7 @@ fn auto_keeps_branch_notes_and_groups_across_refresh_pins_and_restart(
             original["source"]["commit"].as_str()
         );
         assert_eq!(v.state.notes.len(), 1);
-        assert_eq!(v.groups.data.named.len(), 1);
+        assert!(v.groups.data.named.is_empty());
     });
     click(cx, "Source commit");
     click(cx, "latest-0");
@@ -277,6 +283,7 @@ fn auto_keeps_branch_notes_and_groups_across_refresh_pins_and_restart(
         assert_eq!(v.state.notes.len(), 1);
         assert!(v.anchors[0].is_some());
         assert_eq!(v.groups.owner(0), 1);
+        assert_eq!(v.groups.data.named[0].name, "Payments");
     });
     interactions::choose_branch(&view, cx, RefSide::Target, "main");
     cx.update(|_, cx| {
@@ -334,4 +341,37 @@ fn same_branch_in_reverse_order_and_tip_pinned_by_search(cx: &mut gpui::TestAppC
     assert_eq!(latest["source"]["revision"], "latest");
     assert_eq!(latest["target"]["snapshot"], tip);
     assert_eq!(latest["source"]["snapshot"], revision_id(root, "main"));
+}
+
+#[gpui::test]
+fn resume_auto_ignores_a_group_tab_id_from_another_commit(app: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let root = repo.path();
+    let original = revision_id(root, "topic");
+    let mut first = app.new_app();
+    let (data, view, cx) = open_view(&repo, &mut first);
+    request(cx, &view, root, same_branch(None, None));
+    groups::menu(cx, "sidebar-0");
+    groups::create(cx, "Original");
+
+    fs::write(root.join("new.txt"), "new\n").unwrap();
+    commit(root, "new tip");
+    click(cx, "Refresh");
+    groups::menu(cx, "sidebar-0");
+    groups::create(cx, "Later");
+    assert_eq!(cx.update(|_, cx| view.read(cx).groups.active()), 1);
+    first.quit();
+
+    // Move the branch back to the first diff while Ziff is closed. Both lists
+    // have a tab numbered 1, but only the second one had that tab selected.
+    run(root, &["switch", "-q", "main"]);
+    run(root, &["branch", "-f", "topic", &original]);
+    let (view, cx) = open_profile(data.path(), None, app);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.review.head, original);
+        assert_eq!(v.groups.data.named[0].name, "Original");
+        assert_eq!(v.groups.active(), crate::groups::UNASSIGNED);
+        assert_eq!(v.shown, [1]);
+    });
 }

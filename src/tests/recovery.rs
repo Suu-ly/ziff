@@ -39,7 +39,7 @@ fn repair_keeps_valid_entries_and_allows_immediate_edits(cx: &mut gpui::TestAppC
             assert!(v.state.show_line_signs && v.state.split);
             assert_eq!(v.state.notes.len(), 1);
             assert!(v.reviewed.contains(&1));
-            assert_eq!(v.groups.owner(0), 1);
+            assert!(v.groups.data.named.is_empty());
             assert!(
                 v.review_toasts(cx)
                     .iter()

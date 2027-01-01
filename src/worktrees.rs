@@ -42,7 +42,7 @@ fn worktrees(listing: &[u8]) -> Vec<Worktree> {
     result
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) enum Checkout {
     #[default]
     Missing,
@@ -107,6 +107,7 @@ pub struct WorktreeQuery<'a> {
     pub historical: bool,
 }
 
+#[derive(Clone)]
 pub struct MatchedWorktree {
     pub path: PathBuf,
     pub linked: bool,

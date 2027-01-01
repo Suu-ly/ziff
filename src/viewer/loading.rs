@@ -149,7 +149,8 @@ impl Viewer {
             return;
         };
         // Picker loads leave the merge request, even for the same branch pair.
-        let preview = if self.session.is_none() && self.same_branches(&review) {
+        let scope = crate::groups::Scope::for_review(&review, None);
+        let preview = if self.groups.scope.as_ref() == Some(&scope) {
             None
         } else {
             self.storage.preview(&review)
@@ -157,7 +158,7 @@ impl Viewer {
         let progress = preview.as_ref().unwrap_or(&self.state);
         let mut incoming = IncomingTree {
             checked: progress.reviewed.matching(&review),
-            group_filter: self.groups.preview(progress, &review),
+            group_filter: self.groups.preview(progress, &review, &scope),
             paths: review_paths(&review),
             snapshot: None,
             tree: if self.same_branches(&review) {

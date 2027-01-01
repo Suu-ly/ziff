@@ -887,9 +887,12 @@ fn working_file_groups_survive_latest_until_removed(app: &mut gpui::TestAppConte
 
     let (view, cx) = open_profile(data.path(), None, app);
     assert_eq!(owners(cx, &view), [0]);
+    assert!(group_tabs(cx, &view).is_empty());
     fs::write(root.join("new.txt"), "different contents\n").unwrap();
     automation::request(cx, &view, root, open());
     assert_eq!(owners(cx, &view), [0, 1, 1]);
+    advance_animation(cx, 200);
+    assert!(cx.debug_bounds("tab-Local").is_some(), "restored tab");
     click(cx, "tab-Local");
     menu(cx, "sidebar-1");
     click(cx, "Context Remove from group");
@@ -899,6 +902,8 @@ fn working_file_groups_survive_latest_until_removed(app: &mut gpui::TestAppConte
     assert_eq!(owners(cx, &view), [0, 0, 1]);
     fs::remove_file(root.join("other.txt")).unwrap();
     click(cx, "Refresh");
+    advance_animation(cx, 200);
+    assert_eq!(group_tabs(cx, &view), [0, 1]);
     click(cx, "tab-Local");
     click(cx, "close-Local");
     advance_animation(cx, 200);
@@ -1399,4 +1404,151 @@ fn tab_menu_unassigned_skips_close_and_only_counts_named_groups(app: &mut gpui::
     assert_eq!(owners(cx, &view), [1, 2, 0]);
     click(cx, "Close All");
     assert_eq!(owners(cx, &view), [0; 3]);
+}
+
+#[gpui::test]
+fn refresh_follows_worktree_groups_even_when_snapshots_match(app: &mut gpui::TestAppContext) {
+    use crate::navigation::RefSide;
+
+    for side in [RefSide::Source, RefSide::Target] {
+        let repo = panels::comparison(1);
+        let root = repo.path();
+        let linked = tempfile::tempdir().unwrap();
+        let first_path = linked.path().join("first");
+        let second_path = linked.path().join("second");
+        let first = first_path.to_str().unwrap();
+        let second = second_path.to_str().unwrap();
+        run(root, &["switch", "-q", "main"]);
+        run(root, &["worktree", "add", "-q", first, "topic"]);
+        fs::write(first_path.join("a.txt"), "a\n").unwrap();
+        fs::write(first_path.join("b.txt"), "b\n").unwrap();
+
+        let mut instance = app.new_app();
+        let (_data, view, cx) = open_view(&repo, &mut instance);
+        let send =
+            |cx: &mut VisualTestContext, intent| automation::request(cx, &view, root, intent);
+        let review = send(
+            cx,
+            Intent::Compare {
+                source: "topic".into(),
+                target: "topic".into(),
+                direct: false,
+                source_rev: (side == RefSide::Source).then(|| git::WORKTREE.into()),
+                target_rev: (side == RefSide::Target).then(|| git::WORKTREE.into()),
+            },
+        );
+        let page = send(cx, list(&review));
+        let plan = json!([{"name":"First","files":["a.txt"]}]);
+        assert_eq!(send(cx, apply(&page, plan))["status"], "saved");
+        assert_eq!(owners(cx, &view), [1, 0]);
+
+        let move_and_refresh = |cx: &mut VisualTestContext, from: &str, to: &str| {
+            run(root, &["worktree", "move", from, to]);
+            click(cx, "Refresh");
+            let status = send(cx, Intent::Status);
+            assert_eq!(status["source"], review["source"]);
+            assert_eq!(status["target"], review["target"]);
+            send(cx, list(&status))
+        };
+        let page = move_and_refresh(cx, first, second);
+        assert_eq!(page["groups"], json!([]));
+        assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [0, 1]);
+        let plan = json!([{"name":"Second","files":["b.txt"]}]);
+        assert_eq!(send(cx, apply(&page, plan))["status"], "saved");
+
+        let page = move_and_refresh(cx, second, first);
+        assert_eq!(page["groups"][0]["name"], "First");
+        assert_eq!(owners(cx, &view), [1, 0]);
+        assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [1]);
+        let page = move_and_refresh(cx, first, second);
+        assert_eq!(page["groups"][0]["name"], "Second");
+        assert_eq!(owners(cx, &view), [0, 1]);
+        assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [0]);
+        instance.quit();
+    }
+}
+
+#[gpui::test]
+fn worktree_groups_reset_on_partial_commit_while_closed(app: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(1);
+    let root = repo.path();
+    for name in ["first.txt", "second.txt", "third.txt"] {
+        fs::write(root.join(name), "local\n").unwrap();
+    }
+    let mut first = app.new_app();
+    let (data, view, cx) = open_view(&repo, &mut first);
+    let send = |cx: &mut VisualTestContext, intent| automation::request(cx, &view, root, intent);
+    let review = send(
+        cx,
+        Intent::Compare {
+            source: "topic".into(),
+            target: "topic".into(),
+            direct: false,
+            source_rev: Some(git::WORKTREE.into()),
+            target_rev: None,
+        },
+    );
+    let page = send(cx, list(&review));
+    let plan = json!([{"name":"Local","files":["first.txt","second.txt"]}]);
+    assert_eq!(send(cx, apply(&page, plan))["status"], "saved");
+    advance_animation(cx, 200);
+    click(cx, "tab-Local");
+    fs::write(root.join("second.txt"), "more edits\n").unwrap();
+    click(cx, "Refresh");
+    assert_eq!(owners(cx, &view), [1, 1, 0]);
+    assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [0, 1]);
+    first.quit();
+
+    run(root, &["add", "first.txt"]);
+    run(root, &["commit", "-qm", "just the first file"]);
+    let (view, cx) = open_profile(data.path(), None, app);
+    assert!(group_tabs(cx, &view).is_empty());
+    assert_eq!(owners(cx, &view), [0, 0]);
+    assert!(State::load(data.path()).unwrap().groups.is_empty());
+    assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [0, 1]);
+    let status = automation::request(cx, &view, root, Intent::Status);
+    assert_eq!(status["source"]["revision"], "worktree");
+    let page = automation::request(cx, &view, root, list(&status));
+    assert_eq!(page["groups"], json!([]));
+    assert!(
+        page["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["group_id"].is_null())
+    );
+}
+
+#[gpui::test]
+fn branch_groups_survive_updates_while_away_from_the_review(cx: &mut gpui::TestAppContext) {
+    let repo = panels::comparison(2);
+    let root = repo.path();
+    let (_data, view, cx) = open_view(&repo, cx);
+    let send = |cx: &mut VisualTestContext, intent| automation::request(cx, &view, root, intent);
+    let compare = |source_rev| Intent::Compare {
+        source: "topic".into(),
+        target: "main".into(),
+        direct: false,
+        source_rev,
+        target_rev: None,
+    };
+    menu(cx, "sidebar-0");
+    create(cx, "Whole branch");
+    let tip = revision_id(root, "topic");
+    let pinned = send(cx, compare(Some(tip.clone())));
+    assert!(group_tabs(cx, &view).is_empty());
+    let page = send(cx, list(&pinned));
+    assert_eq!(
+        send(cx, apply(&page, json!([{"name":"Pinned","files":[1]}])))["status"],
+        "saved"
+    );
+
+    fs::write(root.join("new.txt"), "new\n").unwrap();
+    commit(root, "new work");
+    let branch = send(cx, compare(None));
+    assert_eq!(owners(cx, &view), [1, 0, 0]);
+    assert_eq!(send(cx, list(&branch))["groups"][0]["name"], "Whole branch");
+    let pinned = send(cx, compare(Some(tip)));
+    assert_eq!(owners(cx, &view), [0, 1]);
+    assert_eq!(send(cx, list(&pinned))["groups"][0]["name"], "Pinned");
 }

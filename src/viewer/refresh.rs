@@ -1,8 +1,11 @@
 //! Keep file identities separate from the transient row indices of a comparison.
 use super::*;
-use crate::{navigation::ReviewPaths, position::TextAnchor};
+use crate::{groups::Scope, navigation::ReviewPaths, position::TextAnchor};
 
 pub(super) struct Refresh {
+    head: String,
+    base: String,
+    scope: Option<Scope>,
     paths: ReviewPaths,
     reading: Option<Reading>,
     versions: String,
@@ -62,6 +65,9 @@ impl Refresh {
         let anchor =
             row.and_then(|r| TextAnchor::capture(file?, &view.search_index.0[r.file()], code(r)?));
         Self {
+            head: view.review.head.clone(),
+            base: view.review.base.clone(),
+            scope: view.groups.scope.clone(),
             paths: view.review_paths.clone(),
             tab: view.files.tab().and_then(|tab| {
                 let oid = view.files.entry(&tab.path)?.oid.clone();
@@ -71,6 +77,14 @@ impl Refresh {
             versions: file.map(|f| f.versions.clone()).unwrap_or_default(),
             anchor,
         }
+    }
+
+    // Identical snapshots can come from different worktrees. Only reuse the
+    // mounted files and filters when the checkout still owns the same groups.
+    pub(super) fn can_reuse(&self, review: &Review) -> bool {
+        self.head == review.head
+            && self.base == review.base
+            && self.scope.as_ref() == Some(&Scope::for_review(review, None))
     }
 
     // Run on the comparison worker while the previous review is still usable.

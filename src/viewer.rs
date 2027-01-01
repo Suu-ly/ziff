@@ -1264,15 +1264,8 @@ impl Viewer {
         let root = self.state.repo.clone();
         self.pending = Some(request.clone());
         self.error.clear();
-        let refresh = request.trigger == LoadTrigger::Refresh;
-        let position = refresh.then(|| refresh::Refresh::capture(self));
-        let loaded = refresh.then(|| {
-            (
-                self.review.root.clone(),
-                self.review.head.clone(),
-                self.review.base.clone(),
-            )
-        });
+        let refresh =
+            (request.trigger == LoadTrigger::Refresh).then(|| refresh::Refresh::capture(self));
         let tree_stage = if self.state.show_whitespace {
             loading::TreeStage::GitStats
         } else {
@@ -1304,6 +1297,11 @@ impl Viewer {
                 at: clock.now(),
             };
             op.begin_comparison()?;
+            let is_loaded = |review: &Review| {
+                refresh
+                    .as_ref()
+                    .is_some_and(|previous| previous.can_reuse(review))
+            };
             let mut review = git::compare_in(
                 &op,
                 git::Comparison {
@@ -1317,9 +1315,7 @@ impl Viewer {
                     target: &request.target,
                     pins: request.pins,
                     remote: request.remote,
-                    loaded: loaded
-                        .as_ref()
-                        .map(|(root, head, base)| (root.as_path(), head.as_str(), base.as_str())),
+                    loaded: Some(&is_loaded),
                 },
                 current,
                 |review, files| {
@@ -1339,20 +1335,17 @@ impl Viewer {
                     .await
                     .map_err(|_| anyhow::anyhow!("Comparison interrupted"))?;
             }
+            if is_loaded(&review) {
+                return Ok((review, None, fetched));
+            }
             op.report("Indexing changes…");
             let index = Arc::new(
                 Index::prepare(&mut review.files, current)
                     .ok_or_else(|| anyhow::anyhow!("Comparison cancelled"))?,
             );
             anyhow::ensure!(current(), "Comparison cancelled");
-            let mapped = position
-                .filter(|_| {
-                    !loaded.as_ref().is_some_and(|(root, head, base)| {
-                        root == &review.root && head == &review.head && base == &review.base
-                    })
-                })
-                .map(|anchor| anchor.map(&review, &index, current));
-            Ok::<_, anyhow::Error>((review, index, mapped, fetched))
+            let mapped = refresh.map(|anchor| anchor.map(&review, &index, current));
+            Ok::<_, anyhow::Error>((review, Some((index, mapped)), fetched))
         });
         let loading = self.storage.loading();
         let window = self.window;
@@ -1371,12 +1364,13 @@ impl Viewer {
                     this.clear_progress();
                 }
                 match result {
-                    Ok((review, index, mapped, fetched)) => {
-                        let preserve = refresh
-                            && review.root == this.review.root
-                            && review.head == this.review.head
-                            && review.base == this.review.base;
-                        if preserve {
+                    Ok((review, prepared, fetched)) => {
+                        if let Some((index, mapped)) = prepared {
+                            let old = std::mem::replace(&mut this.search_index, index);
+                            cx.background_spawn(async move { drop(old) }).detach();
+                            this.session = None;
+                            this.install_comparison(review, mapped, w, cx);
+                        } else {
                             this.workspace.reset(this.mode());
                             // Commit contents are immutable. Keep the measured list and its folds.
                             this.review.refs = review.refs;
@@ -1392,14 +1386,7 @@ impl Viewer {
                             this.review.source_commit = review.source_commit;
                             this.review.target_tip = review.target_tip;
                             this.schedule_histories(cx);
-                            cx.background_spawn(async move { drop((review.files, index)) })
-                                .detach();
                             this.schedule_highlights(cx);
-                        } else {
-                            let old = std::mem::replace(&mut this.search_index, index);
-                            cx.background_spawn(async move { drop(old) }).detach();
-                            this.session = None;
-                            this.install_comparison(review, mapped, w, cx);
                         }
                         this.branch_cache.record_fetch(fetched);
                     }

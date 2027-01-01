@@ -29,6 +29,7 @@ fn capture(v: &Viewer) -> Workspace {
     Workspace {
         comparison,
         view: View {
+            group_scope: v.groups.scope.clone().filter(|_| v.groups.visible()),
             group: v.groups.active(),
             files: v.files.enabled,
             tabs: v
@@ -95,7 +96,9 @@ impl Viewer {
     }
 
     pub(super) fn restore_view(&mut self, view: View, w: &mut Window, cx: &mut Context<Self>) {
-        self.restore_group(view.group, cx);
+        if view.group_scope.is_some() && view.group_scope == self.groups.scope {
+            self.restore_group(view.group, cx);
+        }
         self.switch_view(view.files, w, cx);
         self.workspaces.tabs = (!view.tabs.is_empty()).then_some(view);
         if self.restore_tabs(cx) {

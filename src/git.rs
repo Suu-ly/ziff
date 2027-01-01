@@ -517,6 +517,8 @@ impl Review {
             base: self.base.clone(),
             empty_base: self.empty_base,
             snapshot: self.snapshot.clone(),
+            source_checkout: self.source_checkout.clone(),
+            target_checkout: self.target_checkout.clone(),
             source_commit: self.source_commit.clone(),
             target_tip: self.target_tip.clone(),
             files: files
@@ -651,7 +653,8 @@ pub struct Comparison<'a> {
     pub target: &'a str,
     pub pins: RevisionPins,
     pub remote: ReviewRemote,
-    pub loaded: Option<(&'a Path, &'a str, &'a str)>,
+    /// Skip loading files when the caller can reuse the mounted comparison.
+    pub loaded: Option<&'a dyn Fn(&Review) -> bool>,
 }
 #[cfg(test)]
 pub fn compare_with_progress(
@@ -951,12 +954,7 @@ pub fn compare_in(
         ..Review::default()
     };
     review.capture_checkouts(op)?;
-    let unchanged = loaded
-        == Some((
-            review.root.as_path(),
-            review.head.as_str(),
-            review.base.as_str(),
-        ));
+    let unchanged = loaded.is_some_and(|is_loaded| is_loaded(&review));
     let (files, source_worktree) = std::thread::scope(|scope| -> Result<_> {
         let worktrees = scope.spawn(|| {
             match &review.source_checkout {

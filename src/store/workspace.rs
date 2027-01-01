@@ -26,6 +26,8 @@ pub(crate) enum Comparison {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct View {
+    #[serde(default)]
+    pub group_scope: Option<crate::groups::Scope>,
     pub group: usize,
     pub files: bool,
     pub tabs: Vec<OsString>,

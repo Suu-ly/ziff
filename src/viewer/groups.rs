@@ -36,7 +36,7 @@ impl GroupFilter {
 
 #[derive(Default)]
 pub(crate) struct GroupView {
-    scope: Option<Scope>,
+    pub(super) scope: Option<Scope>,
     pub data: Groups,
     pub(super) filter: GroupFilter,
     recent: Vec<usize>,
@@ -113,11 +113,10 @@ impl GroupView {
         moved.all(|owner| owner == first).then_some(first)
     }
 
-    pub(super) fn preview(&self, state: &State, review: &Review) -> GroupFilter {
-        let scope = Scope::for_review(review, None);
-        let mut data = state.groups.load(&scope);
+    pub(super) fn preview(&self, state: &State, review: &Review, scope: &Scope) -> GroupFilter {
+        let mut data = state.groups.load(scope);
         data.reconcile(review);
-        self.load_filter(&scope, &data, review)
+        self.load_filter(scope, &data, review)
     }
 
     fn visit(&mut self, id: usize) {

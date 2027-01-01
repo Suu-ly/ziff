@@ -1,9 +1,10 @@
 //! Review identities and file membership are independent of the current filters,
 //! UI row numbers, and the contents used for the reviewed-file checklist.
 use crate::{
-    git::Review,
+    git::{Review, WORKTREE},
     integration::{ReviewSession, Target},
     store::path_key,
+    worktrees::Checkout,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -25,10 +26,74 @@ pub(crate) enum Scope {
         root: PathBuf,
         source: String,
         target: String,
+        // Omit this field for ongoing reviews. The serialized branch key also
+        // identifies notes and checklists in databases created before v2.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revisions: Option<[GroupRevision; 2]>,
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) enum GroupRevision {
+    Latest,
+    Commit(String),
+    Worktree { path: String, head: String },
+}
+
+impl GroupRevision {
+    fn local_side(pin: Option<&str>, checkout: &Checkout, commit: &str) -> Self {
+        match pin {
+            Some(WORKTREE) => {
+                // Worktree selections can only be mounted after a successful capture.
+                let Checkout::Available(tree) = checkout else {
+                    unreachable!("missing captured checkout")
+                };
+                Self::Worktree {
+                    path: path_key(&tree.path),
+                    head: commit.into(),
+                }
+            }
+            Some(_) => Self::Commit(commit.into()),
+            None => Self::Latest,
+        }
+    }
+
+    fn for_review(review: &Review) -> Option<[Self; 2]> {
+        let source = review.pins.source.as_deref();
+        let target = review.pins.target.as_deref();
+        if source == Some(WORKTREE) || target == Some(WORKTREE) {
+            // Temporary snapshot IDs change with every edit. Use the underlying HEAD.
+            Some([
+                Self::local_side(source, &review.source_checkout, &review.source_commit),
+                Self::local_side(target, &review.target_checkout, &review.target_tip),
+            ])
+        } else if review.pins.exact() {
+            // Auto and explicit pins for the same displayed diff share a group list.
+            Some([
+                Self::Commit(review.head.clone()),
+                Self::Commit(review.base.clone()),
+            ])
+        } else {
+            None
+        }
+    }
+}
+
 impl Scope {
+    pub fn worktrees(&self) -> impl Iterator<Item = (&str, &str)> {
+        let sides = match self {
+            Self::Branches {
+                revisions: Some(sides),
+                ..
+            } => sides.as_slice(),
+            _ => &[],
+        };
+        sides.iter().filter_map(|side| match side {
+            GroupRevision::Worktree { path, head } => Some((path.as_str(), head.as_str())),
+            _ => None,
+        })
+    }
+
     pub fn for_review(review: &Review, session: Option<&ReviewSession>) -> Self {
         match session {
             Some(s) => Self::MergeRequest {
@@ -39,6 +104,7 @@ impl Scope {
                 root: review.root.clone(),
                 source: review.source.clone(),
                 target: review.target.clone(),
+                revisions: GroupRevision::for_review(review),
             },
         }
     }

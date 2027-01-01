@@ -187,6 +187,8 @@ fn cleanup_does_not_assume_legacy_notes_or_pinned_comparisons_are_exclusive() {
         legacy(&r).save(dir.path()).unwrap();
         let mut p = open(dir.path());
         p.storage.activate(&mut p.state, &r, None).unwrap();
+        p.state.groups = legacy(&r).groups;
+        p.storage.write(&mut p.state, Change::Groups).unwrap();
         if pinned {
             r.pins.source = Some(r.head.clone());
             p.storage.activate(&mut p.state, &r, None).unwrap();
@@ -248,4 +250,27 @@ fn remote_cleanup_requires_fresh_listings_for_that_remote() {
     discover();
     assert!(State::load(dir.path()).unwrap().notes.is_empty());
     assert!(repo.find_reference("refs/remotes/origin/topic").is_ok());
+}
+
+#[test]
+fn branch_cleanup_removes_all_automatic_diffs_without_marking_notes_shared() {
+    let (root, repo) = repo();
+    let dir = tempdir().unwrap();
+    let mut p = open(dir.path());
+    let mut r = crate::git::compare(root.path(), "topic", "topic").unwrap();
+    seed(&mut p, &r);
+    r.base = r.head;
+    r.head = "next".into();
+    p.storage.activate(&mut p.state, &r, None).unwrap();
+    assert!(p.state.groups.is_empty());
+    p.state.groups = legacy(&r).groups;
+    p.storage.write(&mut p.state, Change::Groups).unwrap();
+    assert_eq!(State::load(dir.path()).unwrap().groups.0.len(), 2);
+    p.storage.activate(&mut p.state, &review(), None).unwrap();
+    remove(&repo);
+    scan(&p);
+    scan(&p);
+    let saved = State::load(dir.path()).unwrap();
+    assert!(saved.groups.is_empty());
+    assert!(saved.notes.is_empty());
 }

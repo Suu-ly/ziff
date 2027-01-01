@@ -46,8 +46,9 @@ fn interrupted_publication_reimports_exactly_once_at_each_boundary() {
     for published in 0..=3 {
         let tmp = tempdir().unwrap();
         let dir = tmp.path();
-        let source = legacy(&review());
+        let mut source = legacy(&review());
         source.save(dir).unwrap();
+        source.groups = Default::default();
         let original = fs::read(dir.join("review.json")).unwrap();
         drop(open(dir));
         fs::rename(dir.join("storage.version"), dir.join("storage.pending")).unwrap();
@@ -203,7 +204,7 @@ fn locked_newer_and_inaccessible_stores_are_never_reset() {
 
 #[test]
 fn review_writes_recheck_profile_and_version_after_open() {
-    for change in ["PRAGMA user_version=2", "UPDATE profile SET id='other'"] {
+    for change in ["PRAGMA user_version=3", "UPDATE profile SET id='other'"] {
         let tmp = tempdir().unwrap();
         let dir = tmp.path();
         let path = dir.join(FILE);
@@ -230,7 +231,7 @@ fn review_writes_recheck_profile_and_version_after_open() {
 
 #[test]
 fn activation_and_maintenance_recheck_storage_before_expiring_checks() {
-    for change in ["PRAGMA user_version=2", "UPDATE profile SET id='other'"] {
+    for change in ["PRAGMA user_version=3", "UPDATE profile SET id='other'"] {
         let tmp = tempdir().unwrap();
         let dir = tmp.path();
         let path = dir.join(FILE);
@@ -367,7 +368,7 @@ fn measure_review_history() {
         p.storage.activate(&mut p.state, &r, None).unwrap();
         let switch = start.elapsed();
         assert_eq!(p.state.notes.len(), 1);
-        assert_eq!(p.state.groups.0.len(), 1);
+        assert!(p.state.groups.is_empty());
         assert_eq!(p.state.reviewed.0.len(), 1);
         let start = Instant::now();
         p.state.notes[0].resolved = true;
@@ -384,7 +385,7 @@ fn measure_review_history() {
 }
 
 #[test]
-fn duplicate_fields_preserve_valid_records_and_group_membership() {
+fn duplicate_fields_preserve_valid_records_but_skip_legacy_groups() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
     let mut source = serde_json::to_value(legacy(&review())).unwrap();
@@ -408,8 +409,7 @@ fn duplicate_fields_preserve_valid_records_and_group_membership() {
     assert_eq!(saved.notes[1].comment, "second");
     assert!(!saved.animations.side);
     assert_eq!(saved.reviewed.0.len(), 1);
-    let assignments = &serde_json::to_value(saved).unwrap()["groups"][0][1]["assignments"];
-    assert_eq!(assignments, &json!({"a.rs":3,"b.rs":4}));
+    assert!(saved.groups.is_empty());
     assert_eq!(fs::read_to_string(dir.join("review.json")).unwrap(), json);
     assert!(open(dir).warnings.is_empty());
 }
@@ -480,6 +480,9 @@ fn maintenance_expires_only_inactive_checklists_and_skips_concurrent_sessions() 
     source.reviewed.0.extend(legacy(&other).reviewed.0);
     source.save(dir).unwrap();
     let mut p = open(dir);
+    p.storage.activate(&mut p.state, &review(), None).unwrap();
+    p.state.groups = source.groups;
+    p.storage.write(&mut p.state, Change::Groups).unwrap();
     p.storage.activate(&mut p.state, &other, None).unwrap();
     let conn = database::connect(&dir.join(FILE), false).unwrap();
     conn.execute("UPDATE comparisons SET active=0", []).unwrap();
@@ -545,6 +548,12 @@ fn recovery_rejects_snapshots_with_unreadable_records() {
         let dir = tmp.path();
         legacy(&review()).save(dir).unwrap();
         edit(dir);
+        let mut p = open(dir);
+        p.storage.activate(&mut p.state, &review(), None).unwrap();
+        p.state.groups = legacy(&review()).groups;
+        p.storage.write(&mut p.state, Change::Groups).unwrap();
+        p.storage.finish();
+        drop(p);
         let conn = database::connect(&dir.join(BACKUP), false).unwrap();
         assert_eq!(conn.execute(damage, []).unwrap(), 1);
         drop(conn);
@@ -580,7 +589,7 @@ fn recovery_leaves_unknown_and_foreign_databases_alone() {
     for change in [
         "DROP TABLE profile; DROP TABLE notes; CREATE TABLE unrelated(data)",
         "UPDATE profile SET id='another profile'; DROP TABLE notes",
-        "PRAGMA user_version=2; DROP TABLE profile",
+        "PRAGMA user_version=3; DROP TABLE profile",
     ] {
         let tmp = tempdir().unwrap();
         let dir = tmp.path();
@@ -658,4 +667,117 @@ fn workspace_quit_drains_saves_before_backup_and_preserves_unknown_versions() {
             .unwrap(),
         2
     );
+}
+
+// Build an actual v1 file_groups table and a workspace without a scope.
+fn old_profile(dir: &Path, filename: &str) {
+    let r = review();
+    let original = legacy(&r);
+    original.save(dir).unwrap();
+    let mut p = open(dir);
+    p.storage.finish();
+    drop(p);
+    let conn = database::connect(&dir.join(filename), false).unwrap();
+    conn.execute_batch(
+        "PRAGMA user_version=1;
+         DROP TABLE file_groups;
+         CREATE TABLE file_groups(scope TEXT PRIMARY KEY CHECK(json_valid(scope)), body TEXT NOT NULL CHECK(json_valid(body)));
+         CREATE TABLE workspaces(checkout TEXT PRIMARY KEY, version INTEGER NOT NULL, body TEXT NOT NULL);",
+    ).unwrap();
+    let body = serde_json::to_string(&original.groups.0[0].1).unwrap();
+    for scope in [
+        serde_json::to_string(&original.groups.0[0].0).unwrap(),
+        json!({"MergeRequest":{"provider":"fixture","target":{"repo":"a/b","number":4}}})
+            .to_string(),
+    ] {
+        conn.execute("INSERT INTO file_groups VALUES(?,?)", [&scope, &body])
+            .unwrap();
+    }
+    let workspace = workspace::Workspace {
+        comparison: workspace::Comparison::Git {
+            source: r.source,
+            target: r.target,
+            pins: Default::default(),
+            remote: Default::default(),
+        },
+        view: workspace::View {
+            group: 3,
+            files: true,
+            tabs: vec!["a.rs".into()],
+            active: Some(0),
+            ..Default::default()
+        },
+    };
+    let mut value = serde_json::to_value(workspace).unwrap();
+    value["view"].as_object_mut().unwrap().remove("group_scope");
+    conn.execute(
+        "INSERT INTO workspaces VALUES(?,1,?)",
+        [path_key(&r.root), value.to_string()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn upgrade_resets_old_groups_once_and_preserves_other_records_and_new_backups() {
+    for filename in [FILE, BACKUP] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        old_profile(dir, filename);
+        if filename == BACKUP {
+            fs::write(dir.join(FILE), b"broken").unwrap();
+        }
+        let mut p = open(dir);
+        let r = review();
+        let restored = p.storage.workspace(&r.root).unwrap().unwrap();
+        assert_eq!(restored.view.group, 0);
+        assert_eq!(restored.view.group_scope, None);
+        assert!(restored.view.files);
+        assert_eq!(restored.view.active, Some(0));
+        assert_eq!(restored.view.tabs, [std::ffi::OsString::from("a.rs")]);
+        let state = State::load(dir).unwrap();
+        assert!(state.groups.is_empty());
+        assert_eq!(state.notes[0].comment, "Keep this note");
+        assert_eq!(state.reviewed.0.len(), 1);
+        assert_eq!(state.deleted_imports.len(), 1);
+        assert_eq!(state.theme, "Dracula");
+
+        p.storage.activate(&mut p.state, &r, None).unwrap();
+        p.state.groups = legacy(&r).groups;
+        p.storage.write(&mut p.state, Change::Groups).unwrap();
+        p.storage.finish();
+        drop(p);
+        for restore in [false, false, true] {
+            if restore {
+                fs::write(dir.join(FILE), b"broken").unwrap();
+            }
+            let mut p = open(dir);
+            p.storage.activate(&mut p.state, &r, None).unwrap();
+            assert_eq!(p.state.groups.0.len(), 1);
+            assert_eq!(p.state.groups.0[0].1.named[0].name, "Keep");
+            p.storage.finish();
+        }
+    }
+}
+
+#[test]
+fn failed_group_upgrade_rolls_back_before_retry() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    old_profile(dir, FILE);
+    let db = database::connect(&dir.join(FILE), false).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_upgrade BEFORE UPDATE ON workspaces
+        BEGIN SELECT RAISE(ABORT, 'simulated interruption'); END;",
+    )
+    .unwrap();
+    assert!(!Profile::open(dir, None, None).storage.durable());
+    let read = |query| db.query_row(query, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(read("PRAGMA user_version"), 1);
+    assert_eq!(read("SELECT COUNT(*) FROM file_groups"), 2);
+    assert_eq!(read("SELECT COUNT(*) FROM notes"), 1);
+    db.execute_batch("DROP TRIGGER interrupt_upgrade").unwrap();
+    let mut p = open(dir);
+    assert_eq!(read("PRAGMA user_version"), 2);
+    assert_eq!(read("SELECT COUNT(*) FROM file_groups"), 0);
+    p.storage.finish();
 }

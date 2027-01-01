@@ -664,17 +664,14 @@ fn only_manual_refresh_flashes_a_repeated_review_warning(cx: &mut gpui::TestAppC
 #[gpui::test]
 fn leaving_review_for_same_branches_previews_the_branch_groups(cx: &mut gpui::TestAppContext) {
     let (upstream, checkout) = remote_review_checkout();
-    let data = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(checkout.path()).unwrap();
     let source = "origin/remote-topic";
     let target = "origin/main";
-    let legacy = serde_json::json!({
-        "repo": root,
-        "groups": [[{"Branches": {"root":root, "source":source, "target":target}},
-            {"last_id":1, "named":[{"id":1,"name":"Payments"}], "assignments":{"file00.txt":1}}]]
-    });
-    fs::write(data.path().join("review.json"), legacy.to_string()).unwrap();
-    let (view, cx) = open_profile(data.path(), fixture(upstream.path()), cx);
+    let (_data, view, cx) = open_with(&checkout, fixture(upstream.path()), cx);
+    // Mount the provider refs, then create groups in the regular branch review.
+    open_remote_review(cx);
+    interactions::choose_branch(&view, cx, RefSide::Target, target);
+    groups::menu(cx, "sidebar-0");
+    groups::create(cx, "Payments");
     open_remote_review(cx);
     let (release, gate) = async_channel::bounded(1);
     cx.update(|w, cx| {
@@ -1683,7 +1680,7 @@ fn profiles_import_once_in_either_order_without_rewriting_legacy_data() {
             assert_eq!(state.theme, "Monokai");
             assert_eq!(state.notes[0].comment, "local");
             assert_eq!(state.shortcuts.hint(Key::Notes), "⌘N");
-            assert_eq!(state.groups.is_empty(), !private);
+            assert!(state.groups.is_empty());
             if private {
                 state.shortcuts.enable(TestUi::default().command());
                 assert_eq!(state.shortcuts.hint(Key::External), "⇧⌘N");

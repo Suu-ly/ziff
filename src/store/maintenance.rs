@@ -476,7 +476,7 @@ fn clean(
         if absent.is_some() && absent == item.missing {
             // Groups have their own scope. Branch notes/checks can be shared
             // with a merge request even when the local note has no origin.
-            tx.execute("DELETE FROM file_groups WHERE scope=?", [k])?;
+            tx.execute("DELETE FROM file_groups WHERE comparison=?", [k])?;
             if !item.shared {
                 tx.execute("DELETE FROM notes WHERE comparison=? AND exclusive=1", [k])?;
                 tx.execute("DELETE FROM checks WHERE comparison=? AND exclusive=1", [k])?;
@@ -493,6 +493,6 @@ fn clean(
         }
     }
     tx.execute("DELETE FROM comparisons WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM notes WHERE comparison=?1)
-        AND NOT EXISTS(SELECT 1 FROM file_groups WHERE scope=?1) AND NOT EXISTS(SELECT 1 FROM checks WHERE comparison=?1)",[k])?;
+        AND NOT EXISTS(SELECT 1 FROM file_groups WHERE comparison=?1) AND NOT EXISTS(SELECT 1 FROM checks WHERE comparison=?1)",[k])?;
     Ok(())
 }

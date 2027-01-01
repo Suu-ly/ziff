@@ -15,7 +15,6 @@ pub(super) const FILE: &str = "reviews.sqlite";
 pub(super) const BACKUP: &str = "reviews.sqlite.bak";
 pub(super) const LIFETIME: i64 = 60 * 24 * 3600;
 const SCHEMA: &str = "
-PRAGMA user_version=1;
 CREATE TABLE profile(id TEXT NOT NULL, backed_up INTEGER);
 CREATE TABLE comparisons(
     id TEXT PRIMARY KEY CHECK(json_valid(id)), active INTEGER NOT NULL,
@@ -39,7 +38,16 @@ CREATE INDEX notes_by_comparison ON notes(comparison,position);
 CREATE INDEX notes_by_request ON notes(external_scope);
 CREATE TABLE deleted_imports(id TEXT PRIMARY KEY CHECK(json_valid(id)), external_scope TEXT NOT NULL);
 CREATE INDEX deletions_by_request ON deleted_imports(external_scope);
-CREATE TABLE file_groups(scope TEXT PRIMARY KEY CHECK(json_valid(scope)), body TEXT NOT NULL CHECK(json_valid(body)));
+";
+const GROUP_SCHEMA: &str = "
+CREATE TABLE file_groups(
+    scope TEXT PRIMARY KEY CHECK(json_valid(scope)),
+    comparison TEXT REFERENCES comparisons(id),
+    local INTEGER NOT NULL,
+    body TEXT NOT NULL CHECK(json_valid(body))
+);
+CREATE INDEX groups_by_comparison ON file_groups(comparison,local);
+PRAGMA user_version=2;
 ";
 
 pub(super) fn key(root: &Path, source: &str, target: &str) -> Result<String> {
@@ -47,6 +55,7 @@ pub(super) fn key(root: &Path, source: &str, target: &str) -> Result<String> {
         root: root.to_owned(),
         source: source.into(),
         target: target.into(),
+        revisions: None,
     })?)
 }
 fn note_key(n: &Note) -> Result<String> {
@@ -109,12 +118,20 @@ pub(super) fn corrupt(error: &anyhow::Error) -> bool {
         )
 }
 
+fn version(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
 pub(super) fn validate_profile(conn: &Connection, profile: &str) -> Result<()> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let version = version(conn)?;
     ensure!(
-        version == 1,
+        version == 2,
         "Unsupported review database version {version}"
     );
+    validate_owner(conn, profile)
+}
+
+fn validate_owner(conn: &Connection, profile: &str) -> Result<()> {
     let (has_profile, review_tables): (bool, i64) = conn.query_row(
         "SELECT count(*) FILTER (WHERE name='profile'),
                 count(*) FILTER (WHERE name IN ('comparisons','checks','notes','deleted_imports','file_groups'))
@@ -156,11 +173,42 @@ pub(super) fn write_transaction<'a>(
 }
 
 pub(super) fn validate(conn: &Connection, profile: &str) -> Result<()> {
-    validate_profile(conn, profile)?;
+    let version = version(conn)?;
+    ensure!(
+        matches!(version, 1 | 2),
+        "Unsupported review database version {version}"
+    );
+    validate_owner(conn, profile)?;
     let integrity: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     if integrity != "ok" || conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err(Corrupt.into());
     }
+    Ok(())
+}
+
+// Upgrade only an owned, checked database, never a read-only backup. Recheck
+// under the write lock so a second opener cannot reset newly created groups.
+pub(super) fn upgrade(conn: &mut Connection, profile: &str) -> Result<()> {
+    if version(conn)? == 2 {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    validate_owner(&tx, profile)?;
+    match version(&tx)? {
+        2 => return Ok(()),
+        1 => {}
+        v => anyhow::bail!("Unsupported review database version {v}"),
+    }
+    tx.execute_batch("DROP TABLE file_groups")?;
+    tx.execute_batch(GROUP_SCHEMA)?;
+    if tx.table_exists(None, "workspaces")? {
+        tx.execute(
+            "UPDATE workspaces SET body=json_set(body,'$.view.group',0)
+             WHERE version=1 AND json_valid(body) AND json_extract(body,'$.view.group')<>0",
+            [],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -187,7 +235,13 @@ fn decode<T: serde::de::DeserializeOwned>(
 
 fn validate_comparison(row: &rusqlite::Row<'_>) -> Result<()> {
     ensure!(
-        matches!(decode::<Scope>(row, "id")?, Scope::Branches { .. }),
+        matches!(
+            decode::<Scope>(row, "id")?,
+            Scope::Branches {
+                revisions: None,
+                ..
+            }
+        ),
         Corrupt
     );
     if !matches!(row.get_ref("refs")?, rusqlite::types::ValueRef::Null) {
@@ -248,11 +302,28 @@ pub(super) fn validate_records(conn: &Connection) -> Result<()> {
         row.get::<_, bool>("exclusive").context(Corrupt)?;
         Ok(())
     })?;
-    check_rows(conn, "SELECT scope,body FROM file_groups", |row| {
-        decode::<Scope>(row, "scope")?;
-        decode::<Groups>(row, "body")?;
-        Ok(())
-    })?;
+    // Legacy group rows are discarded, so their contents cannot invalidate
+    // a backup that still holds usable notes and checkmarks.
+    if version(conn)? == 2 {
+        check_rows(
+            conn,
+            "SELECT scope,comparison,local,body FROM file_groups",
+            |row| {
+                let scope: Scope = decode(row, "scope")?;
+                ensure!(
+                    group_comparison(&scope)? == row.get::<_, Option<String>>("comparison")?,
+                    Corrupt
+                );
+                ensure!(
+                    scope.worktrees().next().is_some()
+                        == row.get::<_, bool>("local").context(Corrupt)?,
+                    Corrupt
+                );
+                decode::<Groups>(row, "body")?;
+                Ok(())
+            },
+        )?;
+    }
     check_rows(
         conn,
         "SELECT id,external_scope FROM deleted_imports",
@@ -277,6 +348,7 @@ pub(super) fn create(path: &Path, profile: &str, state: &State, now: i64) -> Res
     conn.execute_batch("PRAGMA foreign_keys=ON;")?;
     let tx = conn.transaction()?;
     tx.execute_batch(SCHEMA)?;
+    tx.execute_batch(GROUP_SCHEMA)?;
     tx.execute("INSERT INTO profile(id) VALUES(?)", [profile])?;
     let ensure_pair = |k: &str| -> Result<()> {
         tx.execute(
@@ -300,11 +372,10 @@ pub(super) fn create(path: &Path, profile: &str, state: &State, now: i64) -> Res
         remember_deletion(&tx, id)?;
     }
     for (scope, groups) in &state.groups.0 {
-        let k = serde_json::to_string(scope)?;
-        if matches!(scope, Scope::Branches { .. }) {
-            ensure_pair(&k)?;
+        if let Some(pair) = group_comparison(scope)? {
+            ensure_pair(&pair)?;
         }
-        write_groups(&tx, &k, groups)?;
+        write_groups(&tx, scope, groups)?;
     }
     tx.commit()?;
     drop(conn);
@@ -382,16 +453,56 @@ fn remember_deletion(db: &Connection, id: &ImportId) -> Result<()> {
     Ok(())
 }
 
-fn write_groups(db: &Connection, scope: &str, groups: &Groups) -> Result<()> {
+fn group_comparison(scope: &Scope) -> Result<Option<String>> {
+    match scope {
+        Scope::Branches {
+            root,
+            source,
+            target,
+            ..
+        } => Ok(Some(key(root, source, target)?)),
+        Scope::MergeRequest { .. } => Ok(None),
+    }
+}
+
+fn write_groups(db: &Connection, scope: &Scope, groups: &Groups) -> Result<()> {
+    let comparison = group_comparison(scope)?;
+    let local = scope.worktrees().next().is_some();
+    let scope = serde_json::to_string(scope)?;
     if groups.named.is_empty() {
         db.execute("DELETE FROM file_groups WHERE scope=?", [scope])?;
     } else {
         db.execute(
-            "INSERT OR REPLACE INTO file_groups VALUES(?,?)",
-            params![scope, serde_json::to_string(groups)?],
+            "INSERT OR REPLACE INTO file_groups(scope,comparison,local,body) VALUES(?,?,?,?)",
+            params![scope, comparison, local, serde_json::to_string(groups)?],
         )?;
     }
     Ok(())
+}
+
+// Retire previous rounds of local edits only on a successful mount. A preview
+// may be cancelled, and opening a committed diff must not discard local groups.
+fn retire_local_groups(tx: &Transaction<'_>, pair: &str, current: &Scope) -> Result<bool> {
+    if current.worktrees().next().is_none() {
+        return Ok(false);
+    }
+    let mut query = tx.prepare("SELECT scope FROM file_groups WHERE comparison=? AND local=1")?;
+    let mut rows = query.query([pair])?;
+    let mut stale = Vec::new();
+    while let Some(row) = rows.next()? {
+        let saved: Scope = decode(row, "scope")?;
+        if saved.worktrees().any(|(path, head)| {
+            current
+                .worktrees()
+                .any(|(worktree, commit)| path == worktree && head != commit)
+        }) {
+            stale.push(row.get::<_, String>(0)?);
+        }
+    }
+    for scope in &stale {
+        tx.execute("DELETE FROM file_groups WHERE scope=?", [scope])?;
+    }
+    Ok(!stale.is_empty())
 }
 
 fn read_progress(
@@ -414,6 +525,7 @@ fn read_progress(
                 root,
                 source,
                 target,
+                revisions: None,
             } = serde_json::from_str(pair)?
             else {
                 return Err(Corrupt.into());
@@ -512,7 +624,7 @@ pub(super) struct Database {
 
 struct Mounted {
     key: String,
-    scope: String,
+    scope: Scope,
     rev: i64,
     notes: NoteSnapshot,
     deleted: HashSet<ImportId>,
@@ -531,7 +643,7 @@ impl Mounted {
         let old = tx
             .query_row(
                 "SELECT body FROM file_groups WHERE scope=?",
-                [&self.scope],
+                [serde_json::to_string(&self.scope)?],
                 |r| r.get::<_, String>(0),
             )
             .optional()?;
@@ -542,7 +654,7 @@ impl Mounted {
                 == self.groups,
             "The groups changed in another window"
         );
-        let next = state.groups.load(&serde_json::from_str(&self.scope)?);
+        let next = state.groups.load(&self.scope);
         write_groups(tx, &self.scope, &next)?;
         Ok(next)
     }
@@ -600,7 +712,8 @@ impl Database {
     pub fn preview(&self, review: &Review, now: i64) -> Result<State> {
         let k = key(&review.root, &review.source, &review.target)?;
         let mut state = State::default();
-        read_progress(&self.conn, &mut state, Some(&k), Some(&k))?;
+        let scope = serde_json::to_string(&Scope::for_review(review, None))?;
+        read_progress(&self.conn, &mut state, Some(&k), Some(&scope))?;
         if self
             .conn
             .query_row("SELECT active FROM comparisons WHERE id=?", [&k], |r| {
@@ -626,9 +739,11 @@ impl Database {
         let group_key = serde_json::to_string(&scope)?;
         let refs = maintenance::branch_identity(review, session)?;
         let pinned = session.is_none() && refs.is_none();
-        if self.mounted.as_ref().is_some_and(|m| {
-            m.key == k && m.scope == group_key && m.refs == refs && m.pinned == pinned
-        }) {
+        if self
+            .mounted
+            .as_ref()
+            .is_some_and(|m| m.key == k && m.scope == scope && m.refs == refs && m.pinned == pinned)
+        {
             return Ok(());
         }
         let request = session
@@ -644,14 +759,13 @@ impl Database {
         if expired {
             tx.execute("DELETE FROM checks WHERE comparison=?", [&k])?;
         }
-        // An empty comparison costs nothing until its first edit. A pinned
-        // view can share the branch group scope, unlike a merge request.
+        let retired = retire_local_groups(&tx, &k, &scope)?;
         let rev = if previous.is_some() {
             tx.query_row(
                 "UPDATE comparisons SET active=?2, refs=coalesce(?3,refs),
                  shared=max(shared,?4), pinned=max(pinned,?5,coalesce(refs<>?3,0)), missing=NULL,
                  revision=revision+?6 WHERE id=?1 RETURNING revision",
-                params![k, now, refs, session.is_some(), pinned, expired],
+                params![k, now, refs, session.is_some(), pinned, expired || retired],
                 |r| r.get(0),
             )?
         } else {
@@ -660,12 +774,12 @@ impl Database {
         let (loaded, notes) = read_records(&tx, Some((&k, &group_key)), request.as_deref())?;
         let mount = Mounted {
             key: k,
-            scope: group_key,
             rev,
             refs,
             pinned,
             notes,
             groups: loaded.groups.load(&scope),
+            scope,
             deleted: loaded.deleted_imports.clone(),
         };
         tx.commit()?;
@@ -687,7 +801,13 @@ impl Database {
         if m.rev == 0 {
             tx.execute(
                 "INSERT OR IGNORE INTO comparisons(id,active,refs,shared,pinned) VALUES(?,?,?,?,?)",
-                params![m.key, now, m.refs, m.scope != m.key, m.pinned],
+                params![
+                    m.key,
+                    now,
+                    m.refs,
+                    matches!(m.scope, Scope::MergeRequest { .. }),
+                    m.pinned
+                ],
             )?;
         }
         let updated = tx.execute(
