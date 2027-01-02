@@ -435,8 +435,8 @@ fn picker_tracks_worktree_above_latest_and_refreshes_without_a_commit(
         });
     });
     cx.run_until_parked();
-    let pending = cx.debug_bounds("Uncommitted counts").unwrap();
-    assert!(pending.contains(&cx.debug_bounds("Spinner").unwrap().center()));
+    advance_animation(cx, 150);
+    panels::assert_count_skeleton(cx, "Uncommitted counts");
     cx.simulate_keystrokes("up enter");
     cx.run_until_parked();
     let before = cx.update(|_, cx| {
@@ -813,6 +813,7 @@ fn blame_tooltip_only_shows_a_commit_id_for_committed_lines(cx: &mut gpui::TestA
         let sha = cx.debug_bounds("Blame SHA");
         assert!(card.bottom() < label.top());
         assert_eq!(details.is_some(), committed);
+        assert_eq!(cx.debug_bounds("Blame author icon").is_some(), committed);
         assert_eq!(sha.is_some(), committed);
         if let Some(sha) = sha {
             let details = details.unwrap();
@@ -899,6 +900,7 @@ fn blame_tooltip_keeps_final_line_breaks_throughout_entry(cx: &mut gpui::TestApp
         "Blame message",
         "Blame subject",
         "Blame details",
+        "Blame author icon",
         "Blame SHA",
     ];
     let frames = [0, 25, 50, 75].map(|delta| {
@@ -922,6 +924,7 @@ fn blame_tooltip_keeps_final_line_breaks_throughout_entry(cx: &mut gpui::TestApp
 fn blame_tooltip_copies_full_sha_and_flashes_or_replaces_the_success(
     cx: &mut gpui::TestAppContext,
 ) {
+    use gpui::{px, size};
     let repo = panels::comparison(1);
     let root = repo.path();
     run(
@@ -958,7 +961,18 @@ fn blame_tooltip_copies_full_sha_and_flashes_or_replaces_the_success(
         let card = hover_blame(cx, "Diff attribution", 1.);
         assert!(!crate::interface::blame_footer_edge(cx).scrolled());
         let expected = revision_id(root, rev);
+        let icon = cx.debug_bounds("Blame author icon").unwrap();
+        let author = cx.debug_bounds("Blame author").unwrap();
+        let date = cx.debug_bounds("Blame date").unwrap();
+        let sha = cx.debug_bounds("Blame SHA").unwrap();
+        assert_eq!(icon.size, size(px(12.), px(12.)));
+        assert_eq!(icon.left(), card.left() + px(16.));
+        assert_eq!(icon.center().y, author.top() + px(9.));
+        assert_eq!(author.left() - icon.right(), px(4.));
+        assert!(author.right().max(date.right()) <= sha.left() - px(8.));
         if line == 1 {
+            assert_eq!(date.left(), author.left());
+            assert_eq!(date.top(), author.bottom());
             cx.update(|_, cx| {
                 assert_eq!(
                     view.read(cx).blame.as_ref().unwrap().details.body(),
@@ -968,7 +982,6 @@ fn blame_tooltip_copies_full_sha_and_flashes_or_replaces_the_success(
             let title = cx.debug_bounds("Blame subject").unwrap();
             let message = cx.debug_bounds("Blame message").unwrap();
             let details = cx.debug_bounds("Blame details").unwrap();
-            let sha = cx.debug_bounds("Blame SHA").unwrap();
             assert!(details.size.height > gpui::px(18.), "{details:?}");
             assert!(message.size.height > gpui::px(18.), "{message:?}");
             for (actual, expected) in [
@@ -985,6 +998,9 @@ fn blame_tooltip_copies_full_sha_and_flashes_or_replaces_the_success(
                     "{actual:?} vs {expected} in {card:?} {title:?} {message:?} {details:?} {sha:?}"
                 );
             }
+        } else {
+            assert_eq!(date.top(), author.top());
+            assert_eq!(date.left() - author.right(), px(4.));
         }
         copy(cx, &expected);
         assert_eq!(cx.update(|_, cx| view.read(cx).toasts.ids()), [line]);
@@ -1059,6 +1075,13 @@ fn file_blame_tooltip_scrolls_long_messages_above_the_footer_at_double_zoom(
     let viewport = cx.debug_bounds("Blame viewport").unwrap();
     let footer = cx.debug_bounds("Blame footer").unwrap();
     let details = cx.debug_bounds("Blame details").unwrap();
+    let icon = cx.debug_bounds("Blame author icon").unwrap();
+    assert_eq!(icon.size, size(px(24.), px(24.)));
+    assert_eq!(icon.center().y, details.top() + px(18.));
+    assert_eq!(
+        cx.debug_bounds("Blame author").unwrap().left() - icon.right(),
+        px(8.)
+    );
     assert_eq!(viewport.top(), card.top());
     assert_eq!(viewport.left(), card.left());
     assert_eq!(viewport.right(), card.right());

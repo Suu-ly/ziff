@@ -237,7 +237,6 @@ pub(crate) struct DiffMenu {
 
 struct MenuLayout {
     width: Pixels,
-    submenu_width: Pixels,
     margin: Pixels,
     main: Point<Pixels>,
     submenu: Point<Pixels>,
@@ -259,15 +258,12 @@ impl DiffMenu {
         let has_submenu = self.items.contains(&Item::AddGroup);
         let available = (viewport.width - margin * 2.).max(px(0.));
         let overlap = zoom.px(4.).min(available * 0.5);
-        let main = zoom.px(240.);
-        let sub = zoom.px(192.);
-        let width = main.min(if has_submenu {
-            (available + overlap) * (main / (main + sub))
+        let width = zoom.px(192.).min(if has_submenu {
+            (available + overlap) * 0.5
         } else {
             available
         });
-        let submenu_width = sub.min(available + overlap - width);
-        let extension = submenu_width - overlap;
+        let extension = width - overlap;
         let height = zoom.px(8. + MENU_ROW_HEIGHT * self.items.len() as f32);
         let top = self
             .position
@@ -292,7 +288,6 @@ impl DiffMenu {
         MenuLayout {
             margin,
             width,
-            submenu_width,
             main: point(x, top),
             submenu: point(
                 submenu_x,
@@ -701,17 +696,17 @@ impl Viewer {
             }))
             .children(menu.items.iter().copied().enumerate().map(|(i, item)| {
                 let (title, symbol) = match item {
-                    Item::Close(action) => (action.label(), Symbol::Close),
-                    Item::AddGroup => ("Add to group", Symbol::CategoryPlus),
-                    Item::RemoveGroup => ("Remove from group", Symbol::Close),
-                    Item::Definition => ("Go to Definition", Symbol::SourceCode),
-                    Item::Open => ("Open in Editor", Symbol::Open),
-                    Item::Path => ("Copy File Path", Symbol::Copy),
-                    Item::FileView => ("Open in File View", Symbol::FileImport),
-                    Item::RevealAll => ("Reveal all lines", Symbol::Eye),
-                    Item::Find => ("Find", Symbol::Find),
-                    Item::Note => ("Add Note", Symbol::AddNote),
-                    Item::Copy => ("Copy", Symbol::Copy),
+                    Item::Close(action) => (action.label(), None),
+                    Item::AddGroup => ("Add to group", Some(Symbol::CategoryPlus)),
+                    Item::RemoveGroup => ("Remove from group", Some(Symbol::Close)),
+                    Item::Definition => ("Go to Definition", Some(Symbol::SourceCode)),
+                    Item::Open => ("Open in Editor", Some(Symbol::Open)),
+                    Item::Path => ("Copy File Path", Some(Symbol::Copy)),
+                    Item::FileView => ("Open in File View", Some(Symbol::FileImport)),
+                    Item::RevealAll => ("Reveal all lines", Some(Symbol::Eye)),
+                    Item::Find => ("Find", Some(Symbol::Find)),
+                    Item::Note => ("Add Note", Some(Symbol::AddNote)),
+                    Item::Copy => ("Copy", Some(Symbol::Copy)),
                 };
                 let hint = match item {
                     Item::Find => self.state.shortcuts.hint(Shortcut::Find),
@@ -726,8 +721,11 @@ impl Viewer {
                 menu_row(("context-item", i))
                     .when(selected, |r| r.bg(rgb(p.tint)))
                     .debug_selector(move || format!("Context {title}"))
-                    .child(symbol.icon(p.dim))
-                    .child(label(title, if enabled { p.text } else { p.dim }))
+                    .when_some(symbol, |r, icon| r.child(icon.icon(p.dim)))
+                    .child(
+                        label(title, if enabled { p.text } else { p.dim })
+                            .debug_selector(move || format!("Context label {title}")),
+                    )
                     .child(div().flex_1())
                     .child(
                         label(hint.clone(), p.dim)
@@ -915,7 +913,7 @@ impl Viewer {
                     menu,
                     text: &text,
                     colors: p,
-                    width: layout.submenu_width,
+                    width: layout.width,
                     index,
                     group,
                 },
@@ -934,7 +932,7 @@ impl Viewer {
         let panel = column()
             .id("group-submenu")
             .debug_selector(|| "Group submenu".into())
-            .w(layout.submenu_width * entrance.scale)
+            .w(layout.width * entrance.scale)
             .occlude()
             .gap(dp(2.))
             .child(

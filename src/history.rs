@@ -3,6 +3,7 @@ use crate::{
     operation::Operation,
 };
 use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, FixedOffset};
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -10,7 +11,7 @@ pub struct Commit {
     pub sha: String,
     first_parent: Option<String>,
     pub author: String,
-    pub date: String,
+    pub committed: DateTime<FixedOffset>,
     pub subject: String,
 }
 
@@ -74,7 +75,7 @@ fn read_log(root: &Path, options: &[&str], revisions: &[&str]) -> Result<Vec<Com
         "--no-show-signature",
         "--no-notes",
         "-z",
-        "--format=%H%x00%P%x00%an%x00%cs%x00%s",
+        "--format=%H%x00%P%x00%an%x00%cI%x00%s",
     ];
     args.extend_from_slice(options);
     args.push("--end-of-options");
@@ -97,7 +98,7 @@ fn read_log(root: &Path, options: &[&str], revisions: &[&str]) -> Result<Vec<Com
             sha: std::str::from_utf8(sha)?.into(),
             first_parent: field()?.split_ascii_whitespace().next().map(str::to_owned),
             author: field()?,
-            date: field()?,
+            committed: DateTime::parse_from_rfc3339(&field()?).context("Invalid committer date")?,
             subject: field()?,
         });
     }

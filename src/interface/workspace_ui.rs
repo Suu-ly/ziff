@@ -28,62 +28,46 @@ pub(super) fn outgoing_note(note: &Entity<InputState>) -> Div {
         )
 }
 
-struct TransitionLayers {
-    outgoing: Div,
-    incoming: Div,
-    fade: Div,
-}
-
 impl WorkspaceFrame {
-    fn transition_layers(
-        self,
-        w: &Window,
-        fade: Div,
-        render: impl Fn(WorkspaceMode) -> Div,
-    ) -> Option<TransitionLayers> {
-        self.progress?;
+    pub(super) fn layers(self, w: &Window, render: impl Fn(WorkspaceMode) -> Div) -> Div {
+        let workspace = div().relative().flex().flex_1().w_full().min_h_0();
+        if self.progress.is_none() {
+            return workspace.child(render(self.active));
+        }
         let layer = |mode| {
             let (x, opacity) = self.placement(mode);
-            // Keep both edges on the same pixel grid throughout the slide.
-            // Fractional shifts can otherwise change a wrapped field's width.
+            // Snap translations to physical pixels to keep wrapped fields stable.
             let offset =
                 (dp(x).to_pixels(w.rem_size()) * w.scale_factor()).round() / w.scale_factor();
-            let surface = render(mode).absolute().top_0().left(offset);
-            (surface.when(opacity == 0., |s| s.opacity(0.)), opacity)
+            (render(mode).opacity(opacity), point(offset, px(0.)))
         };
-        let (outgoing, exit_opacity) = layer(self.active.other());
-        let (incoming, enter_opacity) = layer(self.active);
-        // GPUI applies parent opacity to every draw, which exposes rows under
-        // sticky headers. Fade the one visible surface with a single fill.
-        let fade = fade
-            .absolute()
-            .inset_0()
-            .opacity(1. - exit_opacity.max(enter_opacity));
-        Some(TransitionLayers {
-            outgoing,
-            incoming,
-            fade,
-        })
-    }
-
-    pub(super) fn layers(
-        self,
-        w: &Window,
-        fade: Div,
-        render: impl Fn(WorkspaceMode) -> Div,
-    ) -> Div {
-        let workspace = div().relative().flex().flex_1().w_full().min_h_0();
-        let Some(layers) = self.transition_layers(w, fade, &render) else {
-            return workspace.child(render(self.active));
-        };
-
-        // The window clips the horizontal slide. Leave the top edge open for
-        // floating panel shadows, and shield the outgoing layer from input.
+        let (outgoing, exit_offset) = layer(self.active.other());
+        let (incoming, enter_offset) = layer(self.active);
+        let mut outgoing = outgoing.id("outgoing-workspace").into_any_element();
+        let mut incoming = incoming.into_any_element();
+        let slide = canvas(
+            move |bounds, w, cx| {
+                // Prepaint determines hit testing. Only the selected workspace
+                // gets input, regardless of which surface is painted on top.
+                let space = bounds.size.map(AvailableSpace::Definite);
+                outgoing.prepaint_as_root(bounds.origin + exit_offset, space, w, cx);
+                w.insert_hitbox(bounds, HitboxBehavior::BlockMouse);
+                incoming.prepaint_as_root(bounds.origin + enter_offset, space, w, cx);
+                if self.foreground == self.active {
+                    [outgoing, incoming]
+                } else {
+                    [incoming, outgoing]
+                }
+            },
+            |_, layers, w, cx| {
+                for mut layer in layers {
+                    layer.paint(w, cx);
+                }
+            },
+        );
         workspace
-            .child(layers.outgoing.id("outgoing-workspace"))
-            .child(div().absolute().inset_0().occlude())
-            .child(layers.incoming)
-            .child(layers.fade)
+            .debug_selector(|| "Workspace slide".into())
+            .child(slide.absolute().inset_0())
     }
 }
 
@@ -150,10 +134,28 @@ impl Viewer {
             WorkspaceMode::File if skeleton.is_none() => self.file_document(toasts, w, cx),
             _ => self.diff_document(skeleton, toasts, w, cx),
         };
+        let gap = self.state.zoom.px(PANE_GAP);
+        let right = layout.gutter_right + gap;
         div()
             .flex()
             .size_full()
-            .pr(layout.gutter_right + self.state.zoom.px(PANE_GAP))
+            .pr(right)
+            .when(self.workspace.is_fading(mode), |surface| {
+                // Fill only the gutters. A full background would fade on top
+                // of the destination a second time behind every opaque row.
+                let rail_end =
+                    (layout.sidebar_width - self.state.zoom.px(RESIZE_HANDLE)).max(px(0.));
+                surface.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .left(rail_end)
+                        .border_l(layout.document_left() - rail_end)
+                        .border_r(right)
+                        .border_b(gap)
+                        .border_color(rgb(self.colors.panel)),
+                )
+            })
             .children(sidebar)
             .child(
                 // Only the document overflows. Keep the viewport and its gutter
@@ -195,53 +197,38 @@ pub(super) fn outgoing_rows(scroll: &ListState, render: impl Fn(usize) -> Div) -
 
 #[cfg(test)]
 mod tests {
-    use super::Viewer;
-    use gpui::{TestAppContext, VisualTestContext, div, prelude::*, rgb};
-    use std::time::Duration;
+    use super::{WorkspaceFrame, WorkspaceMode::*};
+    use gpui::{AvailableSpace, Point, TestAppContext, canvas, div, prelude::*, px, size};
+    use std::{cell::RefCell, rc::Rc};
 
     #[gpui::test]
-    fn workspace_slide_only_fades_the_panel_fill(cx: &mut TestAppContext) {
-        let data = tempfile::tempdir().unwrap();
-        cx.update(gpui_component::init);
+    fn workspace_slide_separates_paint_order_from_input_order(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
-        let view = cx.update(|w, cx| cx.new(|cx| Viewer::new(data.path().into(), w, cx)));
-        let switch = |cx: &mut VisualTestContext, files| {
-            cx.update(|w, cx| view.update(cx, |v, cx| v.switch_view(files, w, cx)));
-        };
-        let sample = |cx: &mut VisualTestContext, panel| {
-            cx.update(|w, cx| {
-                view.update(cx, |v, cx| {
-                    let frame = v.workspace.frame(cx.background_executor().now());
-                    let mut layers = frame.transition_layers(w, div().bg(rgb(panel)), |_| div())?;
-                    assert_eq!(layers.fade.style().background, Some(rgb(panel).into()));
-                    Some((
-                        layers.outgoing.style().opacity.unwrap_or(1.),
-                        layers.incoming.style().opacity.unwrap_or(1.),
-                        layers.fade.style().opacity.unwrap(),
-                    ))
-                })
-            })
-        };
-        for files in [true, false] {
-            switch(cx, files);
-            for (advance, outgoing, incoming, fade) in [
-                (27, 1., 0., 0.0302 / 0.35),
-                (198, 0., 1., (1. - 0.9506) / 0.65),
-            ] {
-                cx.executor().advance_clock(Duration::from_millis(advance));
-                for panel in [0xffffff, 0x0d1117, 0x379e86] {
-                    let (old, new, alpha) = sample(cx, panel).unwrap();
-                    assert_eq!((old, new), (outgoing, incoming));
-                    assert!((alpha - fade).abs() < 0.0001);
-                }
-                switch(cx, !files);
-                let (old, new, alpha) = sample(cx, 0x379e86).unwrap();
-                assert_eq!((old, new), (incoming, outgoing));
-                assert!((alpha - fade).abs() < 0.0001);
-                switch(cx, files);
+        let space = size(px(640.), px(480.)).map(AvailableSpace::Definite);
+        for foreground in [Diff, File] {
+            for active in [foreground.other(), foreground] {
+                let frame = WorkspaceFrame {
+                    foreground,
+                    active,
+                    progress: Some(0.35),
+                };
+                let prepainted = Rc::new(RefCell::new(Vec::new()));
+                let painted = Rc::new(RefCell::new(Vec::new()));
+                cx.draw(Point::default(), space, |w, _| {
+                    frame
+                        .layers(w, |mode| {
+                            let inputs = prepainted.clone();
+                            let draws = painted.clone();
+                            div().size_full().child(canvas(
+                                move |_, _, _| inputs.borrow_mut().push(mode),
+                                move |_, _, _, _| draws.borrow_mut().push(mode),
+                            ))
+                        })
+                        .size_full()
+                });
+                assert_eq!(*prepainted.borrow(), [active.other(), active]);
+                assert_eq!(*painted.borrow(), [foreground.other(), foreground]);
             }
-            cx.executor().advance_clock(crate::motion::PANEL_DURATION);
-            assert!(sample(cx, 0x379e86).is_none());
         }
     }
 }

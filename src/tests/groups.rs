@@ -303,7 +303,7 @@ fn file_and_diff_menus_move_the_current_file_and_confirm_closure(cx: &mut gpui::
     create(cx, "Payments");
     let unassigned = cx.debug_bounds("tab-Unassigned").unwrap();
     let label = cx.debug_bounds("tab-label-Unassigned").unwrap();
-    assert_eq!(label.left() - unassigned.left(), px(8. + 12. + 8.));
+    assert_eq!(label.left() - unassigned.left(), px(8. + 12. + 6.));
     assert_eq!(unassigned.right() - label.right(), px(12.));
     let payments = cx.debug_bounds("tab-label-Payments").unwrap();
     cx.simulate_mouse_move(payments.center(), None, Default::default());
@@ -323,7 +323,7 @@ fn file_and_diff_menus_move_the_current_file_and_confirm_closure(cx: &mut gpui::
     let payments = cx.debug_bounds("tab-Payments").unwrap();
     let close = cx.debug_bounds("close-Payments").unwrap();
     let label = cx.debug_bounds("tab-label-Payments").unwrap();
-    assert_eq!(close.left() - label.right(), px(4.));
+    assert_eq!(close.left() - label.right(), px(2.));
     assert_eq!(payments.right() - close.right(), px(6.));
     assert_eq!(cx.update(|_, cx| view.read(cx).shown.clone()), [0, 2]);
     menu(cx, "sidebar-2");
@@ -460,7 +460,7 @@ fn group_submenu_scrolls_only_names_and_keyboard_reaches_both_ends(cx: &mut gpui
     let sub = cx.debug_bounds("Group submenu").unwrap();
     let header = cx.debug_bounds("Group submenu header").unwrap();
     let list = cx.debug_bounds("Group submenu list").unwrap();
-    assert_eq!(main.size.width, px(240.));
+    assert_eq!(main.size.width, px(192.));
     assert_eq!(sub.size.width, px(192.));
     assert_eq!(sub.right() - main.left(), px(4.));
     assert_eq!(list.top() - header.bottom(), px(2.));
@@ -508,12 +508,15 @@ fn group_submenu_stays_in_bounds_at_double_zoom(cx: &mut gpui::TestAppContext) {
     hover_add(cx);
     let sub = cx.debug_bounds("Group submenu").unwrap();
     assert_eq!(sub.size, size(px(384.), px(96.)));
-    cx.simulate_resize(size(px(820.), px(900.)));
+    let main = cx.debug_bounds("Diff context menu").unwrap();
+    assert_eq!(main.size.width, sub.size.width);
+    cx.simulate_resize(size(px(740.), px(900.)));
     cx.run_until_parked();
     let main = cx.debug_bounds("Diff context menu").unwrap();
     let sub = cx.debug_bounds("Group submenu").unwrap();
+    assert_eq!(main.size.width, sub.size.width);
     assert!(main.left().min(sub.left()) >= px(8.));
-    assert!(main.right().max(sub.right()) <= px(812.));
+    assert!(main.right().max(sub.right()) <= px(732.));
     let overlap = main.right().min(sub.right()) - main.left().max(sub.left());
     assert!((overlap - px(8.)).abs() < px(1.));
     click(cx, "Group choice New group");
@@ -647,7 +650,7 @@ fn stale_group_shortcuts_do_nothing_after_the_last_tab_closes(cx: &mut gpui::Tes
         view.update(cx, |v, cx| {
             assert_eq!(v.groups.tabs().count(), 0);
             w.focus(&v.tree_focus);
-            for cmd in [Adjacent(Forward), Cycle(Backward), Last] {
+            for cmd in [Close, Adjacent(Forward), Cycle(Backward), Last] {
                 v.group_tab_command(&cmd, w, cx);
                 assert!(v.tree_focus.is_focused(w));
             }
@@ -1098,6 +1101,53 @@ fn stale_confirmation_and_interrupted_refresh_leave_groups_intact(cx: &mut gpui:
 }
 
 #[gpui::test]
+fn cmd_w_confirms_only_the_active_named_group(cx: &mut gpui::TestAppContext) {
+    use super::keyboard::press;
+    let repo = panels::comparison(3);
+    let (_data, view, cx) = open_view(&repo, cx);
+    menu(cx, "sidebar-0");
+    create(cx, "A");
+    menu(cx, "sidebar-1");
+    create(cx, "B");
+
+    click(cx, "tab-Unassigned");
+    press(cx, "cmd-w");
+    assert!(cx.update(|_, cx| view.read(cx).group_dialog.is_none()));
+
+    click(cx, "tab-B");
+    menu(cx, "tab-A");
+    press(cx, "cmd-w");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.diff_menu.is_some() && v.group_dialog.is_none());
+        assert_eq!(v.groups.active(), 2);
+    });
+    press(cx, "escape");
+    let focus = cx.update(|w, cx| w.focused(cx).unwrap());
+    press(cx, "cmd-w");
+    advance_animation(cx, 200);
+    assert!(cx.debug_bounds("Confirm close group").is_some());
+    press(cx, "cmd-w");
+    assert_eq!(owners(cx, &view), [1, 2, 0]);
+    press(cx, "escape");
+    assert!(cx.update(|w, cx| focus.is_focused(w) && view.read(cx).group_dialog.is_none()));
+    assert_eq!(owners(cx, &view), [1, 2, 0]);
+
+    press(cx, "cmd-w");
+    press(cx, "enter");
+    assert_eq!(owners(cx, &view), [1, 0, 0]);
+    click(cx, "tab-A");
+    press(cx, "cmd-w");
+    press(cx, "enter");
+    press(cx, "cmd-w");
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.groups.visible() && v.group_dialog.is_none());
+        assert_eq!(v.shown, [0, 1, 2]);
+    });
+}
+
+#[gpui::test]
 fn close_group_keeps_tab_focus_inside_the_dialog(cx: &mut gpui::TestAppContext) {
     use super::keyboard::press;
     let repo = panels::comparison(1);
@@ -1346,6 +1396,20 @@ fn context_menu_space_does_not_activate_the_return_target(cx: &mut gpui::TestApp
     });
 }
 
+pub(super) fn assert_tab_menu_layout(cx: &mut VisualTestContext) {
+    let menu = cx.debug_bounds("Diff context menu").unwrap();
+    assert_eq!(menu.size.width, px(192.));
+    for selector in [
+        "Context label Close",
+        "Context label Close Others",
+        "Context label Close All",
+    ] {
+        let label = cx.debug_bounds(selector).unwrap();
+        // The label starts after the menu and row padding, with no icon slot.
+        assert_eq!(label.left() - menu.left(), px(16.));
+    }
+}
+
 #[gpui::test]
 fn tab_menu_closes_groups_together_and_persists_the_survivor(app: &mut gpui::TestAppContext) {
     let repo = panels::comparison(4);
@@ -1356,6 +1420,7 @@ fn tab_menu_closes_groups_together_and_persists_the_survivor(app: &mut gpui::Tes
     }
     click(cx, "tab-A");
     menu(cx, "tab-B");
+    assert_tab_menu_layout(cx);
     assert_eq!(cx.update(|_, cx| view.read(cx).groups.active()), 1);
     click(cx, "Context Close");
     advance_animation(cx, 200);

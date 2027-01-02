@@ -29,6 +29,159 @@ pub(super) struct Label {
     scale: f32,
 }
 
+pub(super) struct CommitRow<'a> {
+    pub commit: &'a crate::history::Commit,
+    pub age: String,
+    pub width: Pixels,
+    pub selected: bool,
+    pub palette: Palette,
+    pub id: usize,
+}
+
+impl CommitRow<'_> {
+    pub fn render(
+        &self,
+        text: &PickerText,
+        (counts, count_width): (Div, Pixels),
+        w: &Window,
+    ) -> Div {
+        let p = self.palette;
+        let id = self.id;
+        let check = if self.selected {
+            text.zoom.px(24.)
+        } else {
+            px(0.)
+        };
+        let title = text.styled_label(self.commit.subject.clone(), p.text, Typography::LabelMedium);
+        let title_width = self.width - check - count_width - text.zoom.px(8.);
+        let title = text.prepare(title.fit(title_width), w);
+        let heading = row()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .gap_2()
+            .when(self.selected, |r| r.child(Symbol::Check.icon(p.accent)))
+            .child(
+                title
+                    .element()
+                    .debug_selector(move || format!("Commit title {id}")),
+            );
+        column()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .gap_1()
+            .child(
+                row()
+                    .gap_2()
+                    .child(heading)
+                    .child(counts.debug_selector(move || format!("Commit counts {id}"))),
+            )
+            .child(self.metadata(text, w))
+    }
+
+    fn metadata(&self, text: &PickerText, w: &Window) -> Div {
+        const FIELD_GAP: f32 = 12.;
+        let dim = self.palette.dim;
+        let id = self.id;
+        let age = text.prepare(text.label(self.age.clone(), dim), w);
+        let sha = text.prepare(
+            LabelKey {
+                family: crate::fonts::DEFAULT_CODE,
+                ..text.label(self.commit.sha[..7].to_owned(), dim)
+            },
+            w,
+        );
+        let available = self.width - age.width() - sha.width() - text.zoom.px(2. * FIELD_GAP);
+        let author = text.prepare(
+            text.label(self.commit.author.clone(), dim).fit(available),
+            w,
+        );
+        row()
+            .gap(dp(FIELD_GAP))
+            .child(
+                age.element()
+                    .debug_selector(move || format!("Commit age {id}")),
+            )
+            .child(
+                div().flex_1().min_w_0().overflow_hidden().child(
+                    author
+                        .element()
+                        .debug_selector(move || format!("Commit author {id}")),
+                ),
+            )
+            .child(
+                sha.element()
+                    .debug_selector(move || format!("Commit SHA {id}")),
+            )
+    }
+
+    // Keyboard navigation keeps focus in the search field. Anchor details to
+    // the highlighted row outside the scrolling list's clipping region.
+    pub fn details(&self, p: Palette) -> impl IntoElement + use<> {
+        let date = format!(
+            "{} ({})",
+            self.age,
+            crate::commit_time::exact(self.commit.committed)
+        );
+        let card = column()
+            .debug_selector(|| "Commit details".into())
+            .bg(rgb(p.surface(Surface::Menu)))
+            .rounded(dp(12.))
+            .shadow_md()
+            .px_3()
+            .py(dp(10.))
+            .gap_1()
+            .child(label(self.commit.subject.clone(), p.text).typography(Typography::LabelMedium))
+            .child(
+                row()
+                    .gap_1()
+                    .child(Symbol::History.icon(p.dim))
+                    .child(label(date, p.dim)),
+            )
+            .child(
+                row()
+                    .gap_1()
+                    .child(Symbol::User.icon(p.dim))
+                    .child(label(self.commit.author.clone(), p.dim).min_w_0())
+                    .child(
+                        label(self.commit.sha[..7].to_owned(), p.dim)
+                            .ml_2()
+                            .flex_shrink_0(),
+                    ),
+            );
+        canvas(
+            move |bounds, w, cx| {
+                let anchor = bounds.intersect(&w.content_mask().bounds);
+                if anchor.is_empty() {
+                    return;
+                }
+                let rem = w.rem_size();
+                let gap = dp(16.).to_pixels(rem);
+                let above = anchor.top() - gap;
+                let below = w.viewport_size().height - anchor.bottom() - gap;
+                let width = dp(360.).to_pixels(rem).min(anchor.size.width);
+                let mut card = card
+                    .w(width)
+                    .max_h(above.max(below))
+                    .overflow_hidden()
+                    .into_any_element();
+                let extent =
+                    card.layout_as_root(size(width.into(), AvailableSpace::MinContent), w, cx);
+                let y = if extent.height <= above {
+                    above - extent.height
+                } else {
+                    anchor.bottom() + gap
+                };
+                w.defer_draw(card, point(anchor.left(), y), 1);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
 impl PickerText {
     pub fn new(view: &Viewer, scale: f32, w: &mut Window) -> Self {
         let cache = w.with_global_id("picker-lines".into(), |id, w| {
@@ -158,12 +311,33 @@ impl PickerText {
                     extent,
                 )
             }
-            None => {
-                let pending = fixed("…".into(), p.dim);
-                let extent = pending.width();
-                (pending.element(), extent)
-            }
+            None => self.counts_skeleton(p),
         }
+    }
+
+    fn counts_skeleton(&self, p: Palette) -> (Div, Pixels) {
+        const ADDED: f32 = 28.;
+        const REMOVED: f32 = 20.;
+        const GAP: f32 = 8.;
+        let width = ADDED + GAP + REMOVED;
+        let bar = |width, name: &'static str| {
+            div()
+                .debug_selector(move || name.into())
+                .w(dp(width))
+                .h(dp(10.))
+                .rounded(dp(4.))
+                .bg(rgb(p.text))
+        };
+        let bars = row()
+            .gap(dp(GAP))
+            .child(bar(ADDED, "Additions skeleton"))
+            .child(bar(REMOVED, "Deletions skeleton"));
+        let placeholder = row()
+            .w(dp(width))
+            .h(dp(16.))
+            .flex_shrink_0()
+            .child(skeleton::animated(bars, 0.08));
+        (placeholder, self.zoom.px(width))
     }
 
     pub fn placeholder(&self, hint: &'static str, color: u32, width: Pixels, w: &Window) -> Div {

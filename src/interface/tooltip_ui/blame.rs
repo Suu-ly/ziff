@@ -6,7 +6,8 @@ const CARD_WIDTH: f32 = 368.;
 const CARD_PADDING: f32 = 16.;
 const SHA_PADDING_X: f32 = 4.;
 const FOOTER_GAP: f32 = 8.;
-const DATE_GAP: f32 = 4.;
+const AUTHOR_ICON_SIZE: u8 = 12;
+const DETAIL_GAP: f32 = 4.;
 
 // Shape at the final size before Entrance scales the window's rem. Keeping
 // the wrap width and font size fixed lets GPUI reuse its cached line layouts.
@@ -75,44 +76,58 @@ impl CardText<'_> {
     fn details(&self, commit: &Attribution, sha_width: Pixels) -> Div {
         // Only the leading SHA padding takes up space inside the content area.
         let rem = self.window.rem_size();
-        let reserved = sha_width + dp(FOOTER_GAP + SHA_PADDING_X).to_pixels(rem);
+        let icon_size = f32::from(AUTHOR_ICON_SIZE);
+        let reserved =
+            sha_width + dp(FOOTER_GAP + SHA_PADDING_X + icon_size + DETAIL_GAP).to_pixels(rem);
         let available = (self.content_width - reserved).max(px(1.));
         let author = self.measure(&commit.author, Field::Detail(available));
         let date = self.measure(
             &format!("({})", commit.author_time()),
             Field::Detail(available),
         );
-        let inline = author.size.width + dp(DATE_GAP).to_pixels(rem) + date.size.width <= available;
+        let inline =
+            author.size.width + dp(DETAIL_GAP).to_pixels(rem) + date.size.width <= available;
         let details = if inline {
-            row().gap(dp(DATE_GAP))
+            row().gap(dp(DETAIL_GAP))
         } else {
             column()
         };
-        details
+        let icon = Symbol::User
+            .icon_at(self.palette.dim, AUTHOR_ICON_SIZE)
+            .mt(dp(
+                (Typography::BodySmall.style().line_height - icon_size) / 2.
+            ))
+            .debug_selector(|| "Blame author icon".into());
+        row()
             .debug_selector(|| "Blame details".into())
+            .items_start()
+            .gap(dp(DETAIL_GAP))
             .min_w_0()
             .flex_1()
-            .child(self.label(author))
-            .child(self.label(date))
+            .child(icon)
+            .child(
+                details
+                    .min_w_0()
+                    .flex_1()
+                    .child(self.label(author).debug_selector(|| "Blame author".into()))
+                    .child(self.label(date).debug_selector(|| "Blame date".into())),
+            )
     }
 }
 
 fn message_skeleton(p: Palette) -> impl IntoElement {
-    column()
+    let bars = column()
         .debug_selector(|| "Blame message skeleton".into())
         .py(dp(5.))
         .gap(dp(10.))
-        .with_animation(
-            "blame-message-pulse",
-            Animation::new(startup::PULSE_PERIOD).repeat(),
-            move |lines, progress| {
-                let ink = startup::ink(p, startup::PULSE_PERIOD.mul_f32(progress));
-                lines.children(
-                    [0.95, 0.63]
-                        .map(|width| div().w(relative(width)).h_2().rounded(dp(4.)).bg(ink)),
-                )
-            },
-        )
+        .children([0.95, 0.63].map(|width| {
+            div()
+                .w(relative(width))
+                .h_2()
+                .rounded(dp(4.))
+                .bg(rgb(p.dim))
+        }));
+    skeleton::animated(bars, skeleton::DEFAULT_OPACITY)
 }
 
 #[derive(Clone, PartialEq)]

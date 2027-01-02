@@ -1,7 +1,7 @@
-use super::{CARD_RADIUS, DIFF_BAND_HEIGHT, Palette, Surface, column, row};
+use super::{CARD_RADIUS, DIFF_BAND_HEIGHT, Palette, Surface, column, row, skeleton};
 use crate::{store::Side, zoom::dp};
 use gpui::{prelude::*, *};
-use std::{f32::consts::TAU, ops::RangeInclusive, time::Duration};
+use std::{ops::RangeInclusive, time::Duration};
 
 const CODE_ROW_HEIGHT: f32 = 25.;
 const SHORT: f32 = 0.26;
@@ -71,12 +71,9 @@ pub(super) struct DiffLayout {
     pub(super) unzoomed_viewport_height: f32,
 }
 
-pub(super) const PULSE_PERIOD: Duration = Duration::from_secs(2);
-
 /// Both panes sample the same pulse once per frame.
 pub(super) fn ink(p: Palette, elapsed: Duration) -> Hsla {
-    let phase = TAU * elapsed.as_secs_f32() / PULSE_PERIOD.as_secs_f32();
-    Hsla::from(rgb(p.dim)).opacity(0.19 + 0.045 * phase.cos())
+    Hsla::from(rgb(p.dim)).opacity(skeleton::opacity(skeleton::DEFAULT_OPACITY, elapsed))
 }
 
 fn bar(ink: Hsla) -> Div {

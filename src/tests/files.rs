@@ -41,6 +41,44 @@ fn sidebar_reveal_tracks_visible_rows_through_collapses() {
     assert_eq!(tree.reveal(0, path), None);
 }
 
+// Layout bounds alone cannot detect rows showing through a translucent header.
+fn diff_row_clip_top(
+    view: &gpui::Entity<Viewer>,
+    pane: gpui::Bounds<gpui::Pixels>,
+    cx: &mut VisualTestContext,
+) -> gpui::Pixels {
+    use gpui::{Context, Entity, Pixels, Window, canvas, div};
+    use std::{cell::Cell, rc::Rc};
+
+    struct Probe {
+        view: Entity<Viewer>,
+        top: Rc<Cell<Option<Pixels>>>,
+    }
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let top = self.top.clone();
+            let rows = div().child(canvas(
+                |_, _, _| (),
+                move |_, _, w, _| top.set(Some(w.content_mask().bounds.top())),
+            ));
+            self.view
+                .update(cx, |v, cx| v.with_diff_overlays(rows, cx).size_full())
+        }
+    }
+    let top = Rc::default();
+    cx.draw(
+        pane.origin,
+        pane.size.map(gpui::AvailableSpace::Definite),
+        |_, cx| {
+            gpui::AnyView::from(cx.new(|_| Probe {
+                view: view.clone(),
+                top: Rc::clone(&top),
+            }))
+        },
+    );
+    top.get().unwrap()
+}
+
 #[gpui::test]
 fn workspace_slide_keeps_the_divider_panels_and_viewports_independent(
     cx: &mut gpui::TestAppContext,
@@ -90,7 +128,7 @@ fn workspace_slide_keeps_the_divider_panels_and_viewports_independent(
     let saved = cx.update(|_, cx| view.read(cx).scroll.logical_scroll_top());
 
     click(cx, "Diff view", false);
-    assert!(cx.debug_bounds("Workspace fade").is_none());
+    assert!(cx.debug_bounds("Workspace slide").is_none());
     assert!(!cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
     click(cx, "File view", false);
     let entering = cx.debug_bounds("File pane").unwrap();
@@ -100,16 +138,20 @@ fn workspace_slide_keeps_the_divider_panels_and_viewports_independent(
     let moving_diff = cx.debug_bounds("Diff pane").unwrap();
     let left = moving_diff.left();
     let right = cx.debug_bounds("File pane").unwrap().left();
-    let fade = cx.debug_bounds("Workspace fade").unwrap();
-    assert_eq!(fade.top(), diff.top());
-    assert_eq!(fade.left(), px(0.));
-    assert_eq!(fade.right(), px(1740.));
-    assert_eq!(fade.bottom(), px(860.));
-    // The fill covers all four corner masks, including the pinned header.
-    assert_eq!(fade.intersect(&moving_diff), moving_diff);
+    let slide = cx.debug_bounds("Workspace slide").unwrap();
+    assert_eq!(slide.top(), diff.top());
+    assert_eq!(slide.left(), px(0.));
+    assert_eq!(slide.right(), px(1740.));
+    assert_eq!(slide.bottom(), px(860.));
+    // The slide spans the workspace, including the pinned header.
+    assert_eq!(slide.intersect(&moving_diff), moving_diff);
     let moving_header = cx.debug_bounds("sticky-0").unwrap();
     assert_eq!(moving_header.left() - sticky.left(), left - diff.left());
     assert_eq!(moving_header.top(), sticky.top());
+    assert_eq!(
+        diff_row_clip_top(&view, moving_diff, cx),
+        moving_header.bottom()
+    );
     assert!((left - diff.left() + px(5.84)).abs() < px(0.51));
     assert_eq!(right - left, px(30.));
     assert_eq!(
@@ -150,7 +192,7 @@ fn workspace_slide_keeps_the_divider_panels_and_viewports_independent(
     cx.run_until_parked();
     assert_eq!(cx.debug_bounds("Diff pane").unwrap().left(), left);
     assert_eq!(cx.debug_bounds("File pane").unwrap().left(), right);
-    assert_eq!(cx.debug_bounds("Workspace fade"), Some(fade));
+    assert_eq!(cx.debug_bounds("Workspace slide"), Some(slide));
     assert_eq!(fixed.map(|id| cx.debug_bounds(id).expect(id)), chrome);
     advance_animation(cx, WORKSPACE_MS);
     assert_eq!(cx.debug_bounds("Diff pane").unwrap(), diff);
@@ -158,9 +200,9 @@ fn workspace_slide_keeps_the_divider_panels_and_viewports_independent(
 
     click(cx, "File view", false);
     advance_animation(cx, WORKSPACE_MS / 2);
-    assert_eq!(cx.debug_bounds("Workspace fade"), Some(fade));
+    assert_eq!(cx.debug_bounds("Workspace slide"), Some(slide));
     let moving_file = cx.debug_bounds("File pane").unwrap();
-    assert_eq!(fade.intersect(&moving_file), moving_file);
+    assert_eq!(slide.intersect(&moving_file), moving_file);
     click(cx, "tracked-0", false);
     advance_animation(cx, WORKSPACE_MS / 2 - 1);
     assert!(cx.update(|_, cx| view.read(cx).workspace.has_outgoing()));
@@ -437,9 +479,9 @@ fn workspace_slide_preserves_note_layout_and_draft(cx: &mut gpui::TestAppContext
         }
         click(cx, "File view", false);
         advance_animation(cx, 25);
-        let fade = cx.debug_bounds("Workspace fade").unwrap();
+        let slide = cx.debug_bounds("Workspace slide").unwrap();
         let editor = cx.debug_bounds("Diff note editor").unwrap();
-        assert_eq!(fade.intersect(&editor), editor);
+        assert_eq!(slide.intersect(&editor), editor);
         assert_eq!(measure(cx), before);
         click(cx, "Note editor fields", false);
         assert!(!cx.update(|w, cx| note.read(cx).focus_handle(cx).is_focused(w)));
@@ -882,7 +924,7 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
     assert_eq!(tab_bounds.bottom() - close.bottom(), px(6.));
     assert_eq!(
         close.left() - cx.debug_bounds("tab-label-a/same.rs").unwrap().right(),
-        px(4.)
+        px(2.)
     );
     for font in crate::fonts::InterfaceFont::ALL {
         cx.update(|_, cx| view.update(cx, |v, cx| v.select_interface_font(font, cx)));
@@ -891,7 +933,7 @@ fn browse_pinned_source_and_preserve_tabs(cx: &mut gpui::TestAppContext) {
         let text = cx.debug_bounds("tab-label-a/same.rs").unwrap();
         let icon = cx.debug_bounds("tab-icon-a/same.rs").unwrap();
         let close = cx.debug_bounds("close-a/same.rs").unwrap();
-        assert_eq!(text.left() - icon.right(), px(8.));
+        assert_eq!(text.left() - icon.right(), px(6.));
         assert_eq!(text.size.height, px(16.));
         assert!((text.center().y - icon.center().y).abs() <= px(1.));
         assert!((text.center().y - close.center().y).abs() <= px(1.));

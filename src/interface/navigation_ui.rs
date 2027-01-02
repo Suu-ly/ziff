@@ -1,4 +1,4 @@
-use super::picker_text::PickerText;
+use super::picker_text::{CommitRow, PickerText};
 use super::*;
 use crate::navigation::{Entry, PickerLayout, TREE_ROW_HEIGHT};
 
@@ -594,13 +594,16 @@ impl Viewer {
                                         .id(("sidebar-name", fi))
                                         .debug_selector(|| format!("sidebar-name-{fi}")),
                                 )
-                                .when_some(file_badge(f.status, p, 12), |s, badge| {
-                                    s.child(
-                                        badge
-                                            .with_tooltip(("sidebar-status", fi))
-                                            .debug_selector(|| format!("sidebar-status-{fi}")),
-                                    )
-                                }),
+                                .when_some(
+                                    file_badge(f.status, p, FileBadgeStyle::Tree),
+                                    |s, badge| {
+                                        s.child(
+                                            badge
+                                                .with_tooltip(("sidebar-status", fi))
+                                                .debug_selector(|| format!("sidebar-status-{fi}")),
+                                        )
+                                    },
+                                ),
                         ),
                     )
                     .when(f.status != 'D' && !f.binary, |s| {
@@ -756,7 +759,7 @@ impl Viewer {
             }
             PickerKind::Files => {
                 let file = &self.tree_review().files[id];
-                let badge = file_badge(file.status, p, 12);
+                let badge = file_badge(file.status, p, FileBadgeStyle::Compact);
                 let reserved = zoom.px(if badge.is_some() { 40. } else { 20. });
                 let path = if file.status == 'R' {
                     format!("{} → {}", file.before.display(), file.path.display())
@@ -779,10 +782,8 @@ impl Viewer {
             }
             PickerKind::Commit(side) if picker.worktree_row() == Some(id) => {
                 let selected = side.pin(self.display_pins()) == Some(crate::git::WORKTREE);
-                let (counts, count_width) = match picker.line_counts(id) {
-                    None => (div().size(dp(16.)).child(spinner(p.dim, 16)), zoom.px(16.)),
-                    ready => text.line_counts(ready, p, highlighted, w),
-                };
+                let (counts, count_width) =
+                    text.line_counts(picker.line_counts(id), p, highlighted, w);
                 let reserved = count_width + zoom.px(if selected { 56. } else { 32. });
                 (
                     "worktree",
@@ -832,39 +833,25 @@ impl Viewer {
             }
             PickerKind::Commit(_) => {
                 let commit = &picker.commits[id];
-                let selected = picker.current_revision == Some(id);
-                let fixed = |value: String, color| text.prepare(text.label(value, color), w);
-                let sha = fixed(commit.sha[..7].to_string(), p.dim);
-                let date = fixed(commit.date.clone(), p.dim);
-                let (counts, count_width) =
-                    text.line_counts(picker.line_counts(id), p, highlighted, w);
-                let author_width = width - sha.width() - date.width() - count_width - zoom.px(24.);
-                let meta = row()
-                    .gap_2()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(sha.element())
-                    .child(regular(commit.author.clone(), p.dim, author_width))
-                    .child(date.element())
-                    .child(counts);
+                let counts = text.line_counts(picker.line_counts(id), p, highlighted, w);
+                let body = CommitRow {
+                    commit,
+                    age: crate::commit_time::relative_time(
+                        commit.committed.timestamp(),
+                        crate::commit_time::now(),
+                    ),
+                    width,
+                    selected: picker.current_revision == Some(id),
+                    palette: p,
+                    id,
+                };
                 (
                     "commit",
-                    column()
-                        .min_w_0()
-                        .child(
-                            row()
-                                .gap_2()
-                                .when(selected, |r| r.child(Symbol::Check.icon(p.accent)))
-                                .child(title(
-                                    commit.subject.clone(),
-                                    if selected {
-                                        width - zoom.px(24.)
-                                    } else {
-                                        width
-                                    },
-                                )),
-                        )
-                        .child(meta),
+                    body.render(text, counts, w)
+                        .relative()
+                        .when(highlighted && picker.showing_commit_details(), |r| {
+                            r.child(body.details(self.colors.for_menu()))
+                        }),
                 )
             }
         };
@@ -880,7 +867,11 @@ impl Viewer {
                 .px_3()
                 .h_full()
                 .justify_center()
-                .rounded(dp(10.))
+                .rounded(dp(if picker.kind == PickerKind::External {
+                    10.
+                } else {
+                    12.
+                }))
                 .when(disabled, |s| s.opacity(0.46))
                 .when(!disabled, |s| {
                     s.cursor_pointer().hover(hover_style::row(highlighted, p))
@@ -991,12 +982,7 @@ impl Viewer {
         let width = self
             .state
             .zoom
-            .px(match kind {
-                PickerKind::Branch(_) => 600.,
-                PickerKind::External => style.as_ref().unwrap().width,
-                PickerKind::Commit(_) => 480.,
-                PickerKind::Files => 544.,
-            })
+            .px(style.as_ref().map_or(512., |s| s.width))
             .min(w.viewport_size().width - self.state.zoom.px(16.));
         let trigger = kind.segment().map(|i| self.branch_bounds[i].get());
         let popup_top = trigger.map_or(self.state.zoom.px(64.), |b| {
@@ -1134,6 +1120,15 @@ impl Viewer {
             .key_context("FilePicker")
             .w(width * entrance.scale)
             .h(height * entrance.scale)
+            .when(picker.showing_commit_details(), |popup| {
+                popup.on_mouse_move(cx.listener(move |v, _, _, cx| {
+                    if let Some(picker) = v.picker.as_mut().filter(|p| p.version.session == session)
+                    {
+                        picker.dismiss_commit_details();
+                        cx.notify();
+                    }
+                }))
+            })
             .capture_key_down(cx.listener(move |v, e: &KeyDownEvent, w, cx| {
                 if v.review_busy() {
                     w.prevent_default();

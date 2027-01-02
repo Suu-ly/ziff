@@ -20,9 +20,10 @@ const PANEL_PADDING: f32 = 6.;
 const FIELD_WIDTH: f32 = EDITABLE_WIDTH + 2. * FIELD_PADDING;
 
 // The centered icon's leftmost path starts at x=3 of 24, with half of
-// the 1.5 dp stroke extending to the left.
-const MATCH_CASE_INSET: f32 =
-    (OPTION_SIZE - OPTION_ICON_SIZE as f32) / 2. + 3. / 24. * OPTION_ICON_SIZE as f32 - 0.75;
+// the stroke extending to the left.
+const MATCH_CASE_INSET: f32 = (OPTION_SIZE - OPTION_ICON_SIZE as f32) / 2.
+    + 3. / 24. * OPTION_ICON_SIZE as f32
+    - crate::icons::LIGHT_STROKE / 2.;
 
 // Tabler's 24-unit viewBox has 0.48 units of left whitespace after the
 // 12 px asset's stroke adjustment. Move only the paint, keeping the text gap.

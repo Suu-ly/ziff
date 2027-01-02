@@ -261,7 +261,7 @@ impl FileTabStrip {
         label(tab.name.clone(), color)
             .when(self.preview == Some(tab.id), |l| l.italic())
             .debug_selector(|| format!("tab-label-{}", tab.hint))
-            .ml_1()
+            .ml(dp(6.))
             .typography(Typography::BodyCompact)
             .whitespace_nowrap()
     }
@@ -303,6 +303,7 @@ impl FileTabStrip {
         let closable = !matches!(tab.icon, TabIcon::Group { closable: false });
         let close = control(("close-tab", id.0), false, p)
             .tab_stop(active)
+            .ml(dp(2.))
             .size(dp(18.))
             .when(!active && !focused, |s| s.invisible())
             .group_hover(tab.group.clone(), |s| s.visible())
@@ -334,7 +335,6 @@ impl FileTabStrip {
             .h(dp(TAB_HEIGHT))
             .pl_2()
             .pr(dp(if closable { 6. } else { 12. }))
-            .gap_1()
             .rounded_full()
             .flex_shrink_0()
             // A neutral hover can be the same shade as the active fill.
@@ -397,7 +397,7 @@ pub(super) fn group_dot(id: usize, p: Palette) -> Div {
         .size(dp(12.))
         .flex_shrink_0()
         .justify_center()
-        .child(div().size(dp(9.)).rounded_full().bg(rgb(color)))
+        .child(div().size(dp(8.)).rounded_full().bg(rgb(color)))
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@ use crate::{
     groups::{Assignment, Groups, Removal, Scope, Subject, UNASSIGNED, UNASSIGNED_NAME},
     interface::file_tabs::{TabAction, TabEvent, TabScroll},
     shortcuts::FileTabCommand,
+    snapshot::TabId,
 };
 use anyhow::{Result, ensure};
 
@@ -394,7 +395,7 @@ impl Viewer {
                 )?;
             }
             GroupDialog::Close { request, .. } => {
-                next.close_matching(|id| request.closes(crate::snapshot::TabId(id)))
+                next.close_matching(|id| request.closes(TabId(id)))
             }
         }
         Ok(next)
@@ -512,6 +513,14 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         use FileTabCommand::*;
+        if matches!(cmd, Close) {
+            if !self.files.enabled
+                && let Some(tab) = TabMenu::new(self, TabId(self.groups.active()))
+            {
+                self.request_tab_close(tab.request(CloseAction::One), w, cx);
+            }
+            return;
+        }
         let count = self.groups.tabs().count();
         if count == 0 {
             return;

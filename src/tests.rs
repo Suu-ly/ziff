@@ -521,6 +521,28 @@ fn worktrees_resolve_live_historical_and_unmatched_files() {
 }
 
 #[test]
+fn history_preserves_committer_time_and_recomputes_age() {
+    use crate::commit_time::{exact, relative_time};
+    let repo = repository();
+    assert!(
+        Command::new("git")
+            .current_dir(repo.path())
+            .env("GIT_AUTHOR_DATE", "2025-10-11T09:30:00-03:00")
+            .env("GIT_COMMITTER_DATE", "2026-12-21T21:43:00+05:30")
+            .args(["commit", "--allow-empty", "-qm", "Rebased changes"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let commit = crate::history::read_commit(repo.path(), "HEAD").unwrap();
+    assert_eq!(exact(commit.committed), "21 Dec 2026 at 9:43 PM");
+    assert_eq!(commit.committed.offset().local_minus_utc(), 5 * 3600 + 1800);
+    let stamp = commit.committed.timestamp();
+    assert_eq!(relative_time(stamp, stamp + 15), "just now");
+    assert_eq!(relative_time(stamp, stamp + 2 * 86400), "2 days ago");
+}
+
+#[test]
 fn full_history_stats_and_exact_revisions() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
@@ -549,7 +571,6 @@ fn full_history_stats_and_exact_revisions() {
     assert_eq!(commits[0].subject, "merge subject");
     for c in &commits {
         assert_eq!(c.author, "Reviewer");
-        assert_eq!(c.date.len(), 10);
         let added = match c.subject.as_str() {
             "root" => 2,
             "rename only" => 0,
@@ -1136,7 +1157,7 @@ fn native_review_workflow(cx: &mut gpui::TestAppContext) {
             let bounds = cx.debug_bounds("Branch picker").unwrap();
             assert_eq!(
                 bounds.size.width,
-                px((600. * factor).min(width - 16. * factor))
+                px((512. * factor).min(width - 16. * factor))
             );
             assert!(bounds.left() >= px(8. * factor) && bounds.right() <= px(width - 8. * factor));
             cx.simulate_input("origin");
@@ -4105,6 +4126,7 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
             });
             cx.run_until_parked();
             let popup = cx.debug_bounds("Commit picker").unwrap();
+            assert_eq!(popup.size.width, px(512.));
             let trigger = cx.debug_bounds("Source commit").unwrap();
             assert_eq!(popup.top(), trigger.bottom() + px(4.));
             assert!(popup.left() <= trigger.left() && popup.bottom() <= px(height));
@@ -4237,21 +4259,36 @@ fn tree_and_pickers_reach_the_last_result(cx: &mut gpui::TestAppContext) {
 fn icon_strokes_and_note_button_contrast() {
     use crate::icons::TablerAssets;
     use gpui::AssetSource;
-    for (name, size, stroke) in [
-        ("file-plus", 12, "3"),
-        ("file-plus", 16, "2.25"),
-        ("letter-spacing", 16, "2.25"),
-        ("message", 16, "2.25"),
-        ("file-import", 16, "2.25"),
-        ("alert-triangle", 12, "3"),
-        ("info-circle", 12, "3"),
+    for (path, stroke) in [
+        ("tree/12/file-plus", "2.5"),
+        ("tree/12/file-export", "2.5"),
+        ("tree/12/file-minus", "2.5"),
+        ("12/file-plus", "3"),
+        ("12/file-export", "3"),
+        ("12/file-minus", "3"),
+        ("16/file-plus", "2.25"),
+        ("16/file-export", "2.25"),
+        ("16/file-minus", "2.25"),
+        ("16/letter-spacing", "2.25"),
+        ("16/message", "2.25"),
+        ("16/file-import", "2.25"),
+        ("12/alert-triangle", "3"),
+        ("12/git-compare", "2.5"),
+        ("12/file", "2.5"),
+        ("12/letter-case", "2.5"),
+        ("12/letter-spacing", "2.5"),
+        ("12/regex", "2.5"),
+        ("12/info-circle", "2.5"),
+        ("12/history", "2.5"),
+        ("12/user", "2.5"),
     ] {
-        let path = format!("tabler/{size}/{name}.svg");
+        let path = format!("tabler/{path}.svg");
         let loaded = TablerAssets.load(&path).unwrap().unwrap();
         assert!(
             std::str::from_utf8(&loaded)
                 .unwrap()
-                .contains(&format!("stroke-width=\"{stroke}\""))
+                .contains(&format!("stroke-width=\"{stroke}\"")),
+            "Unexpected stroke for {path}"
         );
     }
     assert!(

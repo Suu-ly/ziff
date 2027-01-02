@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 #[derive(Debug, PartialEq)]
@@ -22,7 +22,7 @@ pub struct Attribution {
 
 impl Attribution {
     pub fn author_time(&self) -> String {
-        self.authored.format("%-d %b %Y at %-I:%M %p").to_string()
+        crate::commit_time::exact(self.authored)
     }
 
     pub fn body(&self) -> Option<&str> {
@@ -56,11 +56,7 @@ impl Attribution {
     }
 
     pub fn relative_date(&self) -> String {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        relative_time(self.authored.timestamp(), now)
+        crate::commit_time::relative_time(self.authored.timestamp(), crate::commit_time::now())
     }
 }
 
@@ -69,28 +65,6 @@ fn commit_body(message: &str) -> Option<String> {
     let (_, body) = message.trim_start_matches(['\r', '\n']).split_once('\n')?;
     let body = body.trim_matches(['\r', '\n']);
     (!body.trim().is_empty()).then(|| body.replace("\r\n", "\n"))
-}
-
-fn relative_time(timestamp: i64, now: i64) -> String {
-    let seconds = now.abs_diff(timestamp);
-    let units = [
-        (31_536_000, "year"),
-        (2_592_000, "month"),
-        (604_800, "week"),
-        (86_400, "day"),
-        (3600, "hour"),
-        (60, "minute"),
-    ];
-    let Some((unit, name)) = units.into_iter().find(|(unit, _)| seconds >= *unit) else {
-        return "just now".into();
-    };
-    let n = seconds / unit;
-    let span = format!("{n} {name}{}", if n == 1 { "" } else { "s" });
-    if timestamp <= now {
-        format!("{span} ago")
-    } else {
-        format!("in {span}")
-    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -412,9 +386,15 @@ mod tests {
         assert_eq!(blame.at(3).unwrap().author_time(), "1 Jan 1970 at 8:01 AM");
         assert_eq!(blame.at(1).unwrap().author_time(), "2 Jan 1970 at 2:10 PM");
         assert!(blame.at(0).is_none() && blame.at(6).is_none());
-        assert_eq!(relative_time(150000, 150000 + 21 * 86400), "3 weeks ago");
-        assert_eq!(relative_time(150000, 150061), "1 minute ago");
-        assert_eq!(relative_time(61, 0), "in 1 minute");
+        assert_eq!(
+            crate::commit_time::relative_time(150000, 150000 + 21 * 86400),
+            "3 weeks ago"
+        );
+        assert_eq!(
+            crate::commit_time::relative_time(150000, 150061),
+            "1 minute ago"
+        );
+        assert_eq!(crate::commit_time::relative_time(61, 0), "in 1 minute");
     }
 
     #[test]

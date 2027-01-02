@@ -2,7 +2,6 @@ use super::{Instant, LoadTrigger, Results, Slide, Viewer};
 use crate::{blame::SelectedLine, snapshot::Selection};
 
 const SLIDE_DISTANCE: f32 = 30.;
-const FADE_THROUGH_THRESHOLD: f32 = 0.35;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkspaceMode {
@@ -31,7 +30,7 @@ struct Outgoing {
 
 pub(crate) struct WorkspaceTransition {
     slide: Slide,
-    fade_at: f32,
+    foreground: WorkspaceMode,
     outgoing: Option<Outgoing>,
 }
 
@@ -39,7 +38,7 @@ impl Default for WorkspaceTransition {
     fn default() -> Self {
         Self {
             slide: Slide::panel(false),
-            fade_at: FADE_THROUGH_THRESHOLD,
+            foreground: WorkspaceMode::Diff,
             outgoing: None,
         }
     }
@@ -49,45 +48,40 @@ impl Default for WorkspaceTransition {
 pub(crate) struct WorkspaceFrame {
     pub active: WorkspaceMode,
     pub progress: Option<f32>,
-    fade_at: f32,
+    pub foreground: WorkspaceMode,
 }
 
 impl WorkspaceFrame {
-    // Both progress and the fade-through point run from Diff (0) to File (1).
+    // Progress always runs from Diff (0) to File (1). Only the surface
+    // that started on top fades, even if the user reverses mid-slide.
     pub fn placement(self, mode: WorkspaceMode) -> (f32, f32) {
-        let p = self
-            .progress
-            .unwrap_or(if self.active == WorkspaceMode::File {
-                1.
-            } else {
-                0.
-            });
-        match mode {
-            WorkspaceMode::Diff => (
-                -SLIDE_DISTANCE * p,
-                (self.fade_at - p).max(0.) / self.fade_at,
-            ),
-            WorkspaceMode::File => (
-                SLIDE_DISTANCE * (1. - p),
-                (p - self.fade_at).max(0.) / (1. - self.fade_at),
-            ),
-        }
+        let Some(p) = self.progress else {
+            return (0., if mode == self.active { 1. } else { 0. });
+        };
+        let (offset, opacity) = match mode {
+            WorkspaceMode::Diff => (-SLIDE_DISTANCE * p, 1. - p),
+            WorkspaceMode::File => (SLIDE_DISTANCE * (1. - p), p),
+        };
+        (offset, if mode == self.foreground { opacity } else { 1. })
     }
 }
 
 impl WorkspaceTransition {
+    pub(crate) fn is_fading(&self, mode: WorkspaceMode) -> bool {
+        self.outgoing.is_some() && self.foreground == mode
+    }
+
     #[cfg(test)]
     pub fn has_outgoing(&self) -> bool {
         self.outgoing.is_some()
     }
 
     fn start(&mut self, files: bool, outgoing: Outgoing, now: Instant) {
-        // A reversal must retrace the same fade or both opacities can jump.
         if !self.slide.moving_at(now) {
-            self.fade_at = if files {
-                FADE_THROUGH_THRESHOLD
+            self.foreground = if files {
+                WorkspaceMode::Diff
             } else {
-                1. - FADE_THROUGH_THRESHOLD
+                WorkspaceMode::File
             };
         }
         self.outgoing = Some(outgoing);
@@ -114,7 +108,7 @@ impl WorkspaceTransition {
         WorkspaceFrame {
             active,
             progress,
-            fade_at: self.fade_at,
+            foreground: self.foreground,
         }
     }
 }
@@ -248,38 +242,30 @@ mod tests {
     }
 
     #[test]
-    fn workspace_slide_fades_through_at_35_percent_of_eased_progress_in_both_directions() {
+    fn workspace_slide_reveals_an_opaque_destination_in_both_directions() {
         let mut motion = WorkspaceTransition::default();
         let mut start = Instant::now();
         assert!(motion.frame(start).progress.is_none());
-        for (incoming, offset, fade_at) in [(File, 30., 0.35), (Diff, -30., 0.65)] {
+        for (incoming, offset, old_handoff) in [(File, 30., 0.35), (Diff, -30., 0.65)] {
             let outgoing = incoming.other();
             let at = |ms| start + Duration::from_millis(ms);
             motion.start(incoming == File, Default::default(), start);
             let initial = motion.frame(start);
             assert_eq!(initial.placement(outgoing), (0., 1.));
-            assert_eq!(initial.placement(incoming), (offset, 0.));
+            assert_eq!(initial.foreground, outgoing);
+            assert_eq!(initial.placement(incoming), (offset, 1.));
 
-            let early = motion.frame(at(27));
-            assert_placement(
-                early.placement(outgoing),
-                (-offset * 0.0302, 1. - 0.0302 / 0.35),
-            );
-            assert_eq!(early.placement(incoming).1, 0.);
             let handoff = WorkspaceFrame {
-                progress: Some(fade_at),
+                progress: Some(old_handoff),
                 ..initial
             };
-            assert_eq!(handoff.placement(outgoing).1, 0.);
-            assert_eq!(handoff.placement(incoming).1, 0.);
+            assert_placement(handoff.placement(outgoing), (-offset * 0.35, 0.65));
+            assert_placement(handoff.placement(incoming), (offset * 0.65, 1.));
 
-            for (ms, eased) in [(75, 0.4), (225, 0.9506)] {
+            for (ms, eased) in [(27, 0.0302), (75, 0.4), (225, 0.9506)] {
                 let frame = motion.frame(at(ms));
-                assert_placement(frame.placement(outgoing), (-offset * eased, 0.));
-                assert_placement(
-                    frame.placement(incoming),
-                    (offset * (1. - eased), (eased - 0.35) / 0.65),
-                );
+                assert_placement(frame.placement(outgoing), (-offset * eased, 1. - eased));
+                assert_placement(frame.placement(incoming), (offset * (1. - eased), 1.));
             }
             assert!(motion.frame(at(449)).progress.is_some());
             start = at(450);
@@ -289,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_slide_reversals_preserve_position_and_opacity_on_either_side_of_the_fade() {
+    fn workspace_slide_reversals_preserve_stacking_position_and_opacity() {
         let mut motion = WorkspaceTransition::default();
         let start = Instant::now();
         for incoming in [File, Diff] {
@@ -302,6 +288,7 @@ mod tests {
                     motion.start(before.active == Diff, Default::default(), now);
                     let after = motion.frame(now);
                     assert_eq!(after.active, before.active.other());
+                    assert_eq!(after.foreground, before.foreground);
                     for mode in [Diff, File] {
                         assert_placement(after.placement(mode), before.placement(mode));
                     }

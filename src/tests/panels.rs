@@ -853,12 +853,12 @@ fn picker_entry_runs_once_per_opening(cx: &mut gpui::TestAppContext) {
     cx.simulate_keystrokes("cmd-p");
     cx.run_until_parked();
     let initial = bounds(cx);
-    assert!((initial.size.width - px(544. * 0.97)).abs() <= px(1.));
+    assert!((initial.size.width - px(512. * 0.97)).abs() <= px(1.));
     assert_eq!(initial.top(), px(64.));
     assert!((initial.center().x - px(610.)).abs() < px(1.));
     advance_animation(cx, 75);
     let middle = bounds(cx);
-    assert!(middle.size.width > initial.size.width && middle.size.width < px(544.));
+    assert!(middle.size.width > initial.size.width && middle.size.width < px(512.));
     cx.simulate_input("file");
     cx.run_until_parked();
     assert_eq!(bounds(cx), middle);
@@ -870,7 +870,7 @@ fn picker_entry_runs_once_per_opening(cx: &mut gpui::TestAppContext) {
     let final_bounds = bounds(cx);
     let last = cx.debug_bounds("quick-file-79").unwrap();
     assert!((last.bottom() + px(8.) - final_bounds.bottom()).abs() <= px(1.));
-    assert_eq!(final_bounds.size.width, px(544.));
+    assert_eq!(final_bounds.size.width, px(512.));
     cx.simulate_keystrokes("escape cmd-p");
     cx.run_until_parked();
     assert_eq!(bounds(cx), initial);
@@ -1037,6 +1037,112 @@ fn find_notices_align_with_match_case_icon_at_every_zoom(cx: &mut gpui::TestAppC
     assert_eq!(before, after);
     assert!(wrapped.size.height > px(36.));
     assert!(wrapped.right() <= cx.debug_bounds("Find box").unwrap().right());
+}
+
+#[gpui::test]
+fn commit_rows_protect_time_sha_and_counts_and_show_details_only_by_keyboard(
+    cx: &mut gpui::TestAppContext,
+) {
+    let repo = comparison(1);
+    let author = "Isabella Fernández de la Cruz-Watanabe de Albuquerque and the Checkout Team";
+    run(repo.path(), &["config", "user.name", author]);
+    fs::write(repo.path().join("file00.txt"), "replacement\n".repeat(1208)).unwrap();
+    commit(
+        repo.path(),
+        "Preserve the selected payment method when retrying a failed checkout after a network timeout",
+    );
+    let (_data, view, cx) = open_view(&repo, cx);
+    groups::click(cx, "Source commit");
+    advance_animation(cx, 150);
+    let row = cx.debug_bounds("commit-0").unwrap();
+    let title = cx.debug_bounds("Commit title 0").unwrap();
+    let age = cx.debug_bounds("Commit age 0").unwrap();
+    let name = cx.debug_bounds("Commit author 0").unwrap();
+    let sha = cx.debug_bounds("Commit SHA 0").unwrap();
+    let counts = cx.debug_bounds("Commit counts 0").unwrap();
+    let worktree = cx.debug_bounds("Uncommitted counts").unwrap();
+    assert_eq!(row.size.height, px(60.));
+    assert_eq!(title.top() - row.top(), px(12.));
+    assert_eq!(age.top() - title.bottom(), px(4.));
+    assert_eq!(age.left(), title.left());
+    assert_eq!(name.left() - age.right(), px(12.));
+    assert!(sha.left() - name.right() >= px(12.));
+    assert!(counts.left() - title.right() >= px(8.));
+    assert_eq!(sha.right(), counts.right());
+    assert_eq!(sha.top(), age.top());
+    assert_eq!(counts.right(), worktree.right());
+    assert_eq!(counts.center().y, title.center().y);
+    cx.simulate_mouse_move(row.center(), None, Default::default());
+    advance_animation(cx, 600);
+    assert!(cx.debug_bounds("Commit details").is_none());
+    assert!(cx.debug_bounds("Hover tooltip").is_none());
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    let details = cx.debug_bounds("Commit details").unwrap();
+    assert!(!details.intersects(&row));
+    cx.update(|_, cx| assert!(view.read(cx).review.pins.source.is_none()));
+    cx.simulate_mouse_move(
+        row.center() + point(px(3.), px(0.)),
+        None,
+        Default::default(),
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("Commit details").is_none());
+    cx.simulate_input("Albuquerque");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(&*view.read(cx).picker.as_ref().unwrap().results, &[0]));
+    assert!(cx.debug_bounds("Commit details").is_none());
+}
+
+pub(super) fn assert_count_skeleton(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    let pending = cx.debug_bounds(selector).unwrap();
+    let added = cx.debug_bounds("Additions skeleton").unwrap();
+    let removed = cx.debug_bounds("Deletions skeleton").unwrap();
+    assert_eq!(pending.size, size(px(56.), px(16.)));
+    assert_eq!(added.size, size(px(28.), px(10.)));
+    assert_eq!(removed.size, size(px(20.), px(10.)));
+    assert_eq!(added.left(), pending.left());
+    assert_eq!(removed.right(), pending.right());
+    assert_eq!(added.center().y, pending.center().y);
+    assert_eq!(removed.center().y, pending.center().y);
+}
+
+#[gpui::test]
+fn commit_counts_skeleton_keeps_the_short_sha_in_place(cx: &mut gpui::TestAppContext) {
+    let repo = comparison(1);
+    let (_data, view, cx) = open_view(&repo, cx);
+    groups::click(cx, "Source commit");
+    advance_animation(cx, 150);
+    let sha = cx.debug_bounds("Commit SHA 0").unwrap();
+    let counts = cx.debug_bounds("Commit counts 0").unwrap();
+    assert_eq!(sha.right(), counts.right());
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let picker = v.picker.as_mut().unwrap();
+            picker.counts = Default::default();
+            picker.loading_counts = true;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let pending = cx.debug_bounds("Commit counts 0").unwrap();
+    assert_count_skeleton(cx, "Commit counts 0");
+    assert_eq!(pending.right(), counts.right());
+    assert_eq!(pending.top(), counts.top());
+    assert_eq!(cx.debug_bounds("Commit SHA 0"), Some(sha));
+    advance_animation(cx, 500);
+    assert_count_skeleton(cx, "Commit counts 0");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.picker.as_mut().unwrap().loading_counts = false;
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    // GPUI retains old debug selectors. Check the count slot that both states draw.
+    assert_ne!(pending.size.width, counts.size.width);
+    assert_eq!(cx.debug_bounds("Commit counts 0"), Some(counts));
+    assert_eq!(cx.debug_bounds("Commit SHA 0"), Some(sha));
 }
 
 #[gpui::test]
@@ -2462,6 +2568,7 @@ fn picker_entrances_share_final_geometry_in_narrow_windows(cx: &mut gpui::TestAp
             ));
         }
         let (panel, hint, row) = frames[3];
+        assert_eq!(panel.size.width, px(494.));
         assert_eq!(frames[3], frames[4]);
         assert!(panel.left() >= px(8.) && panel.right() <= px(502.));
         for (ms, (current, placeholder, last)) in [0, 75, 149, 150, 200].into_iter().zip(frames) {

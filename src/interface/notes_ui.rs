@@ -792,8 +792,13 @@ impl Viewer {
         } else {
             self.colors
         };
-        let badge =
-            loc.and_then(|anchor| file_badge(self.review.files[anchor.file()].status, p, 12));
+        let badge = loc.and_then(|anchor| {
+            file_badge(
+                self.review.files[anchor.file()].status,
+                p,
+                FileBadgeStyle::Compact,
+            )
+        });
         let card = column()
             .id(("review-note", i))
             .when(interactive, |card| {

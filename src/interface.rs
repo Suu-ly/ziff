@@ -30,6 +30,7 @@ use scrollbar::TrackStyle;
 pub(crate) mod selection_scroll;
 pub(crate) mod settings_menu;
 mod shortcuts_ui;
+mod skeleton;
 mod startup;
 mod tooltip_ui;
 mod typography;
@@ -685,17 +686,25 @@ impl FileBadge {
     }
 }
 
-fn file_badge(status: char, p: Palette, size: u8) -> Option<FileBadge> {
+enum FileBadgeStyle {
+    Tree,
+    Compact,
+    Header,
+}
+
+fn file_badge(status: char, p: Palette, style: FileBadgeStyle) -> Option<FileBadge> {
     let (symbol, color, label) = match status {
         'A' => (Symbol::Added, p.addition().ink, "File added"),
         'D' => (Symbol::Deleted, p.deletion().ink, "File deleted"),
         'R' => (Symbol::Renamed, p.accent, "Renamed or moved"),
         _ => return None,
     };
-    Some(FileBadge {
-        icon: symbol.icon_at(color, size),
-        label,
-    })
+    let icon = match style {
+        FileBadgeStyle::Tree => symbol.tree_badge(color),
+        FileBadgeStyle::Compact => symbol.icon_at(color, 12),
+        FileBadgeStyle::Header => symbol.icon_at(color, 16),
+    };
+    Some(FileBadge { icon, label })
 }
 
 pub fn spinner(color: u32, size: u8) -> impl IntoElement {
@@ -1453,6 +1462,10 @@ impl Viewer {
             .id("document-pane")
             .relative()
             .debug_selector(|| "Diff pane".into())
+            .when(
+                !show_rows && self.workspace.is_fading(WorkspaceMode::Diff),
+                |s| s.bg(rgb(self.colors.panel)),
+            )
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -1587,7 +1600,7 @@ impl Viewer {
                                 .w_full(),
                             )
                         })
-                        .child(self.diff_overlays(cx)),
+                        .map(|rows| self.with_diff_overlays(rows, cx)),
                 )
             })
             .when(
@@ -1679,11 +1692,8 @@ impl Viewer {
         );
         let find_visible = !self.is_loading(LoadTrigger::Repository)
             && (self.find_open || self.find_slide.moving());
-        let fade = div()
-            .debug_selector(|| "Workspace fade".into())
-            .bg(rgb(self.colors.panel));
         frame
-            .layers(w, fade, |mode| {
+            .layers(w, |mode| {
                 self.workspace_surface(&layout, mode, skeleton, toasts, w, cx)
             })
             .when(
@@ -1925,13 +1935,16 @@ impl Viewer {
             .child(chevron.icon(p.dim))
             .child(crate::file_icons::icon(f, p.dark, 16.))
             .child(title)
-            .when_some(file_badge(f.status, p, 16), |r, badge| {
-                r.child(
-                    badge
-                        .with_tooltip(("file-status", fi))
-                        .debug_selector(|| format!("file-status-{fi}")),
-                )
-            });
+            .when_some(
+                file_badge(f.status, p, FileBadgeStyle::Header),
+                |r, badge| {
+                    r.child(
+                        badge
+                            .with_tooltip(("file-status", fi))
+                            .debug_selector(|| format!("file-status-{fi}")),
+                    )
+                },
+            );
         let toggle = row()
             .id(("file-identity", fi))
             .h_full()
@@ -2416,7 +2429,8 @@ impl Viewer {
                 }
                 .secondary_click_at(Some(layout.clone()), cx),
             )
-            .bg(rgb(bg))
+            // The File pane already paints this background behind all rows.
+            .when(!files, |s| s.bg(rgb(bg)))
             .cursor(CursorStyle::IBeam)
             .when(link.is_some(), |s| s.cursor_pointer())
             .text_color(rgb(p.code_text))

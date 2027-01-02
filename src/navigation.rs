@@ -749,6 +749,7 @@ impl FilePicker {
             self.branches = branches;
         }
         self.reset_results(results.into());
+        self.dismiss_commit_details();
     }
     fn reset_results(&mut self, results: Arc<[usize]>) {
         self.pending = None;
@@ -787,6 +788,16 @@ impl FilePicker {
 
     pub fn awaiting_current_branch(&self) -> bool {
         !self.navigated && self.current_revision.is_none() && self.scroll.offset().y == px(0.)
+    }
+
+    pub fn showing_commit_details(&self) -> bool {
+        matches!(self.kind, PickerKind::Commit(_)) && self.navigated && self.pending.is_none()
+    }
+
+    pub fn dismiss_commit_details(&mut self) {
+        if matches!(self.kind, PickerKind::Commit(_)) {
+            self.navigated = false;
+        }
     }
 
     pub fn prepare_viewport(&self, layout: PickerLayout) -> Range<usize> {

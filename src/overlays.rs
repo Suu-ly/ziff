@@ -1,6 +1,6 @@
 use crate::{
     cards::{CardFrame, mask_corners},
-    viewer::{DiffReveal, FLOATING_INSET, Row, Viewer},
+    viewer::{DiffReveal, FLOATING_INSET, Row, Viewer, WorkspaceMode},
 };
 use gpui::{prelude::*, *};
 
@@ -21,13 +21,35 @@ impl Viewer {
         .inset_0()
     }
 
-    // The list measures only visible rows. Position overlays after its prepaint, when
-    // wrapped text, the actual scroll offset and both file headers have final bounds.
-    pub(crate) fn diff_overlays(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(crate) fn with_diff_overlays(&self, rows: Div, cx: &Context<Self>) -> Div {
+        // GPUI fades individual draws. When Diff is on top, paint the list
+        // through a mask so rows cannot show through the fading pinned header.
+        if self.workspace.is_fading(WorkspaceMode::Diff) {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(self.diff_overlays(Some(rows.size_full().into_any_element()), cx))
+        } else {
+            rows.child(self.diff_overlays(None, cx))
+        }
+    }
+
+    // Position overlays after list prepaint, when wrapped text, the actual
+    // scroll offset and both file headers have final bounds.
+    fn diff_overlays(&self, mut rows: Option<AnyElement>, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let active = !self.files.enabled;
         canvas(
             move |viewport, w, cx| {
+                if let Some(rows) = &mut rows {
+                    rows.prepaint_as_root(
+                        viewport.origin,
+                        viewport.size.map(AvailableSpace::Definite),
+                        w,
+                        cx,
+                    );
+                }
                 let (sticky, endpoint, scroll, reveal, mut cards, backdrop) =
                     view.update(cx, |v, cx| {
                         let cards = v.visible_cards(viewport);
@@ -123,9 +145,17 @@ impl Viewer {
                         v.sync_tree_after_layout(&cards, viewport, w, cx);
                     });
                 }
-                (pinned, floating, draft, cards, backdrop)
+                (rows, content_top, pinned, floating, draft, cards, backdrop)
             },
-            |viewport, (pinned, floating, draft, cards, backdrop), w, cx| {
+            |viewport, (rows, content_top, pinned, floating, draft, cards, backdrop), w, cx| {
+                if let Some(mut rows) = rows {
+                    paint_card_gaps(&cards, viewport, backdrop, w);
+                    let bounds = Bounds::from_corners(
+                        point(viewport.left(), content_top.min(viewport.bottom())),
+                        viewport.bottom_right(),
+                    );
+                    w.with_content_mask(Some(ContentMask { bounds }), |w| rows.paint(w, cx));
+                }
                 w.with_content_mask(Some(ContentMask { bounds: viewport }), |w| {
                     if let Some(mut header) = pinned {
                         header.paint(w, cx);
@@ -479,6 +509,24 @@ impl Viewer {
             .into_any_element();
         Some(element)
     }
+}
+
+// The cards paint their own backgrounds. Fill only the exposed strips between
+// them and the space below the last card while the diff fades.
+fn paint_card_gaps(cards: &[CardFrame], viewport: Bounds<Pixels>, backdrop: u32, w: &mut Window) {
+    let mut paint = |top, bottom| {
+        if bottom > top {
+            let gap =
+                Bounds::from_corners(point(viewport.left(), top), point(viewport.right(), bottom));
+            w.paint_quad(fill(gap, rgb(backdrop)));
+        }
+    };
+    let mut top = viewport.top();
+    for card in cards {
+        paint(top, card.bounds.top());
+        top = card.bounds.bottom();
+    }
+    paint(top, viewport.bottom());
 }
 
 // A virtual list may not have measured the rows above an offscreen destination.

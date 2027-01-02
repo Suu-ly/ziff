@@ -2,6 +2,7 @@ mod agent;
 mod annotations;
 mod blame;
 mod cards;
+mod commit_time;
 mod edit_menu;
 mod editor;
 mod file_icons;

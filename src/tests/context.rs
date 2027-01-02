@@ -974,6 +974,7 @@ fn tab_menu_preserves_preview_and_reopen_order(app: &mut gpui::TestAppContext) {
     let original = ["file00.txt", "file01.txt", "file02.txt"];
     menu(cx, "tab-file01.txt", MouseButton::Left);
     advance_animation(cx, 200);
+    groups::assert_tab_menu_layout(cx);
     click(cx, "Context Close Others");
     advance_animation(cx, 200);
     assert_eq!(paths(cx), original);
