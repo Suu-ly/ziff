@@ -1,5 +1,12 @@
 # Ziff changelog
 
+## 3.3.0 — 2027-01-02
+
+- Choose the same branch on both sides to compare a commit with its first parent automatically. Select **Uncommitted changes** to see local edits against the branch tip, or pin the target to compare two commits directly.
+- Ziff remembers groups separately for each branch comparison, pinned or automatic diff, and merge request. Groups for local edits start fresh when the underlying commit changes.
+- Right-click a file or group tab to close it, close the others or close all tabs in that view. Closing groups requires confirmation.
+- The commit picker shows the author, age, short SHA and line counts. Use the arrow keys to see the full title and exact commit time without changing the comparison.
+
 ## 3.2.1 — 2026-12-31
 
 - Interface and code font samples now have a **Preview** label that matches the color pickers.
